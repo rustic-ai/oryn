@@ -28,6 +28,19 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Developer-loop profile for fresh-worker builds and integration tests.
+# It inherits `release` (same opt-level, panic strategy, no debug assertions,
+# and Cargo still reports PROFILE=release to build scripts) and changes only
+# how code is generated: no whole-program LTO and parallel codegen units, so
+# each crate compiles on all cores instead of one.
+# Never use it for packaged, production-signed or qualified artifacts; the
+# validation tooling records the profile and production admission requires
+# `release`.
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 # Native parser and style adapters share the pinned vendored patches.
 [patch.crates-io]
 v8 = { path = "vendor/rusty-v8" }

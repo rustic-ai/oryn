@@ -1,0 +1,41 @@
+# Developer-loop configuration for the native integration suite.
+#
+# cargo-nextest runs every test in its own process, so process-global state
+# (V8 platform and allocator initialisation, statics, environment variables)
+# is not shared between tests. That is what allows parallel execution where
+# `cargo test -- --test-threads=1` was used before.
+#
+# Failures are never retried or hidden. The serial `cargo test` command remains
+# the reference when a parallel failure needs to be told apart from contention.
+
+[profile.default]
+fail-fast = false
+retries = 0
+# Report slow tests after 60 s and terminate one that is still running after
+# five minutes. A terminated test is reported as a failure, never retried.
+# The first measured run had one test wait indefinitely (17 minutes before it
+# was stopped by hand); the slowest passing test in that run took 97 s.
+slow-timeout = { period = "60s", terminate-after = 5 }
+status-level = "fail"
+final-status-level = "slow"
+
+[test-groups]
+# Tests that launch the real page worker, other child processes, the media
+# encoder build or the platform accessibility host. They stay one at a time
+# until each is shown to be safe under load.
+owned-processes = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+package(oryn-native) & (
+    test(/^worker_client::/)
+  | test(/^remote_initial_popup_navigation_tests::/)
+  | test(/^xslt_process::/)
+  | test(/^worker_lifecycle_audit::/)
+  | test(/^media_capture::/)
+  | test(/^accessibility_platform::/)
+  | test(parser_memory_phases_preserve_exception_and_observe_exact_release)
+  | test(explicit_exec_capability_collects_pipe_processes_and_does_not_escape_exec)
+)
+'''
+test-group = 'owned-processes'

@@ -153,6 +153,13 @@ def cargo_cache_key(configuration):
     return _digest(selected)[:24]
 
 
+# Profiles other than `release` are developer-loop only. Production admission
+# (production.py) independently requires `release`.
+DEVELOPER_PROFILES = frozenset({"fast-release"})
+DEVELOPER_PROFILE_SCRIPTS = frozenset({"scripts/build-sandboxed-worker.sh",
+                                       "scripts/build-startup-snapshot.sh"})
+
+
 def build_command_plan(source_root, store_root, configuration, *, script, arguments=(),
                        artifact_directory=None):
     """Plan an existing build script; execution requires coordinator admission."""
@@ -163,7 +170,11 @@ def build_command_plan(source_root, store_root, configuration, *, script, argume
         raise ValueError("use a maintained canonical build/signing script")
     _file(source_root, script)
     key = cargo_cache_key(configuration)
-    if configuration["profile"] != "release" or configuration["host"] != configuration["target"]:
+    profile = configuration["profile"]
+    if configuration["host"] != configuration["target"]:
+        raise ValueError("canonical production scripts require a native release configuration")
+    if profile != "release" and (profile not in DEVELOPER_PROFILES
+                                 or script not in DEVELOPER_PROFILE_SCRIPTS):
         raise ValueError("canonical production scripts require a native release configuration")
     if not isinstance(arguments, (list, tuple)) or any(not isinstance(x, str) or not x or "\0" in x for x in arguments):
         raise ValueError("build arguments must be nonempty strings")
@@ -174,6 +185,10 @@ def build_command_plan(source_root, store_root, configuration, *, script, argume
         raise ValueError("unsupported V8 profile")
     store = Path(store_root).resolve()
     overlay = {"CARGO_TARGET_DIR": str(store / "cache/cargo" / key)}
+    if profile != "release":
+        # The scripts default to `release`; only an explicit overlay selects a
+        # developer profile, and the cache key above already separates it.
+        overlay["ORYN_CARGO_PROFILE"] = profile
     resources = ["cargo-cache:" + key, "production-signing"]
     if script == "scripts/build-v8-runtime-profile.sh":
         overlay["ORYN_ENGINE_CACHE_ROOT"] = str(store / "cache/engines" / key)

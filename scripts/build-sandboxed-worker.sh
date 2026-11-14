@@ -9,7 +9,15 @@ cd "$repo_root"
 cargo_target="${CARGO_TARGET_DIR:-$repo_root/target}"
 case "$cargo_target" in /*) ;; *) cargo_target="$repo_root/$cargo_target" ;; esac
 export CARGO_TARGET_DIR="$cargo_target"
-build_output="$cargo_target/release"
+# `release` is the only profile for packaged and qualified artifacts.
+# `fast-release` is the developer-loop profile defined in Cargo.toml.
+cargo_profile="${ORYN_CARGO_PROFILE:-release}"
+case "$cargo_profile" in
+  release|fast-release) ;;
+  *) echo "Unsupported ORYN_CARGO_PROFILE: $cargo_profile" >&2; exit 2 ;;
+esac
+export ORYN_CARGO_PROFILE="$cargo_profile"
+build_output="$cargo_target/$cargo_profile"
 artifact_root="${ORYN_ARTIFACT_ROOT:-$build_output}"
 case "$artifact_root" in /*) ;; *) artifact_root="$repo_root/$artifact_root" ;; esac
 export ORYN_ARTIFACT_ROOT="$artifact_root"
@@ -112,10 +120,10 @@ if [[ -n "$typed_runtime_output" ]]; then
   export ORYN_STARTUP_SNAPSHOT="$snapshot_output"
 fi
 python3 "$(cd "$(dirname "$0")" && pwd)/generation_gate.py"
-cargo build --locked --release -p oryn \
+cargo build --locked --profile "$cargo_profile" -p oryn \
   --bin oryn --bin oryn-webdriver --no-default-features --features "native core-full webdriver-server"
 python3 "$(cd "$(dirname "$0")" && pwd)/generation_gate.py"
-cargo build --locked --release -p oryn-native --features v8-host,v8-sandbox,core-full --bin oryn-page-worker
+cargo build --locked --profile "$cargo_profile" -p oryn-native --features v8-host,v8-sandbox,core-full --bin oryn-page-worker
 mkdir -p "$app/Contents/MacOS" "$resources"
 cp "$worker" "$app_worker"
 cp "$info_plist" "$app/Contents/Info.plist"
