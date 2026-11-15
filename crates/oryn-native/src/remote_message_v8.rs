@@ -130,7 +130,7 @@ impl RawV8Host {
             let root=context.get_slot::<FrameLifetime>().and_then(|frame|self.contexts.get(&frame.root_realm))
                 .map(|root|v8::Local::new(scope,root)).unwrap_or(context);
             if root.get_slot::<NativeWindowLifecycle>().is_some_and(|window|window.closed.get()){continue}
-            checkpoint_frame_lifetimes(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+            checkpoint_frame_lifetimes(scope).map_err(|error|crate::host::host_execution_error(&error))?;
             let Some(state)=context.get_slot::<V8BindingState>()else{continue};if state.execution_retired(){continue}
             // This host can retain standalone and parent-backed realms together.
             // Admit the visited context, not whichever realm the caller selected.
@@ -141,7 +141,7 @@ impl RawV8Host {
                 if frame.closed.get(){continue}publish_native_message_frame(scope,context,&frame).map_err(|e|HostError::Execution(e.message))?;WindowTarget::Frame(frame.message_token.clone())
             }else if context.get_slot::<RealmDescriptor>().is_some_and(|realm|realm.frame_id.is_none())&&state.binding_global()==BindingGlobal::Window{WindowTarget::Root}else{continue};
             if !state.has_pending_window_message(){
-                let response=native_message_request(scope,state.scoped_message_receive(MessageRequest::PollWindow{target,max:1}).map_err(|error|HostError::Execution(error.to_string()))?).map_err(|e|HostError::Execution(e.message))?;
+                let response=native_message_request(scope,state.scoped_message_receive(MessageRequest::PollWindow{target,max:1}).map_err(|error|crate::host::host_execution_error(&error))?).map_err(|e|HostError::Execution(e.message))?;
                 let MessageResponse::WindowMessages(messages)=response else{return Err(HostError::Execution("native message poll response mismatch".into()))};
                 for message in messages {
                     let source_page=PageId(message.source_page);let source_target=message.source;
@@ -149,11 +149,11 @@ impl RawV8Host {
                         let source=native_window_target_object(scope,source_page,source_target.clone(),true).map_err(|error|oryn_js::v8_bindings::V8BindingError::Message(error.message))?;
                         Ok(v8::Global::new(scope,v8::Local::<v8::Value>::from(source)))
                     });
-                    oryn_js::v8_bindings::window_messages::queue_external_window(&state,message.payload,&message.source_origin,source).map_err(|error|HostError::Execution(error.to_string()))?;
+                    oryn_js::v8_bindings::window_messages::queue_external_window(&state,message.payload,&message.source_origin,source).map_err(|error|crate::host::host_execution_error(&error))?;
                 }
             }
             if state.has_pending_window_message(){
-                delivered+=usize::from(oryn_js::v8_bindings::window_messages::deliver(scope,&state).map_err(|error|HostError::Execution(error.to_string()))?);
+                delivered+=usize::from(oryn_js::v8_bindings::window_messages::deliver(scope,&state).map_err(|error|crate::host::host_execution_error(&error))?);
                 scope.perform_microtask_checkpoint();
             }
             if deadline.expired()||scope.is_execution_terminating(){scope.cancel_terminate_execution();return Err(HostError::LimitExceeded{resource:"external message task wall time".into()})}

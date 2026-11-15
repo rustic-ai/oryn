@@ -734,7 +734,7 @@ fn remote_window_snapshot(
             target_page_id: entry.page,
             target: entry.target.clone(),
             expected: entry.group,
-            local_inventory: local_navigation_inventory(scope)
+            local_inventory: publishable_window_inventory(scope, &endpoint)
                 .map_err(|error| remote_window_error(error.to_string()))?,
         }) {
         Ok(ContextServiceResponse::RelatedWindow { snapshot }) => Ok(snapshot),
@@ -2172,6 +2172,43 @@ impl RawV8Host {
     }
 }
 
+/// A COOP response moves a page into a new browsing-context group as soon as
+/// the parent commits its response policy, while that page's realms stay in
+/// this isolate. The parent refuses a forest for a page outside the
+/// publisher's group, so such a co-hosted page gets a negative entry instead.
+/// The parent's own answer decides; no local or author state is consulted.
+fn publishable_window_inventory(
+    scope: &mut v8::PinScope,
+    source: &ContextState,
+) -> Result<
+    BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
+    oryn_js::v8_bindings::V8BindingError,
+> {
+    use oryn_js::v8_bindings::V8BindingError;
+    let mut inventory = local_navigation_inventory(scope)?;
+    for (page, forest) in inventory.iter_mut() {
+        if *page == source.page_id || forest.is_empty() {
+            continue;
+        }
+        match source
+            .client
+            .request(ContextServiceRequest::NativeWindowGroup {
+                source_page_id: source.page_id,
+                target_page_id: *page,
+                expected: None,
+            }) {
+            Ok(ContextServiceResponse::NativeWindowGroup { live: true, .. }) => {}
+            Ok(ContextServiceResponse::NativeWindowGroup { .. }) => forest.clear(),
+            Ok(_) => {
+                return Err(V8BindingError::Allocation(
+                    "native Window group acknowledgement",
+                ));
+            }
+            Err(error) => return Err(V8BindingError::Message(error.to_string())),
+        }
+    }
+    Ok(inventory)
+}
 fn publish_local_window_inventory(
     scope: &mut v8::PinScope,
 ) -> Result<(), oryn_js::v8_bindings::V8BindingError> {
@@ -2195,7 +2232,7 @@ fn publish_local_window_inventory(
         return Ok(());
     };
     let creator = state.native_worker_creator()?;
-    let inventory = local_navigation_inventory(scope)?;
+    let inventory = publishable_window_inventory(scope, &endpoint)?;
     match endpoint
         .client
         .request(ContextServiceRequest::PublishNativeWindowInventory {

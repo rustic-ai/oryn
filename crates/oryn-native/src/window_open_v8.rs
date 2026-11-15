@@ -369,7 +369,7 @@ fn native_window_open_callback(
                 .request(ContextServiceRequest::OpenPage {
                     is_popup: features.is_popup,
                     hyperlink_audit: None,
-                    local_inventory: local_navigation_inventory(scope)
+                    local_inventory: publishable_window_inventory(scope, &endpoint)
                         .map_err(|error| error.to_string())?,
                     link_navigation: false,
                     user_initiated: false,

@@ -303,7 +303,16 @@ pub(super) fn collect_details_mutations(
     loop {
     let read = state.dom.borrow().next_attribute_presence_change(state.details_toggle_cursor.get(), "open");
     if read.truncated {
-        return Err(V8BindingError::Allocation("details toggle mutation journal truncated"));
+        // One native operation (for example importing a large parsed document)
+        // can append more entries than the bounded journal retains before this
+        // lazily advanced cursor is read. The evicted prefix cannot be
+        // recovered, and failing here never advanced the cursor, so every later
+        // DOM operation in the realm threw. Skip the evicted prefix and keep
+        // projecting the retained entries; toggle tasks for `open` changes in
+        // the evicted prefix are not queued.
+        let resumed = state.dom.borrow().oldest_retained_mutation_cursor();
+        state.details_toggle_cursor.set(resumed);
+        continue;
     }
         if let Some(change) = read.change {
             let node = change.node;

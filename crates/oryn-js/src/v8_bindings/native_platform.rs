@@ -158,6 +158,14 @@ fn failure(message: impl Into<String>) -> V8BindingError {
 pub(super) fn has_backend(state: &V8BindingState) -> bool {
     state.native_platform.borrow().backend.is_some()
 }
+/// Parent event cursors acknowledge deliveries to one exact Creator. A reused
+/// initial Window commits a new document generation, for which the parent has
+/// no delivery receipt; a retained nonzero cursor would be rejected there.
+pub(super) fn reset_event_cursors(state: &V8BindingState) {
+    let mut platform = state.native_platform.borrow_mut();
+    platform.csp_cursor = 0;
+    platform.storage_cursor = 0;
+}
 pub(super) fn initialize_prerender_hidden(state: &V8BindingState) {
     state.native_platform.borrow_mut().hidden = true;
 }
@@ -2457,6 +2465,38 @@ mod tests {
             ));
             Ok(crate::message_wire::MessageResponse::Done)
         }
+    }
+    #[test]
+    fn initial_document_replacement_resets_parent_event_cursors() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        {
+            let mut platform = state.native_platform.borrow_mut();
+            platform.csp_cursor = 7;
+            platform.storage_cursor = 9;
+        }
+        let replacement = state.dom.borrow_mut().create(NodeKind::Document);
+        state
+            .dom
+            .borrow_mut()
+            .arena_mut()
+            .get_mut(replacement)
+            .unwrap()
+            .document_metadata = Some(Box::new(oryn_dom::DocumentMetadata::html()));
+        state
+            .replace_initial_document(replacement, state.document_generation() + 1)
+            .unwrap();
+        // The replacement document is a new parent recipient: its first poll
+        // must present no acknowledgement from the previous Creator.
+        assert_eq!(state.native_platform.borrow().csp_cursor, 0);
+        assert_eq!(state.native_platform.borrow().storage_cursor, 0);
     }
     struct TestBackend(Mutex<(PermissionState, bool, u64)>);
     impl Backend for TestBackend {

@@ -504,6 +504,12 @@ pub(super) fn retire_publications(state: &V8BindingState) {
     navigation.pending_rejections.clear();
     navigation.publication_retry_at = None;
 }
+/// A reused initial Window keeps this state across its document replacement.
+/// An undrained update still names the replaced document's entries and URL,
+/// so it must not be reported for the replacement's native authority.
+pub(super) fn discard_replaced_document_history_update(state: &V8BindingState) {
+    state.navigation_api.borrow_mut().history_update.take();
+}
 pub(super) fn poll_publications(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,

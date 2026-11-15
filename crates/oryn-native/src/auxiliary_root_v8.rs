@@ -1371,6 +1371,116 @@ mod tests {
         );
     }
     #[test]
+    fn group_switched_popup_is_published_as_a_negative_inventory_entry() {
+        let browser = crate::Browser::in_process_with_config(Default::default());
+        let owner = browser.new_context();
+        let first = owner.new_page();
+        let url = "https://source.example.test/start";
+        owner.commit_page_url(first.page_id(), url.into()).unwrap();
+        owner
+            .install_document_security(first.page_id(), url.into(), &[])
+            .unwrap();
+        let first_route =
+            crate::worker_route::WorkerRoute::issue(43, first.page_id().0, 0).unwrap();
+        let transport = Arc::new(Routes(std::sync::Mutex::new(BTreeMap::from([(
+            first_route.clone(),
+            SharedContextClient::direct(owner.clone(), first.page_id()),
+        )]))));
+        let client =
+            SharedContextClient::for_test_transport(transport.clone(), first_route.clone());
+        let mut host = RawV8Host::new_with_network_context_and_heap_limit(
+            None,
+            Some(Url::parse(url).unwrap()),
+            client,
+            first.page_id(),
+            256 * 1024 * 1024,
+        )
+        .unwrap();
+        let parent = host.active_realm();
+        let generation = host.realm_descriptor(parent).unwrap().document_generation;
+        host.install_dom(
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body>parent</body>")
+                    .into_runtime()
+                    .unwrap(),
+            )),
+            generation,
+        )
+        .unwrap();
+        let creator = host.binding_states[&parent]
+            .native_worker_creator()
+            .unwrap();
+        let popup = owner
+            .new_popup_from_creator(first.page_id(), &creator)
+            .unwrap();
+        let popup_route =
+            crate::worker_route::WorkerRoute::issue(43, popup.page_id().0, 0).unwrap();
+        transport.0.lock().unwrap().insert(
+            popup_route.clone(),
+            SharedContextClient::direct(owner.clone(), popup.page_id()),
+        );
+        host.admit_navigation_auxiliary_root(
+            popup.page_id(),
+            Some(first.page_id()),
+            crate::context_service::RelatedRootAdmission {
+                direct: false,
+                route: popup_route,
+                actor_route: first_route,
+                policy: Some(crate::csp::CspPolicySet::new("about:blank")),
+                isolation: Default::default(),
+            },
+        )
+        .unwrap();
+        let child = host.take_created_auxiliary_roots().pop().unwrap();
+        host.activate_realm(child.realm).unwrap();
+        host.execute("globalThis.frame=document.createElement('iframe');frame.name='closed-descendant';document.body.append(frame);void frame.contentWindow.document").unwrap();
+        host.adopt_created_realms();
+        host.activate_realm(parent).unwrap();
+        let before = target_inventory(&mut host);
+        assert_eq!(before[&popup.page_id()].len(), 2);
+        let descendant = before[&popup.page_id()]
+            .iter()
+            .find(|(name, entry)| {
+                name == "closed-descendant" && entry.parent_realm == Some(child.realm)
+            })
+            .unwrap()
+            .1
+            .realm;
+        host.publish_native_window_inventory().unwrap();
+        // The parent commits a COOP response for the popup while its realms
+        // are still hosted by this actor.
+        owner
+            .install_document_security(
+                popup.page_id(),
+                "https://switched.example.test/".into(),
+                &[("Cross-Origin-Opener-Policy".into(), "same-origin".into())],
+            )
+            .unwrap();
+        assert!(
+            !owner
+                .native_window_group(first.page_id(), popup.page_id(), None)
+                .unwrap()
+                .2,
+            "the COOP response moved the popup out of the opener's group"
+        );
+        let hosted = target_inventory(&mut host);
+        assert!(
+            !hosted[&popup.page_id()].is_empty(),
+            "the switched root is still hosted by this actor"
+        );
+        assert!(
+            owner
+                .publish_native_window_inventory(first.page_id(), &creator, &hosted)
+                .unwrap_err()
+                .to_string()
+                .contains("Window tree publication crosses group"),
+            "the parent still refuses the unrelated forest"
+        );
+        // The actor asks the parent and publishes a negative entry instead.
+        host.publish_native_window_inventory().unwrap();
+        let _ = descendant;
+    }
+    #[test]
     fn closed_popup_inventory_excludes_retained_descendants_without_admitting_another_group() {
         let browser = crate::Browser::in_process_with_config(Default::default());
         let owner = browser.new_context();

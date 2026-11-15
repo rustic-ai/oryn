@@ -2002,6 +2002,17 @@ impl WorkerPage {
                 | RuntimeError::WorkerLimitExceeded { .. }
                 | RuntimeError::ProtocolViolation(_))
         ) {
+            // Discarding the worker revokes its route, which retires the page's
+            // navigation control with the bare `Retired` reason. Latch the
+            // request failure first so the stopped navigation names its cause.
+            if let Err(error) = &result
+                && let Some(inner) = self.context.upgrade()
+                && let Ok(control) = (BrowserContext { inner }).page_navigation_control(self.page_id)
+            {
+                let _ = control.stop_active(crate::navigation_control::NavigationStop::Failed(
+                    format!("worker retired after request failure: {error}"),
+                ));
+            }
             let pooled = matches!(
                 self.config.worker_lifecycle,
                 WorkerLifecycle::IsolatedPrewarmed { .. } | WorkerLifecycle::Recycled { .. }

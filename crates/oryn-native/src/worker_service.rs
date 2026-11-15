@@ -72,6 +72,15 @@ pub(super) fn committed_policy_is_potentially_trustworthy(
         })
 }
 
+/// HTML "matches about:blank": the query and fragment are unconstrained.
+/// Only the canonical serialization is admitted as a native policy URL.
+fn matches_about_blank(url: &str) -> bool {
+    url == "about:blank"
+        || (url.len() <= 65536
+            && url::Url::parse(url).is_ok_and(|parsed| {
+                parsed.scheme() == "about" && parsed.path() == "blank" && parsed.as_str() == url
+            }))
+}
 fn worker_lock_error(name: &str) -> WorkerError {
     WorkerError::new("InvalidStateError", format!("{name} lock poisoned"))
 }
@@ -3496,17 +3505,22 @@ impl BrowserContext {
             document_url,
         } = params;
 
-        if !matches!(
-            document_url,
-            "about:blank" | "about:srcdoc" | "about:neterror"
-        ) {
+        // An iframe whose src matches about:blank keeps its initial Document
+        // and only gains the attribute's query and fragment as its URL.
+        let blank_document = matches_about_blank(document_url);
+        if !blank_document && !matches!(document_url, "about:srcdoc" | "about:neterror") {
             return Err(RuntimeError::ProtocolViolation(
                 "inherited frame URL is not a native local document".into(),
             ));
         }
-        let policy = self
-            .window_worker_policy(page, parent, parent_generation, parent_epoch)?
-            .with_document_url(document_url.into());
+        let parent_policy =
+            self.window_worker_policy(page, parent, parent_generation, parent_epoch)?;
+        let inherited_self_url = parent_policy.document_self_url.clone();
+        let mut policy = parent_policy.with_document_url(document_url.into());
+        if blank_document {
+            // Same meta-origin inheritance as the exact about:blank URL.
+            policy.document_self_url = inherited_self_url;
+        }
         let (_, _, parent_origin) =
             self.window_worker_creator(page, parent, parent_generation, parent_epoch)?;
         let mut policies =
@@ -3574,10 +3588,21 @@ impl BrowserContext {
             ));
         }
         if let Some(existing) = policies.frames.get(&key) {
-            if existing.url != policy.url || !existing.headers.starts_with(&policy.headers) {
+            // Only an already inherited about:blank policy may take another
+            // about:blank URL. A response policy is never replaced here.
+            let same_blank_document = blank_document && matches_about_blank(&existing.url);
+            if (existing.url != policy.url && !same_blank_document)
+                || !existing.headers.starts_with(&policy.headers)
+            {
                 return Err(RuntimeError::ProtocolViolation(
                     "inherited frame policy cannot replace committed policy".into(),
                 ));
+            }
+            if existing.url != policy.url {
+                let document_self_url = existing.document_self_url.clone();
+                let mut updated = existing.clone().with_document_url(document_url.into());
+                updated.document_self_url = document_self_url;
+                policies.frames.insert(key, updated);
             }
         } else {
             if policies.frames.len() >= 4096 {
@@ -8489,6 +8514,75 @@ mod realm_metadata_regressions {
         );
     }
     #[test]
+    fn initial_about_blank_policy_admits_query_and_fragment_urls_only() {
+        let context = Browser::new().new_context();
+        let page = context.new_page();
+        let id = page.page_id();
+        context
+            .install_document_security(id, "https://top.test/".into(), &[])
+            .unwrap();
+        context
+            .handle_message_wire(
+                id,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let frame = "b".repeat(64);
+        context
+            .handle_message_wire(
+                id,
+                MessageRequest::RegisterWindow {
+                    frame: frame.clone(),
+                    document_generation: 2,
+                    stream_epoch: 0,
+                    origin: "https://top.test".into(),
+                    inherit_origin: Some(WindowTarget::Root),
+                },
+            )
+            .unwrap();
+        let inherit = |document_url: &str| {
+            context.inherit_frame_worker_policy_at_url(InheritedFramePolicyInputs {
+                page: id,
+                frame: frame.clone(),
+                generation: 2,
+                epoch: 0,
+                parent: &WindowTarget::Root,
+                parent_generation: 1,
+                parent_epoch: 0,
+                document_url,
+            })
+        };
+        inherit("about:blank").unwrap();
+        inherit("about:blank#foo").unwrap();
+        inherit("about:blank?foo").unwrap();
+        assert_eq!(
+            context
+                .window_worker_policy(id, &WindowTarget::Frame(frame.clone()), 2, 0)
+                .unwrap()
+                .url,
+            "about:blank?foo"
+        );
+        for rejected in [
+            "about:blank/x",
+            "about:blankx",
+            "about:srcdoc?foo",
+            "about:srcdoc",
+            "https://top.test/",
+        ] {
+            assert!(inherit(rejected).is_err(), "{rejected}");
+        }
+        assert_eq!(
+            context
+                .window_worker_policy(id, &WindowTarget::Frame(frame.clone()), 2, 0)
+                .unwrap()
+                .url,
+            "about:blank?foo"
+        );
+    }
+    #[test]
     fn frame_meta_restricts_only_exact_committed_frame_and_retirement_denies_mutation() {
         let context = Browser::new().new_context();
         let page = context.new_page();
@@ -8698,11 +8792,15 @@ impl BrowserContext {
             }
             // Logical close precedes renderer and message-endpoint retirement.
             // A retained forest must not be republished during that interval.
-            if !self.native_window_group(source, *page, None)?.2
-                || self.script_close_state(source, creator, *page, None)?
-            {
+            // The two refusals share a prefix; the suffix names which one fired.
+            if !self.native_window_group(source, *page, None)?.2 {
                 return Err(RuntimeError::ProtocolViolation(
-                    "Window tree publication crosses group".into(),
+                    "Window tree publication crosses group (target not in source group)".into(),
+                ));
+            }
+            if self.script_close_state(source, creator, *page, None)? {
+                return Err(RuntimeError::ProtocolViolation(
+                    "Window tree publication crosses group (target closing)".into(),
                 ));
             }
             let roots = inventory

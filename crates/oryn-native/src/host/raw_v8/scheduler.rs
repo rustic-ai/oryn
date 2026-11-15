@@ -141,7 +141,7 @@ impl RawV8Host {
             if let Some(exception) = exception {
                 let canceled =
                     oryn_js::v8_bindings::report_script_exception(scope, exception, message, false)
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                 if !canceled {
                     return Err(HostError::Execution(detail));
                 }
@@ -156,7 +156,7 @@ impl RawV8Host {
         }
         #[cfg(unix)]
         publish_local_window_inventory(scope)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         Ok(())
     }
 
@@ -204,7 +204,7 @@ impl RawV8Host {
                 let context = v8::Local::new(handle_scope, &context);
                 let scope = &mut v8::ContextScope::new(handle_scope, context);
                 delivered += deliver_mutation_observers(scope, &state, &mutations)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 if _execution_deadline.expired() || scope.is_execution_terminating() {
                     scope.cancel_terminate_execution();
                     reset_mutation_observer_microtask_after_termination(scope);
@@ -214,11 +214,11 @@ impl RawV8Host {
                 }
                 delivered += usize::from(
                     fixup_focus_eligibility(scope, &state)
-                        .map_err(|error| HostError::Execution(error.to_string()))?,
+                        .map_err(|error| crate::host::host_execution_error(&error))?,
                 );
                 delivered += usize::from(
                     deliver_selection_change(scope, &state)
-                        .map_err(|error| HostError::Execution(error.to_string()))?,
+                        .map_err(|error| crate::host::host_execution_error(&error))?,
                 );
                 queue_mutation_observer_microtask(scope);
                 scope.perform_microtask_checkpoint();
@@ -232,7 +232,7 @@ impl RawV8Host {
             }
             dom.borrow_mut()
                 .release_mutation_roots(&mutations)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             if crate::native_timing::enabled() {
                 // Observe only after exact lease acknowledgement has succeeded.
                 let realm = self.active_realm;
@@ -482,7 +482,7 @@ impl RawV8Host {
                     let context = v8::Local::new(handles, &context);
                     let scope = &mut v8::ContextScope::new(handles, context);
                     let completed = state.drain_platform_completions(scope, 1)
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     if completed == 0 { break; }
                     delivered += completed;
                     queue_mutation_observer_microtask(scope);
@@ -493,7 +493,7 @@ impl RawV8Host {
                         return Err(HostError::LimitExceeded { resource: "wall time".into() });
                     }
                     state.finish_platform_task_checkpoint()
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                 }
             }
         }
@@ -520,7 +520,7 @@ impl RawV8Host {
             let scope = &mut v8::ContextScope::new(handles, context);
             delivered +=
                 oryn_js::v8_bindings::poll_native_input_defaults(scope, &state, Instant::now())
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         let selection_realms = self
             .binding_states
@@ -543,22 +543,22 @@ impl RawV8Host {
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.selection");
                 oryn_js::v8_bindings::poll_native_selection_defaults(scope, &state, Instant::now())
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
             };
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.media_queries");
                 oryn_js::v8_bindings::poll_native_media_queries(scope, &state)
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
             };
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.visual_viewport");
                 oryn_js::v8_bindings::poll_native_visual_viewport(scope, &state)
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
             };
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.platform");
                 oryn_js::v8_bindings::poll_native_platform(scope, &state)
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
             };
         }
         while delivered < 1024 {
@@ -611,7 +611,7 @@ impl RawV8Host {
                 } else {
                     oryn_js::v8_bindings::deliver_stylesheet_event(scope, &state)
                 }
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
                 queue_mutation_observer_microtask(scope);
                 scope.perform_microtask_checkpoint();
                 if deadline.expired() || scope.is_execution_terminating() {
@@ -1039,7 +1039,7 @@ impl RawV8Host {
                 // must run before the next completion is delivered.
                 let completed = state
                     .drain_platform_completions(scope, 1)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 pass += completed;
                 // A preceding realm's task does not authorize an additional
                 // post-task checkpoint for this realm's empty completion probe.
@@ -1059,7 +1059,7 @@ impl RawV8Host {
                     }
                     state
                         .finish_platform_task_checkpoint()
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                 }
             }
             delivered += pass;

@@ -170,6 +170,72 @@ pub enum HostError {
     LimitExceeded { resource: String },
 }
 
+/// Display text of `oryn_js::v8_bindings::V8BindingError::JavaScriptException`.
+const PENDING_JAVASCRIPT_EXCEPTION_TEXT: &str = "JavaScript argument conversion threw";
+
+/// Stringify a failure from a native (non-callback) entry point.
+///
+/// A pending JavaScript exception carries no detail of its own: its text is
+/// the same wherever it is produced, so a failed navigation could not be traced
+/// to the native call that let it escape. Name that call. Every other failure
+/// keeps its exact text.
+#[cfg_attr(not(feature = "v8-host"), allow(dead_code))]
+#[track_caller]
+pub(crate) fn host_execution_error(error: &dyn std::fmt::Display) -> HostError {
+    let detail = error.to_string();
+    if detail == PENDING_JAVASCRIPT_EXCEPTION_TEXT {
+        let caller = std::panic::Location::caller();
+        return HostError::Execution(format!(
+            "{detail} (native caller {}:{})",
+            caller.file(),
+            caller.line()
+        ));
+    }
+    HostError::Execution(detail)
+}
+
+#[cfg(test)]
+mod host_execution_error_tests {
+    use super::{HostError, PENDING_JAVASCRIPT_EXCEPTION_TEXT, host_execution_error};
+
+    #[test]
+    fn pending_exception_names_its_native_caller_and_other_failures_keep_their_text() {
+        let line = line!() + 1;
+        let labelled = host_execution_error(&PENDING_JAVASCRIPT_EXCEPTION_TEXT);
+        let expected = format!(
+            "{PENDING_JAVASCRIPT_EXCEPTION_TEXT} (native caller {}:{line})",
+            file!()
+        );
+        assert!(
+            matches!(&labelled, HostError::Execution(detail) if *detail == expected),
+            "{labelled:?}"
+        );
+        let through_closure: Result<(), HostError> = Err(PENDING_JAVASCRIPT_EXCEPTION_TEXT)
+            .map_err(|error| host_execution_error(&error));
+        assert!(
+            matches!(&through_closure, Err(HostError::Execution(detail))
+                if detail.starts_with(PENDING_JAVASCRIPT_EXCEPTION_TEXT)
+                    && detail.contains(file!())),
+            "{through_closure:?}"
+        );
+        let plain = host_execution_error(&"generated binding X.y is not implemented");
+        assert!(
+            matches!(&plain, HostError::Execution(detail)
+                if detail == "generated binding X.y is not implemented"),
+            "{plain:?}"
+        );
+    }
+
+    #[cfg(feature = "v8-host")]
+    #[test]
+    fn pending_exception_text_matches_the_binding_error() {
+        assert_eq!(
+            oryn_js::v8_bindings::V8BindingError::JavaScriptException.to_string(),
+            PENDING_JAVASCRIPT_EXCEPTION_TEXT
+        );
+    }
+}
+
 pub struct DisabledHost;
 
 impl JavaScriptHost for DisabledHost {
@@ -1256,6 +1322,13 @@ mod raw_v8 {
                     | PlatformHostRequest::PrefetchStart { .. }
                     | PlatformHostRequest::XsltStart { .. }
             );
+            let network_gate = if is_http_start {
+                Some(&HOST_NETWORK_STARTS)
+            } else if matches!(&request, PlatformHostRequest::HttpRead { .. }) {
+                Some(&HOST_NETWORK_READS)
+            } else {
+                None
+            };
             let is_cancellable_start = is_http_start
                 || matches!(
                     &request,
@@ -1350,7 +1423,22 @@ mod raw_v8 {
                     if retired.load(Ordering::Acquire)&&!keepalive {
                         return;
                     }
+                    // Queue behind the bounded cohort. A realm retired while
+                    // queued leaves exactly as the pre-start check above does.
+                    let permit = match network_gate {
+                        Some(gate) => {
+                            let Some(permit) = gate
+                                .acquire(&|| !keepalive && retired.load(Ordering::Acquire))
+                            else {
+                                return;
+                            };
+                            Some(permit)
+                        }
+                        None => None,
+                    };
                     let result = execute_platform_request(&context, operation_id, request,creator,request_id,keepalive_token.as_deref());
+                    // Release before delivery: completion handling is not parent I/O.
+                    drop(permit);
                     if let Some(reply)=&reply{
                         reply.attach(&result);
                         if let Some(socket)=reply.socket_id(){sockets.lock().unwrap_or_else(|error|error.into_inner()).insert(socket,reply.clone());}
@@ -1521,6 +1609,162 @@ mod raw_v8 {
 
     #[cfg(test)]
     std::thread_local! { static FAIL_NETWORK_LAUNCH_ONCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+
+    /// Every HTTP stream start and body read blocks one context-IPC pending
+    /// slot until the parent answers, and that table holds 32 operations for
+    /// the whole worker. Admit bounded cohorts and queue the rest in arrival
+    /// order, so page fan-out never exhausts the slots that navigation
+    /// milestones, event polls and cleanup acknowledgements need. Starts and
+    /// reads are bounded separately: idle body reads cannot hold back starts.
+    #[cfg(unix)]
+    const HOST_NETWORK_START_LIMIT: usize = 12;
+    #[cfg(unix)]
+    const HOST_NETWORK_READ_LIMIT: usize = 12;
+    #[cfg(unix)]
+    static HOST_NETWORK_STARTS: HostNetworkGate = HostNetworkGate::new(HOST_NETWORK_START_LIMIT);
+    #[cfg(unix)]
+    static HOST_NETWORK_READS: HostNetworkGate = HostNetworkGate::new(HOST_NETWORK_READ_LIMIT);
+
+    #[cfg(unix)]
+    struct HostNetworkGateState {
+        active: usize,
+        next: u64,
+        waiting: std::collections::VecDeque<u64>,
+    }
+    #[cfg(unix)]
+    struct HostNetworkGate {
+        state: Mutex<HostNetworkGateState>,
+        changed: Condvar,
+        limit: usize,
+    }
+    #[cfg(unix)]
+    struct HostNetworkPermit<'a>(&'a HostNetworkGate);
+
+    #[cfg(unix)]
+    impl HostNetworkGate {
+        const fn new(limit: usize) -> Self {
+            Self {
+                state: Mutex::new(HostNetworkGateState {
+                    active: 0,
+                    next: 0,
+                    waiting: std::collections::VecDeque::new(),
+                }),
+                changed: Condvar::new(),
+                limit,
+            }
+        }
+
+        /// Wait for a permit in arrival order. `abandoned` is sampled under the
+        /// gate lock while queued and must not block; when it reports true the
+        /// caller leaves the queue without ever having held a permit.
+        fn acquire(&self, abandoned: &dyn Fn() -> bool) -> Option<HostNetworkPermit<'_>> {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let ticket = state.next;
+            state.next = state.next.wrapping_add(1);
+            state.waiting.push_back(ticket);
+            loop {
+                if abandoned() {
+                    state.waiting.retain(|waiting| *waiting != ticket);
+                    drop(state);
+                    // The next waiter may now be at the front of the queue.
+                    self.changed.notify_all();
+                    return None;
+                }
+                if state.active < self.limit && state.waiting.front() == Some(&ticket) {
+                    state.waiting.pop_front();
+                    state.active += 1;
+                    drop(state);
+                    self.changed.notify_all();
+                    return Some(HostNetworkPermit(self));
+                }
+                // Abandonment has no notifier of its own; resample periodically.
+                state = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HostNetworkPermit<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.active -= 1;
+            drop(state);
+            self.0.changed.notify_all();
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod host_network_gate_tests {
+        use super::*;
+
+        #[test]
+        fn excess_requests_queue_in_arrival_order_and_never_fail() {
+            static GATE: HostNetworkGate = HostNetworkGate::new(1);
+            let held = GATE.acquire(&|| false).unwrap();
+            let (admitted, order) = mpsc::channel();
+            let mut waiters = Vec::new();
+            for index in 0..3_u64 {
+                let admitted = admitted.clone();
+                waiters.push(std::thread::spawn(move || {
+                    let permit = GATE.acquire(&|| false).unwrap();
+                    admitted.send(index).unwrap();
+                    drop(permit);
+                }));
+                // Each waiter joins the queue before the next one is launched.
+                while GATE.state.lock().unwrap().waiting.len() <= index as usize {
+                    std::thread::yield_now();
+                }
+            }
+            assert!(order.try_recv().is_err());
+            assert_eq!(GATE.state.lock().unwrap().active, 1);
+            drop(held);
+            for index in 0..3_u64 {
+                assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), index);
+            }
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+            let state = GATE.state.lock().unwrap();
+            assert_eq!((state.active, state.waiting.len()), (0, 0));
+        }
+
+        #[test]
+        fn abandoned_waiter_leaves_the_queue_without_a_permit() {
+            static GATE: HostNetworkGate = HostNetworkGate::new(1);
+            let held = GATE.acquire(&|| false).unwrap();
+            let retired = Arc::new(AtomicBool::new(false));
+            let observed = retired.clone();
+            let abandoned = std::thread::spawn(move || {
+                GATE.acquire(&|| observed.load(Ordering::Acquire)).is_none()
+            });
+            while GATE.state.lock().unwrap().waiting.is_empty() {
+                std::thread::yield_now();
+            }
+            let (admitted, order) = mpsc::channel();
+            let behind = std::thread::spawn(move || {
+                let permit = GATE.acquire(&|| false).unwrap();
+                admitted.send(()).unwrap();
+                drop(permit);
+            });
+            while GATE.state.lock().unwrap().waiting.len() < 2 {
+                std::thread::yield_now();
+            }
+            retired.store(true, Ordering::Release);
+            assert!(abandoned.join().unwrap());
+            // The retired waiter never consumed capacity or blocked its successor.
+            assert_eq!(GATE.state.lock().unwrap().active, 1);
+            assert!(order.try_recv().is_err());
+            drop(held);
+            order.recv_timeout(Duration::from_secs(5)).unwrap();
+            behind.join().unwrap();
+            let state = GATE.state.lock().unwrap();
+            assert_eq!((state.active, state.waiting.len()), (0, 0));
+        }
+    }
 
     fn spawn_host_network_task(
         name: String,
@@ -2085,10 +2329,10 @@ mod raw_v8 {
             };
             let base = parent
                 .native_document_base_url(true)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let source = Url::parse(&base)
                 .and_then(|base| base.join(&src))
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             (
                 allow,
                 source.to_string(),
@@ -2168,12 +2412,12 @@ mod raw_v8 {
                     .dom()
                     .borrow_mut()
                     .set_document_nonce_hiding(state.document_root(), hide_nonces)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 sync_native_document_domain(scope, context, &state)?;
                 install_parent_document_provenance(&state, &endpoint);
                 state
                     .refresh_document_provenance()
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 // The stable frame token exists now, before the parent can
                 // enqueue its first response-producing navigation.
                 if !context
@@ -2188,25 +2432,25 @@ mod raw_v8 {
                         page_id: endpoint.page_id,
                         creator: parent
                             .native_worker_creator()
-                            .map_err(|error| HostError::Execution(error.to_string()))?,
+                            .map_err(|error| crate::host::host_execution_error(&error))?,
                         frame: frame.message_token.clone(),
                         source: container_source,
                         allow: container_allow,
                     }) {
                     Ok(ContextServiceResponse::DeferredFetchResult { result: Ok(()) }) => Ok(()),
                     Ok(ContextServiceResponse::DeferredFetchResult { result: Err(error) }) => {
-                        Err(HostError::Execution(error.to_string()))
+                        Err(crate::host::host_execution_error(&error))
                     }
                     Ok(_) => Err(HostError::Execution(
                         "deferred container reservation response mismatch".into(),
                     )),
-                    Err(error) => Err(HostError::Execution(error.to_string())),
+                    Err(error) => Err(crate::host::host_execution_error(&error)),
                 }
             }
             Ok(_) => Err(HostError::Execution(
                 "inherited frame policy response mismatch".into(),
             )),
-            Err(error) => Err(HostError::Execution(error.to_string())),
+            Err(error) => Err(crate::host::host_execution_error(&error)),
         }
     }
 
@@ -2302,7 +2546,7 @@ mod raw_v8 {
         let frame_modals_allowed = dom
             .borrow()
             .attribute_in_null_namespace(frame, "sandbox")
-            .map_err(|error| HostError::Execution(error.to_string()))?
+            .map_err(|error| crate::host::host_execution_error(&error))?
             .is_none_or(|tokens| {
                 tokens
                     .split_ascii_whitespace()
@@ -2315,19 +2559,19 @@ mod raw_v8 {
             let parent_scope = &mut v8::ContextScope::new(scope, parent);
             let _retained_scope = active
                 .enter_retained_allocation(parent_scope)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             active
                 .native_frame_content_size(frame)
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .unwrap_or((300., 150.))
         };
         active
             .install_initial_frame_layout(&child_state, width, height)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         child_state.set_document_focus_admission(native_document_focus_admitted);
         child_state
             .set_frame_viewport_parent(&active, frame)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         if let Some(previous) = lifetime.child.borrow().upgrade()
             && !Rc::ptr_eq(&previous, &child_state)
         {
@@ -2339,7 +2583,7 @@ mod raw_v8 {
         let frame_storage_access_allowed = dom
             .borrow()
             .attribute_in_null_namespace(frame, "sandbox")
-            .map_err(|error| HostError::Execution(error.to_string()))?
+            .map_err(|error| crate::host::host_execution_error(&error))?
             .is_none_or(|tokens| {
                 tokens.split_ascii_whitespace().any(|token| {
                     token.eq_ignore_ascii_case("allow-storage-access-by-user-activation")
@@ -2353,7 +2597,7 @@ mod raw_v8 {
         let frame_automatic_allowed = dom
             .borrow()
             .attribute_in_null_namespace(frame, "sandbox")
-            .map_err(|error| HostError::Execution(error.to_string()))?
+            .map_err(|error| crate::host::host_execution_error(&error))?
             .is_none_or(|tokens| {
                 tokens
                     .split_ascii_whitespace()
@@ -2382,7 +2626,7 @@ mod raw_v8 {
                     endpoint.page_id,
                     lifetime.message_token.clone(),
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             *lifetime.deferred_cleanup.borrow_mut() = Some(lease);
         }
         #[cfg(unix)]
@@ -2433,10 +2677,10 @@ mod raw_v8 {
                         Url::parse(
                             &active
                                 .native_document_base_url(true)
-                                .map_err(|error| HostError::Execution(error.to_string()))?,
+                                .map_err(|error| crate::host::host_execution_error(&error))?,
                         )
                         .and_then(|base| base.join(raw))
-                        .map_err(|error| HostError::Execution(error.to_string()))?
+                        .map_err(|error| crate::host::host_execution_error(&error))?
                         .to_string(),
                     )
                 };
@@ -2557,7 +2801,7 @@ mod raw_v8 {
             .is_some_and(|initial| !initial.committed.get())
         {
             publish_local_window_inventory(scope)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         let captured = child_state
             .dom()
@@ -2570,7 +2814,7 @@ mod raw_v8 {
         if !captured && !context_has_parent_platform(scope, child) {
             child_state
                 .refresh_document_provenance()
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         if !context_has_parent_platform(scope, child) {
             let scope = &mut v8::ContextScope::new(scope, child);
@@ -2877,13 +3121,13 @@ mod raw_v8 {
                 let document = parsed.document;
                 let runtime = parsed
                     .into_runtime()
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 (Rc::new(RefCell::new(runtime)), document)
             } else {
                 let document = dom
                     .borrow_mut()
                     .import_subtree(&parsed.dom, parsed.document)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 (dom.clone(), document)
             };
             let ancestor_policy = dom
@@ -2950,15 +3194,15 @@ mod raw_v8 {
                     let parent_scope = &mut v8::ContextScope::new(scope, parent);
                     let _retained_scope = state
                         .enter_retained_allocation(parent_scope)
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     state
                         .native_frame_content_size(frame)
-                        .map_err(|error| HostError::Execution(error.to_string()))?
+                        .map_err(|error| crate::host::host_execution_error(&error))?
                         .unwrap_or((300., 150.))
                 };
                 state
                     .install_initial_frame_layout(&child_state, width, height)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             let parent_window = parent.global(scope);
             let child_window = child.global(scope);
@@ -2973,9 +3217,9 @@ mod raw_v8 {
                     child_window,
                     parent_window,
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::set_native_window_top(child_scope, child_window, top)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             bind_native_frame_lifetime(scope, parent, child, frame)?;
             let child_window = v8::Global::new(scope, child_window);
@@ -2988,11 +3232,11 @@ mod raw_v8 {
                 state.set_frame_committed_window(frame, child_window);
                 dom.borrow_mut()
                     .set_hosted_document(frame, Some(document))
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 let element = {
                     let parent_scope = &mut v8::ContextScope::new(scope, parent);
                     wrap_node(parent_scope, &state, frame)
-                        .map_err(|error| HostError::Execution(error.to_string()))?
+                        .map_err(|error| crate::host::host_execution_error(&error))?
                 };
                 let child_scope = &mut v8::ContextScope::new(scope, child);
                 let window = child.global(child_scope);
@@ -3001,13 +3245,13 @@ mod raw_v8 {
                     window,
                     element,
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::set_native_window_frame_element(
                     child_scope,
                     window,
                     Some(element),
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             Ok(())
         })();
@@ -3328,7 +3572,7 @@ mod raw_v8 {
             }
             let scope = &mut v8::ContextScope::new(scope, *parent_context);
             oryn_js::v8_bindings::focus_embedding_frame(scope, parent, *frame)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         if lifetimes.iter().any(|frame| {
             frame.closed.get()
@@ -3365,7 +3609,7 @@ mod raw_v8 {
         }
         let scope = &mut v8::ContextScope::new(scope, context);
         oryn_js::v8_bindings::focus_browsing_context(scope, &target)
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
     }
 
     fn native_window_focus_callback(
@@ -4216,7 +4460,7 @@ mod raw_v8 {
                 .borrow()
                 .arena()
                 .get(state.document_root())
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .document_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.relaxed_domain.get())
@@ -4350,7 +4594,7 @@ mod raw_v8 {
             previous.retire_execution();
             #[cfg(test)]
             if FAIL_REPLACEMENT_RETIREMENT.with(|flag|flag.replace(false)){return Err(HostError::Execution("injected replacement retirement failure".into()))}
-            previous.retire_native_font_promises(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+            previous.retire_native_font_promises(scope).map_err(|error|crate::host::host_execution_error(&error))?;
             if scope.is_execution_terminating()||previous.execution_suspended(){return Err(HostError::Execution("replacement font retirement interrupted".into()))}
         }
         if let Some(previous) = &previous
@@ -4390,7 +4634,7 @@ mod raw_v8 {
             document_generation,
             document,
         )
-        .map_err(|error| HostError::Execution(error.to_string()))?;
+        .map_err(|error| crate::host::host_execution_error(&error))?;
         record_realm_memory(scope, "document_bindings_installed_memory", realm);
         // Generated global-interface bindings install their own name/opener
         // descriptors. Native browser-context accessors must be installed last
@@ -4398,7 +4642,7 @@ mod raw_v8 {
         install_native_window_lifecycle(scope, context)?;
         state
             .initialize_navigation_timing(timing, url, opaque)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         context.remove_slot::<NativeNavigationTimingSeed>();
         #[cfg(unix)]
         if previous
@@ -4447,7 +4691,7 @@ mod raw_v8 {
                     .expect("watchdog installed")
                     .clone(),
             )
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         #[cfg(unix)]
         if let Some(platform_context) = platform_context {
             state
@@ -4456,7 +4700,7 @@ mod raw_v8 {
                     platform_context.client.clone(),
                     platform_context.page_id,
                 )))
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             scope.set_slot(oryn_js::v8_bindings::NativeWindowTreePublisher(
                 publish_local_window_inventory,
             ));
@@ -4678,7 +4922,7 @@ mod raw_v8 {
         {
             state
                 .refresh_document_provenance()
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         if let Some(previous) = previous {
             previous.retire_execution();
@@ -4707,7 +4951,7 @@ mod raw_v8 {
         // CSS demand explicitly when this document has no resource authority.
         state
             .finalize_css_image_backend()
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         Ok(state)
     }
 
@@ -4759,7 +5003,7 @@ mod raw_v8 {
             let creator_scope = &mut v8::ContextScope::new(scope, creator);
             Some(
                 oryn_js::v8_bindings::document_base_url(creator_scope, &state, true)
-                    .map_err(|error| HostError::Execution(error.to_string()))?,
+                    .map_err(|error| crate::host::host_execution_error(&error))?,
             )
         } else {
             None
@@ -4858,7 +5102,7 @@ mod raw_v8 {
                 .dom()
                 .borrow_mut()
                 .set_document_nonce_hiding(child.document_root(), hide)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         local
             .get_slot::<V8BindingState>()
@@ -4881,7 +5125,7 @@ mod raw_v8 {
                 .get_slot::<V8BindingState>()
                 .expect("successful document installation has binding state")
                 .set_document_referrer_policy(&policy)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
         }
         Ok((realm, context))
     }
@@ -5057,7 +5301,7 @@ mod raw_v8 {
                         message,
                         muted_errors,
                     )
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
                 } else {
                     false
                 };
@@ -5091,7 +5335,7 @@ mod raw_v8 {
                         message,
                         muted_errors,
                     )
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                     if !canceled {
                         result = Err(HostError::Execution(detail));
                     }
@@ -5625,7 +5869,7 @@ mod raw_v8 {
                 Ok(ContextServiceResponse::MessageWire { result: Err(error) }) => {
                     Err(HostError::Execution(error))
                 }
-                Err(error) => Err(HostError::Execution(error.to_string())),
+                Err(error) => Err(crate::host::host_execution_error(&error)),
                 _ => Err(HostError::Execution(
                     "cache restore identity mismatch".into(),
                 )),
@@ -5658,7 +5902,7 @@ mod raw_v8 {
                 Ok(_) => Err(HostError::Execution(
                     "restored document authority response mismatch".into(),
                 )),
-                Err(error) => Err(HostError::Execution(error.to_string())),
+                Err(error) => Err(crate::host::host_execution_error(&error)),
             }
         }
 
@@ -5721,7 +5965,7 @@ mod raw_v8 {
                 Ok(ContextServiceResponse::MessageWire { result: Err(error) }) => {
                     Err(HostError::Execution(error))
                 }
-                Err(error) => Err(HostError::Execution(error.to_string())),
+                Err(error) => Err(crate::host::host_execution_error(&error)),
                 _ => Err(HostError::Execution(
                     "rollback cache park response mismatch".into(),
                 )),
@@ -6007,7 +6251,7 @@ mod raw_v8 {
                     page_id,
                     document_url,
                 })
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let ContextServiceResponse::NativeDocumentAuthority {
                 serialized,
                 opaque_key,
@@ -6085,7 +6329,7 @@ mod raw_v8 {
                     page_id,
                     document_url,
                 })
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let ContextServiceResponse::NativeDocumentAuthority {
                 serialized,
                 opaque_key,
@@ -6593,7 +6837,7 @@ mod raw_v8 {
             }
             state
                 .native_target_selector(source, xpath)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn document_load_cancellation_epoch(&self, realm: RealmId) -> Option<u64> {
             self.binding_states
@@ -6615,7 +6859,7 @@ mod raw_v8 {
             {
                 state
                     .stop_pending_document_load()
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             Ok(())
         }
@@ -6685,7 +6929,7 @@ mod raw_v8 {
                     .dom()
                     .borrow()
                     .attribute(frame, "referrerpolicy")
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
                     .unwrap_or("")
                     .to_owned();
                 child_state.set_location_ancestor_origins(
@@ -6700,7 +6944,7 @@ mod raw_v8 {
                 let parent_scope = &mut v8::ContextScope::new(scope, parent);
                 let top = oryn_js::v8_bindings::native_window_top(parent_scope, parent_window);
                 let element = wrap_node(parent_scope, &state, frame)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 (top, element)
             };
             {
@@ -6710,21 +6954,21 @@ mod raw_v8 {
                     child_window,
                     parent_window,
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::set_native_window_top(child_scope, child_window, top)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::set_native_window_embedding_frame(
                     child_scope,
                     child_window,
                     element,
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::set_native_window_frame_element(
                     child_scope,
                     child_window,
                     same_origin.then_some(element),
                 )
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             let window = v8::Global::new(scope, child_window);
             state.set_frame_window(frame, window.clone());
@@ -6824,7 +7068,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::prepare_event_handler_attribute(scope, &state, node, name)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn set_document_readiness(
@@ -6846,7 +7090,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::set_document_readiness(scope, &state, readiness)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub(crate) fn stage_snapshot_inline_styles(
@@ -6857,14 +7101,14 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("snapshot style document absent".into()))?
                 .stage_snapshot_inline_styles(nodes)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn release_snapshot_inline_style(&self, node: NodeId) -> Result<(), HostError> {
             self.binding_states
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("snapshot style document absent".into()))?
                 .release_snapshot_inline_style(node)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn set_document_nonce_hiding(&self, hide: bool) -> Result<(), HostError> {
             let state = self
@@ -6875,7 +7119,7 @@ mod raw_v8 {
                 .dom()
                 .borrow_mut()
                 .set_document_nonce_hiding(state.document_root(), hide)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn capture_local_script_policy(
             &self,
@@ -6884,28 +7128,28 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("script policy realm absent".into()))?
                 .capture_local_script_policy()
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn script_fallback_encoding(&self, script: NodeId) -> Result<String, HostError> {
             self.binding_states
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("script encoding realm absent".into()))?
                 .script_fallback_encoding(script)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn capture_script_policy(&self) -> Result<Option<String>, HostError> {
             self.binding_states
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("script policy realm absent".into()))?
                 .capture_script_policy()
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn reconcile_inline_style_policy(&self) -> Result<(), HostError> {
             self.binding_states
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("inline style document absent".into()))?
                 .reconcile_inline_style_policy()
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn prepare_document_event_handlers(&mut self) -> Result<(), HostError> {
             let state = self
@@ -6927,7 +7171,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::prepare_document_event_handlers(scope, &state)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         /// Historical reproduction only. Feature-off production does not install
@@ -6959,7 +7203,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::set_historical_input_authority(scope, &state, enabled)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_document_lifecycle(
@@ -6992,7 +7236,7 @@ mod raw_v8 {
             oryn_js::v8_bindings::dispatch_document_lifecycle(scope, &state, content_loaded)
                 .map_err(|error| {
                     record_frame_binding_error(&error);
-                    HostError::Execution(error.to_string())
+                    crate::host::host_execution_error(&error)
                 })
         }
 
@@ -7003,7 +7247,7 @@ mod raw_v8 {
                         resource.into(),
                     ))
                 }
-                error => HostError::Execution(error.to_string()),
+                error => crate::host::host_execution_error(&error),
             }
         }
 
@@ -7120,7 +7364,7 @@ mod raw_v8 {
                     started,
                 },
             )
-            .map_err(|error| HostError::Execution(error.to_string()));
+            .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -7180,7 +7424,7 @@ mod raw_v8 {
                 success,
                 insertion_point,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn dispatch_script_completion(
             &mut self,
@@ -7198,7 +7442,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::dispatch_script_completion(scope, &state, script, success)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_frame_load(
@@ -7242,7 +7486,7 @@ mod raw_v8 {
             oryn_js::v8_bindings::dispatch_frame_load(scope, &state, frame)
                 .map_err(|error| {
                     record_frame_binding_error(&error);
-                    HostError::Execution(error.to_string())
+                    crate::host::host_execution_error(&error)
                 })
         }
 
@@ -7272,7 +7516,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::v8_bindings::serialize_native_extraction(scope, &state, roots)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn automation_dom(&self, realm: RealmId) -> Option<SharedDom> {
             self.binding_states
@@ -7296,7 +7540,7 @@ mod raw_v8 {
                 .ok_or_else(|| HostError::Execution("script-close Document inactive".into()))?;
             let creator = state
                 .native_worker_creator()
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             if !matches!(
                 &creator,
                 oryn_js::worker_wire::Creator::Window {
@@ -7326,11 +7570,11 @@ mod raw_v8 {
             if self.context_endpoint_for_realm(realm).is_some() {
                 return state
                     .native_worker_creator()
-                    .map_err(|error| HostError::Execution(error.to_string()));
+                    .map_err(|error| crate::host::host_execution_error(&error));
             }
             state
                 .native_local_creator_identity()
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn reserve_frame_deferred_quota(
             &mut self,
@@ -7372,7 +7616,7 @@ mod raw_v8 {
             {
                 let creator = state
                     .native_worker_creator()
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 return match endpoint.client.request(
                     ContextServiceRequest::ReserveDeferredContainer {
                         page_id: endpoint.page_id,
@@ -7384,12 +7628,12 @@ mod raw_v8 {
                 ) {
                     Ok(ContextServiceResponse::DeferredFetchResult { result: Ok(()) }) => Ok(()),
                     Ok(ContextServiceResponse::DeferredFetchResult { result: Err(error) }) => {
-                        Err(HostError::Execution(error.to_string()))
+                        Err(crate::host::host_execution_error(&error))
                     }
                     Ok(_) => Err(HostError::Execution(
                         "deferred container reservation response mismatch".into(),
                     )),
-                    Err(error) => Err(HostError::Execution(error.to_string())),
+                    Err(error) => Err(crate::host::host_execution_error(&error)),
                 };
             }
             let scope = &mut v8::ContextScope::new(scope, context);
@@ -7419,7 +7663,7 @@ mod raw_v8 {
                 .borrow()
                 .arena()
                 .node_document(form)
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .ok_or_else(|| HostError::Execution("form owner Document missing".into()))?;
             if let Some(state) = self
                 .binding_states
@@ -7428,13 +7672,13 @@ mod raw_v8 {
             {
                 return state
                     .document_provenance(document)
-                    .map_err(|error| HostError::Execution(error.to_string()));
+                    .map_err(|error| crate::host::host_execution_error(&error));
             }
             let result = dom
                 .borrow()
                 .arena()
                 .get(document)
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .document_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.provenance.clone());
@@ -7456,7 +7700,7 @@ mod raw_v8 {
                 .borrow()
                 .arena()
                 .node_document(form)
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .ok_or_else(|| HostError::Execution("form owner Document missing".into()))?;
             if let Some(owner) = self
                 .binding_states
@@ -7465,7 +7709,7 @@ mod raw_v8 {
             {
                 source.source_domain_key =
                     oryn_js::navigation_api::document_domain_access_key(owner, document)
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             source.source_element = transaction.navigation_source.source_element;
             source.source_element_object =
@@ -7659,7 +7903,7 @@ mod raw_v8 {
                             creator,
                             value: Some(name.clone()),
                         })
-                        .map_err(|error| HostError::Execution(error.to_string()))?
+                        .map_err(|error| crate::host::host_execution_error(&error))?
                     {
                         ContextServiceResponse::WindowTargetName { value } if value == name => {}
                         _ => {
@@ -7730,7 +7974,7 @@ mod raw_v8 {
                             creator,
                             value: None,
                         })
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     let ContextServiceResponse::WindowTargetName { value } = response else {
                         return Err(HostError::Execution(
                             "invalid native target name response".into(),
@@ -7828,7 +8072,7 @@ mod raw_v8 {
                 let record = dom
                     .arena()
                     .get(node)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 if dom.embedded_content_kind(node).is_some_and(|kind| {
                     kind.creates_initial_document() || owner.frame_window(node).is_some()
                 }) {
@@ -7836,7 +8080,7 @@ mod raw_v8 {
                 }
                 let shadow = dom
                     .attached_shadow_root(node, false)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 pending.extend(
                     record
                         .children
@@ -7982,7 +8226,7 @@ mod raw_v8 {
                 navigation_type,
                 disclose_activation,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         #[cfg(all(unix, test))]
@@ -8007,7 +8251,7 @@ mod raw_v8 {
             let rollback = endpoint
                 .client
                 .reserve_auxiliary_rollback(endpoint.page_id)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             create_admitted_auxiliary_root(
                 scope,
                 page_id,
@@ -8103,7 +8347,7 @@ mod raw_v8 {
                 form_data,
                 download,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn admit_native_navigation(
             &mut self,
@@ -8122,7 +8366,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::admit_native_navigation(scope, url, replace, reload, source)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn admit_native_history_traversal(
             &mut self,
@@ -8140,7 +8384,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::admit_native_history_traversal(scope, destination)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn native_navigation_matches(
             &self,
@@ -8166,7 +8410,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::abort_native_navigation(scope, token)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn settle_joint_navigation_without_commit(
             &mut self,
@@ -8187,7 +8431,7 @@ mod raw_v8 {
                 token,
                 selected_destination,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn fail_native_navigation(
             &mut self,
@@ -8204,7 +8448,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::fail_native_navigation(scope, token, failure)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn joint_history_route(&self) -> Result<String, HostError> {
@@ -8218,7 +8462,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("joint history owner unavailable".into()))?
                 .restore_joint_history_route(route)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn joint_history_snapshot(
             &self,
@@ -8249,7 +8493,7 @@ mod raw_v8 {
                 .get(&realm)
                 .ok_or_else(|| HostError::Execution("joint history owner unavailable".into()))?
                 .restore_joint_history(timeline)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn fail_joint_history_entry(
             &self,
@@ -8281,7 +8525,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::run_joint_history_delta(scope, delta)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn run_history_task(
             &mut self,
@@ -8309,7 +8553,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::navigation_api::run_history_task_with_receipt(scope, task, destination)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn sync_session_history(
@@ -8325,7 +8569,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::navigation_api::sync_session_history(scope, update)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn navigation_history_snapshot(
@@ -8346,7 +8590,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::navigation_api::snapshot_history_limited(scope, max_bytes)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn start_native_history_publication(
@@ -8363,7 +8607,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::navigation_api::start_native_history_publication(scope, update)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn retire_native_event_receipt(&self, realm: RealmId, receipt: u64) {
@@ -8395,7 +8639,7 @@ mod raw_v8 {
                 scope,
                 content_loaded,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn start_native_frame_load_publication(
             &mut self,
@@ -8443,7 +8687,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::navigation_api::start_native_frame_load_publication(scope, frame)
                 .map(Some)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn start_native_readiness_publication(
             &mut self,
@@ -8459,7 +8703,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::navigation_api::start_native_readiness_publication(scope, readiness)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn start_native_history_transaction(
             &mut self,
@@ -8479,7 +8723,7 @@ mod raw_v8 {
             oryn_js::navigation_api::start_native_history_transaction(
                 scope, update, session, activation,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn start_native_event_publication(
             &mut self,
@@ -8497,7 +8741,7 @@ mod raw_v8 {
             let _phase = crate::native_timing::stage("close_event_publication_start");
             let result = oryn_js::navigation_api::start_native_event_publication(scope, event);
             observe_close_binding_result(&result);
-            result.map_err(|error| HostError::Execution(error.to_string()))
+            result.map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn resume_native_history_publication(
             &mut self,
@@ -8515,7 +8759,7 @@ mod raw_v8 {
             let _phase = crate::native_timing::stage("close_event_publication_resume");
             let result = oryn_js::navigation_api::resume_native_history_publication(scope, receipt);
             observe_close_binding_result(&result);
-            result.map_err(|error| HostError::Execution(error.to_string()))
+            result.map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn sync_navigation_history(
@@ -8539,7 +8783,7 @@ mod raw_v8 {
                 update.current,
                 &update.navigation_type,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn sync_navigation_activation(
@@ -8559,7 +8803,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::navigation_api::sync_activation(scope, from, kind)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn stage_swap_destination(
@@ -8575,7 +8819,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::navigation_api::stage_swap_destination(scope, snapshot)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_history_transition(
@@ -8605,7 +8849,7 @@ mod raw_v8 {
             oryn_js::v8_bindings::dispatch_history_transition(
                 scope, &state, previous, current, traversed,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn begin_page_swap(
@@ -8628,7 +8872,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::v8_bindings::NativePageSwap::new(scope, &state, url, kind, disclose)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn begin_page_transition(
             &mut self,
@@ -8649,7 +8893,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::v8_bindings::NativePageSwap::page_transition(scope, &state, name, persisted)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn poll_page_swap(
             &mut self,
@@ -8675,7 +8919,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(scope, context);
             receipt
                 .poll(scope)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_page_reveal(&mut self) -> Result<(), HostError> {
@@ -8698,7 +8942,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::dispatch_page_reveal(scope, &state)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn run_native_animation_frames(
@@ -8760,9 +9004,9 @@ mod raw_v8 {
                 let scope = &mut v8::ContextScope::new(handles, context);
                 let _retained_scope = state
                     .enter_retained_allocation(scope)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 oryn_js::v8_bindings::publish_native_animation_samples(scope, &state, rendering_time)
-                    .map_err(|error| HostError::Execution(error.to_string()))
+                    .map_err(|error| crate::host::host_execution_error(&error))
             })
         }
 
@@ -8785,7 +9029,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::run_native_animation_frames(scope, &state, rendering_time)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_page_transition(
@@ -9121,7 +9365,7 @@ mod raw_v8 {
                 state.document_authority_epoch(),
             );
             oryn_js::v8_bindings::dispatch_page_transition(scope, &state, event_type, persisted)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             if event_type == "pageshow"
                 && identity
                     == (
@@ -9161,7 +9405,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::queue_stylesheet_event(scope, &state, node, revision, success)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn commit_location(&self, href: &str) -> Result<(), HostError> {
@@ -9169,7 +9413,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .commit_location(href)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn take_location_navigation(&self) -> Option<oryn_js::v8_bindings::LocationNavigation> {
@@ -9208,7 +9452,7 @@ mod raw_v8 {
             let owner = self.binding_states.get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("document response metadata owner unavailable".into()))?;
             owner.dom().borrow_mut().arena_mut().get_mut(owner.document_root())
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .document_metadata.as_mut()
                 .ok_or_else(|| HostError::Execution("document response metadata unavailable".into()))?
                 .last_modified = modified;
@@ -9234,7 +9478,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(scope, context);
             state
                 .schedule_refresh_header(scope, value)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn constrain_storage_access_allowed(&self, allowed: bool) -> Result<(), HostError> {
             let state = self.binding_states.get(&self.active_realm).ok_or_else(|| {
@@ -9371,7 +9615,7 @@ mod raw_v8 {
                 let context = v8::Local::new(handles, &context);
                 let scope = &mut v8::ContextScope::new(handles, context);
                 oryn_js::v8_bindings::focus_embedding_frame(scope, &state, frame)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             if lifetimes.iter().any(|frame| {
                 frame.closed.get()
@@ -9393,7 +9637,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::v8_bindings::focus_browsing_context(scope, &target)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn has_sticky_user_activation(&self) -> bool {
             self.binding_states
@@ -9447,14 +9691,14 @@ mod raw_v8 {
             v8::scope!(let scope,&mut self.isolate);
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
-            checkpoint_frame_lifetimes(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+            checkpoint_frame_lifetimes(scope).map_err(|error|crate::host::host_execution_error(&error))?;
             if deadline.expired()||scope.is_execution_terminating(){return Err(HostError::Execution("embedded retirement execution deadline".into()))}
             state.discard_embedded_document(frame);
             state
                 .clear_embedded_image(frame)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             oryn_js::v8_bindings::resume_embedded_fallback(&state, frame)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub(crate) fn clear_embedded_image(
             &self,
@@ -9467,7 +9711,7 @@ mod raw_v8 {
                 .ok_or_else(|| HostError::Execution("embedded owner retired".into()))?;
             state
                 .clear_embedded_image(frame)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             // Native Document representation suppresses object fallback even
             // when its child lives in a different-origin arena. Its initial
             // replaced size follows the default object-size rule.
@@ -9475,7 +9719,7 @@ mod raw_v8 {
                 .dom()
                 .borrow_mut()
                 .set_embedded_document_active(frame, true)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         /// Change an object/embed from a child navigable to a decoded resource.
@@ -9504,7 +9748,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, context);
             let scope = &mut v8::ContextScope::new(scope, context);
             state.dom().borrow_mut().untrack_frame_context(frame);
-            checkpoint_frame_lifetimes(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+            checkpoint_frame_lifetimes(scope).map_err(|error|crate::host::host_execution_error(&error))?;
             if deadline.expired()||scope.is_execution_terminating(){return Err(HostError::Execution("embedded retirement execution deadline".into()))}
             state.discard_embedded_document(frame);
             oryn_js::v8_bindings::publish_embedded_image(
@@ -9516,7 +9760,7 @@ mod raw_v8 {
                 origin_clean,
                 notification,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub(crate) fn local_blob_resource(
@@ -9574,7 +9818,7 @@ mod raw_v8 {
             let context = v8::Local::new(scope, context);
             let scope = &mut v8::ContextScope::new(scope, context);
             oryn_js::v8_bindings::seed_image_document(scope, &state, bytes)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub(crate) fn transform_document_xslt(
@@ -9595,8 +9839,23 @@ mod raw_v8 {
             v8::scope!(let scope,&mut self.isolate);
             let context = v8::Local::new(scope, context);
             let scope = &mut v8::ContextScope::new(scope, context);
-            oryn_js::v8_bindings::transform_document_xslt(scope, &state)
-                .map_err(|error| HostError::Execution(error.to_string()))
+            let result = oryn_js::v8_bindings::transform_document_xslt(scope, &state);
+            match result {
+                // A stylesheet that cannot be fetched (CSP, CORS, HTTP status),
+                // parsed or applied is a failed transform of this document, not
+                // a failed realm. These arrive as the DOMException-name channel
+                // (`Unsupported { member }`) that only a binding callback can
+                // throw; no callback exists here. Keep the untransformed source
+                // document. AbortError reports retired or terminating execution
+                // and stays fatal, as do allocation and DOM failures.
+                Err(oryn_js::v8_bindings::V8BindingError::Unsupported { member, .. })
+                    if member != "AbortError" =>
+                {
+                    crate::native_timing::count("xslt.document_transform_failure", 1);
+                    Ok(None)
+                }
+                result => result.map_err(|error| crate::host::host_execution_error(&error)),
+            }
         }
 
         pub fn prepare_document_images(&mut self) -> Result<(), HostError> {
@@ -9631,7 +9890,7 @@ mod raw_v8 {
             } else {
                 oryn_js::v8_bindings::prepare_document_images(scope, &state)
             })
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn realm_has_pending_images(&self, realm: RealmId) -> bool {
@@ -9715,7 +9974,7 @@ mod raw_v8 {
             inherit_native_frame_policy(scope, context)?;
             let scope = &mut v8::ContextScope::new(scope, context);
             publish_local_window_inventory(scope)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         #[cfg(unix)]
@@ -9805,10 +10064,10 @@ mod raw_v8 {
                 };
                 let base = parent
                     .native_document_base_url(true)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 let source = Url::parse(&base)
                     .and_then(|base| base.join(&src))
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 (
                     allow,
                     source.to_string(),
@@ -9889,20 +10148,20 @@ mod raw_v8 {
                         .dom()
                         .borrow_mut()
                         .set_document_nonce_hiding(state.document_root(), hide_nonces)
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     sync_native_document_domain(scope, context, &state)?;
                     install_parent_document_provenance(&state, &endpoint);
                     state
                         .refresh_document_provenance()
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     let scope = &mut v8::ContextScope::new(scope, context);
                     publish_local_window_inventory(scope)
-                        .map_err(|error| HostError::Execution(error.to_string()))
+                        .map_err(|error| crate::host::host_execution_error(&error))
                 }
                 Ok(_) => Err(HostError::Execution(
                     "frame worker policy response mismatch".into(),
                 )),
-                Err(error) => Err(HostError::Execution(error.to_string())),
+                Err(error) => Err(crate::host::host_execution_error(&error)),
             }
         }
 
@@ -9939,7 +10198,7 @@ mod raw_v8 {
             })?;
             state
                 .queue_script_error(script)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dynamic_script_owner_is_current(
@@ -9992,7 +10251,7 @@ mod raw_v8 {
             for (realm, state) in &self.binding_states {
                 if active.contains(realm)
                     && let Some(node) = state.peek_pending_dynamic_stylesheet()
-                        .map_err(|error| HostError::Execution(error.to_string()))?
+                        .map_err(|error| crate::host::host_execution_error(&error))?
                 {
                     return Ok(Some((*realm, node)));
                 }
@@ -10002,7 +10261,7 @@ mod raw_v8 {
         pub(crate) fn commit_pending_dynamic_stylesheet(&self, realm: RealmId, node: NodeId) -> Result<(), HostError> {
             self.binding_states.get(&realm).ok_or(HostError::CachedAuthorityExpired)?
                 .commit_pending_dynamic_stylesheet(node)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn take_all_pending_dynamic_stylesheets(
             &self,
@@ -10071,7 +10330,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .request_initiator_url()
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn document_base_url(&self) -> Result<String, HostError> {
@@ -10079,7 +10338,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .native_document_base_url(true)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub(crate) fn set_document_referrer(&self, referrer: &str) -> Result<(), HostError> {
@@ -10095,7 +10354,7 @@ mod raw_v8 {
             let metadata = dom
                 .arena_mut()
                 .get_mut(document)
-                .map_err(|error| HostError::Execution(error.to_string()))?
+                .map_err(|error| crate::host::host_execution_error(&error))?
                 .document_metadata
                 .as_mut()
                 .ok_or_else(|| HostError::Execution("document referrer metadata absent".into()))?;
@@ -10114,7 +10373,7 @@ mod raw_v8 {
                 let native = endpoint
                     .client
                     .prepare_parser_encoding_policy(endpoint.page_id, creator)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 return Ok(ParserEncodingPolicy {
                     native: Some(native),
                     standalone: None,
@@ -10143,7 +10402,7 @@ mod raw_v8 {
             if let Some(native) = &snapshot.native {
                 native
                     .restore()
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
             }
             self.restore_parser_module_snapshot(&snapshot.modules)?;
             if let Some(policy) = &snapshot.standalone {
@@ -10154,7 +10413,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("parser binding absent".into()))?
                 .refresh_document_provenance()
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             Ok(())
         }
 
@@ -10171,7 +10430,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .set_document_referrer_policy(policy)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             Ok(())
         }
 
@@ -10195,7 +10454,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(handles, context);
             state
                 .scroll_node_into_view_in_scope(scope, node)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn element_scroll_offsets(
@@ -10220,7 +10479,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(handles, context);
             state
                 .synchronized_element_scroll_offsets_in_scope(scope)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn document_scroll_offset(&self) -> Result<(f64, f64), HostError> {
@@ -10236,7 +10495,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .set_document_scroll_offset(offset)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub(crate) fn native_layout_provider_in_realm(
@@ -10257,7 +10516,7 @@ mod raw_v8 {
             v8::tc_scope!(let scope,scope);
             let result=match state.enter_retained_allocation(scope){
                 Ok(_admission)=>callback(scope,&state),
-                Err(error)=>Err(HostError::Execution(error.to_string())),
+                Err(error)=>Err(crate::host::host_execution_error(&error)),
             };
             if deadline.expired()||scope.has_terminated()||scope.is_execution_terminating(){
                 scope.cancel_terminate_execution();
@@ -10305,7 +10564,7 @@ mod raw_v8 {
                 let context = v8::Local::new(handles, &context);
                 let scope = &mut v8::ContextScope::new(handles, context);
                 oryn_js::v8_bindings::sample_intersection_observers(scope, &state)
-                    .map_err(|error| HostError::Execution(error.to_string()))
+                    .map_err(|error| crate::host::host_execution_error(&error))
             })
         }
         pub(crate) fn broadcast_resize_observer_tree(
@@ -10346,7 +10605,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             let result = oryn_js::v8_bindings::broadcast_resize_observers(scope, &state)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             queue_mutation_observer_microtask(scope);
             scope.perform_microtask_checkpoint();
             if deadline.expired() || scope.is_execution_terminating() {
@@ -10389,14 +10648,14 @@ mod raw_v8 {
                 let _retained_scope = self.retained_allocation_scope(parent)?;
                 parent_state
                     .native_frame_content_size(frame)
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
             };
             let Some((width, height)) = size else {
                 return Ok(false);
             };
             child_state
                 .set_native_layout_viewport(width, height, notify)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn set_inherited_base_url(&mut self, base: Option<String>) -> Result<(), HostError> {
@@ -10443,7 +10702,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::v8_bindings::native_stylesheet_blocks_scripts_in_scope(scope, &state, node)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         // Scheduling/projection consumes the viewport synchronized by the
         // execution/rendering checkpoint. This must not calculate ancestors.
@@ -10480,7 +10739,7 @@ mod raw_v8 {
             let context = v8::Local::new(handles, &context);
             let scope = &mut v8::ContextScope::new(handles, context);
             oryn_js::v8_bindings::native_media_matches_in_scope(scope, &state, query)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn set_native_scrollbar_width(&mut self, width: f64) -> Result<(), HostError> {
@@ -10541,7 +10800,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             oryn_js::v8_bindings::install_css_property_accessors(scope, &state)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn refresh_named_window_properties(&mut self) -> Result<(), HostError> {
@@ -10561,7 +10820,7 @@ mod raw_v8 {
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             publish_named_window_properties(scope, context, &state, document)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         /// Deliver native semantic control notifications without page globals.
@@ -10589,7 +10848,7 @@ mod raw_v8 {
             v8::tc_scope!(let scope,scope);
             let result =
                 oryn_js::v8_bindings::notify_native_control(scope, &state, target, notification)
-                    .map_err(|error| HostError::Execution(error.to_string()));
+                    .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -10626,7 +10885,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(handles, context);
             v8::tc_scope!(let scope,scope);
             let result = oryn_js::v8_bindings::native_forced_click(scope, &state, target)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -10684,7 +10943,7 @@ mod raw_v8 {
                 return Err(HostError::Execution("stale accessibility document".into()));
             }
             oryn_js::v8_bindings::NativeAccessibilityReceipt::new(state, target, command)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
         pub fn poll_accessibility_text(
             &mut self,
@@ -10715,7 +10974,7 @@ mod raw_v8 {
             v8::tc_scope!(let scope,scope);
             let result = receipt
                 .poll(scope)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -10797,7 +11056,7 @@ mod raw_v8 {
             let scope=&mut v8::ContextScope::new(handles,context);
             v8::tc_scope!(let scope,scope);
             let result=oryn_js::v8_bindings::NativeComposition::new_scoped(scope,&state,target,command)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
                 ;
             if deadline.expired() || scope.is_execution_terminating(){
                 scope.cancel_terminate_execution();
@@ -10833,7 +11092,7 @@ mod raw_v8 {
             v8::tc_scope!(let scope,scope);
             let result = receipt
                 .poll(scope)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -10901,7 +11160,7 @@ mod raw_v8 {
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("control document unavailable".into()))?;
             oryn_js::v8_bindings::NativeSemanticReplacement::new(state, target, value, sensitive)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn poll_native_semantic_replacement(
@@ -10930,7 +11189,7 @@ mod raw_v8 {
             v8::tc_scope!(let scope,scope);
             let result = job
                 .poll(scope)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -10968,7 +11227,7 @@ mod raw_v8 {
             let result = oryn_js::v8_bindings::replace_native_semantic_text(
                 scope, &state, target, value, sensitive,
             )
-            .map_err(|error| HostError::Execution(error.to_string()));
+            .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -11012,7 +11271,7 @@ mod raw_v8 {
                     resource: "wall time".into(),
                 });
             }
-            result.map_err(|error| HostError::Execution(error.to_string()))
+            result.map_err(|error| crate::host::host_execution_error(&error))
         }
 
         /// Invoke generated JavaScript behavior with a Rust-owned node exposed
@@ -11041,7 +11300,7 @@ mod raw_v8 {
                 let context = v8::Local::new(handle_scope, &context);
                 let scope = &mut v8::ContextScope::new(handle_scope, context);
                 let wrapper = wrap_node(scope, &state, node)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 let name = v8::String::new(scope, global_name).ok_or_else(|| {
                     HostError::Execution("action global allocation failed".into())
                 })?;
@@ -11082,7 +11341,7 @@ mod raw_v8 {
                 let context = v8::Local::new(handle_scope, &context);
                 let scope = &mut v8::ContextScope::new(handle_scope, context);
                 let wrapper = wrap_node(scope, &state, node)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 let name = v8::String::new(scope, global_name).ok_or_else(|| {
                     HostError::Execution("action global allocation failed".into())
                 })?;
@@ -11125,7 +11384,7 @@ mod raw_v8 {
                     state
                         .process_weak_releases()
                         .map(|released| total + released)
-                        .map_err(|error| HostError::Execution(error.to_string()))
+                        .map_err(|error| crate::host::host_execution_error(&error))
                 })
         }
 
@@ -11149,7 +11408,7 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             let result = state
                 .finish_custom_element_reactions(scope)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 return Err(HostError::LimitExceeded {
@@ -11192,7 +11451,7 @@ mod raw_v8 {
             oryn_js::v8_bindings::capture_custom_element_form_states_limited(
                 scope, &state, max_bytes,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn restore_form_history(
@@ -11235,12 +11494,12 @@ mod raw_v8 {
             let scope = &mut v8::ContextScope::new(handles, context);
             if !*admitted {
                 oryn_js::v8_bindings::admit_custom_element_form_restoration(&state, saved)
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 *admitted = true;
             }
             let result = state
                 .finish_custom_element_reactions(scope)
-                .map_err(|error| HostError::Execution(error.to_string()));
+                .map_err(|error| crate::host::host_execution_error(&error));
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 return Err(HostError::LimitExceeded {
@@ -11545,7 +11804,7 @@ mod raw_v8 {
             dom.borrow()
                 .arena()
                 .document_id(document)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let owner = self
                 .binding_states
                 .get(&self.active_realm)
@@ -11711,7 +11970,7 @@ mod raw_v8 {
                 // active slot. A replacement never publishes into those slots.
                 if let Err(error) = state.replace_initial_document_with_fonts(scope,document,generation) {
                     retire_environment(scope, environment.id);
-                    return Err(HostError::Execution(error.to_string()));
+                    return Err(crate::host::host_execution_error(&error));
                 }
                 if let Some(provider) = provider {
                     state.set_layout_provider(provider);
@@ -11728,7 +11987,7 @@ mod raw_v8 {
                         timing_url.clone(),
                         origin.is_opaque(),
                     )
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 // The ensuing frame bind reapplies its new committed inherited
                 // and iframe policy; response CSP can only constrain it further.
                 state.set_modals_allowed(true);
@@ -11762,7 +12021,7 @@ mod raw_v8 {
                             .expect("watchdog installed")
                             .clone(),
                     )
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
                 #[cfg(unix)]
                 if let Some(platform_context) = current_context_endpoint(scope) {
                     state
@@ -11771,7 +12030,7 @@ mod raw_v8 {
                             platform_context.client.clone(),
                             platform_context.page_id,
                         )))
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                     scope.set_slot(oryn_js::v8_bindings::NativeWindowTreePublisher(
                         publish_local_window_inventory,
                     ));
@@ -11983,7 +12242,7 @@ mod raw_v8 {
             parent_dom
                 .borrow_mut()
                 .set_hosted_document(frame, same_origin.then_some(document))
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             self.link_frame_realm(frame, same_origin.then_some(document), realm)?;
             // Nested browsing contexts belong to the replaced document, even
             // when an opaque child's separate arena remains connected. Retire
@@ -11992,7 +12251,7 @@ mod raw_v8 {
                 v8::scope!(let scope, &mut self.isolate);
                 let parent = v8::Local::new(scope, self.contexts.get(&parent_realm).unwrap());
                 let scope = &mut v8::ContextScope::new(scope, parent);
-                checkpoint_frame_lifetimes(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+                checkpoint_frame_lifetimes(scope).map_err(|error|crate::host::host_execution_error(&error))?;
                 if deadline.expired()||scope.is_execution_terminating(){return Err(HostError::Execution("frame retirement execution deadline".into()))}
             }
             self.adopt_created_realms();
@@ -12292,7 +12551,7 @@ mod raw_v8 {
             );
             state
                 .finish_custom_element_reactions(scope)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             if state.execution_retired()
                 || state.execution_suspended()
                 || (
@@ -12309,7 +12568,7 @@ mod raw_v8 {
                 oryn_js::v8_bindings::with_parser_construction(scope, &state, parse);
             Ok((
                 result,
-                error.map(|error| HostError::Execution(error.to_string())),
+                error.map(|error| crate::host::host_execution_error(&error)),
             ))
         }
 
@@ -12441,7 +12700,7 @@ mod raw_v8 {
                 v8::scope!(let handles,&mut self.isolate);
                 let context=v8::Local::new(handles,&context);
                 let scope=&mut v8::ContextScope::new(handles,context);
-                state.retire_native_font_promises(scope).map_err(|error|HostError::Execution(error.to_string()))?;
+                state.retire_native_font_promises(scope).map_err(|error|crate::host::host_execution_error(&error))?;
                 if deadline.expired()||scope.is_execution_terminating()||state.execution_suspended(){return Err(HostError::Execution("font retirement publication interrupted".into()))}
             }
             #[cfg(unix)]
@@ -12787,7 +13046,7 @@ mod raw_v8 {
                 HostError::Execution("speculation rules require document environment".into())
             })?;
             oryn_js::v8_bindings::register_document_speculation_rules(state, node, source)
-                .map_err(|error| HostError::Execution(error.to_string()))
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn register_import_map_script(&mut self, source: &str) -> Result<(), HostError> {
@@ -12812,7 +13071,7 @@ mod raw_v8 {
             oryn_js::v8_bindings::register_document_import_map_with_started(
                 scope, state, source, started,
             )
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn register_import_map(&mut self, source: &str) -> Result<(), HostError> {
@@ -12827,9 +13086,9 @@ mod raw_v8 {
                 HostError::Execution("import map requires a document environment".into())
             })?;
             let base = oryn_js::v8_bindings::document_base_url(scope, state, true)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let base =
-                Url::parse(&base).map_err(|error| HostError::Execution(error.to_string()))?;
+                Url::parse(&base).map_err(|error| crate::host::host_execution_error(&error))?;
             module_import_map(scope)
                 .borrow_mut()
                 .register(source, &base)
@@ -12852,12 +13111,12 @@ mod raw_v8 {
                     HostError::Execution("parser script resource broker is unavailable".into())
                 })?;
             let initiator = Url::parse(&self.request_initiator_url()?)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let base = Url::parse(&self.document_base_url()?)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let url = base
                 .join(requested)
-                .map_err(|error| HostError::Execution(error.to_string()))?;
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             let mut request_id = fetch.next_script_request.get();
             fetch
                 .next_script_request
@@ -13346,7 +13605,7 @@ mod raw_v8 {
                             0,
                             0,
                         )
-                        .map_err(|error| HostError::Execution(error.to_string()))?;
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
                         let failure = v8::Global::new(scope, failure);
                         scope.reset();
                         let modules = scope.get_slot_mut::<TypedModules>().ok_or_else(|| {
@@ -13623,7 +13882,7 @@ mod raw_v8 {
         let scope = &mut v8::ContextScope::new(scope, context);
         oryn_js::v8_bindings::report_exception(scope, exception, message)
             .map(|_| ())
-            .map_err(|error| HostError::Execution(error.to_string()))
+            .map_err(|error| crate::host::host_execution_error(&error))
     }
 
     fn evaluate_module_once<'s>(
@@ -14834,13 +15093,13 @@ mod raw_v8 {
             return Ok(());
         }
         let (owner, authority, snapshot) = capture_standalone_deferred(scope, state)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         if matches!(source, "about:blank" | "about:srcdoc") {
             owner.remove(&frame);
             return Ok(());
         }
         let target = Url::parse(source)
-            .map_err(|error| HostError::Execution(error.to_string()))?
+            .map_err(|error| crate::host::host_execution_error(&error))?
             .origin()
             .ascii_serialization();
         let headers = authority.policy.worker_snapshot().headers;
@@ -15036,17 +15295,17 @@ mod raw_v8 {
         };
         state
             .publish_native_secure_context()
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         let creator = state
             .native_worker_creator()
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         let response = endpoint
             .client
             .request(ContextServiceRequest::GetDocumentDomain {
                 page_id: endpoint.page_id,
                 creator,
             })
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+            .map_err(|error| crate::host::host_execution_error(&error))?;
         let ContextServiceResponse::DocumentDomainState {
             relaxed_domain,
             access_token_key,
@@ -15096,7 +15355,7 @@ mod raw_v8 {
                     .borrow()
                     .arena()
                     .get(state.document_root())
-                    .map_err(|error| HostError::Execution(error.to_string()))?
+                    .map_err(|error| crate::host::host_execution_error(&error))?
                     .document_metadata
                     .as_ref()
                     .ok_or_else(|| HostError::Execution("document domain metadata absent".into()))?
@@ -15114,7 +15373,7 @@ mod raw_v8 {
             .borrow_mut()
             .arena_mut()
             .get_mut(state.document_root())
-            .map_err(|error| HostError::Execution(error.to_string()))?
+            .map_err(|error| crate::host::host_execution_error(&error))?
             .document_metadata
             .as_mut()
             .ok_or_else(|| HostError::Execution("document domain metadata absent".into()))?
@@ -15516,7 +15775,7 @@ mod raw_v8 {
         use oryn_js::v8_bindings::V8BindingError;
         let endpoint = current_context_endpoint(scope)
             .ok_or(V8BindingError::Allocation("navigation context endpoint"))?;
-        let local_inventory = local_navigation_inventory(scope)?;
+        let local_inventory = publishable_window_inventory(scope, &endpoint)?;
         let rollback = endpoint
             .client
             .reserve_auxiliary_rollback(endpoint.page_id)
@@ -16873,7 +17132,7 @@ mod raw_v8 {
             resource_name,
             false,
         )
-        .map_err(|error| HostError::Execution(error.to_string()))?;
+        .map_err(|error| crate::host::host_execution_error(&error))?;
         let origin = v8::ScriptOrigin::new(
             scope,
             name.into(),

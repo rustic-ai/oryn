@@ -780,7 +780,11 @@ fn forward_worker_error(
         line,
         column,
     })
-    .map_err(|_| V8BindingError::Allocation("worker error publication"))
+    // Keep the transport's reason (mailbox quota, stopped worker, wire limit).
+    // The caller surfaces this text to the parent as the worker's failure.
+    .map_err(|reason| {
+        V8BindingError::Message(format!("worker error publication failed: {reason}"))
+    })
 }
 
 #[cfg(test)]
@@ -869,5 +873,30 @@ mod listener_termination_tests {
             assert!(!scope.is_execution_terminating());
         }
         assert!(super::super::test_eval::eval(scope, "errors===3&&calls===3").is_true());
+    }
+
+    #[test]
+    fn worker_error_publication_failure_keeps_the_transport_reason() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.set_worker_error_reporter(Rc::new(|_| {
+            Err("QuotaExceededError: worker mailbox limit".into())
+        }));
+        let text = v8::String::new(scope, "original worker failure").unwrap();
+        let exception = v8::Exception::error(scope, text);
+        let error = forward_worker_error(scope, &state, exception, None, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "worker error publication failed: QuotaExceededError: worker mailbox limit"
+        );
     }
 }

@@ -255,10 +255,12 @@ fn context_reply_wait_unix_cancellation_drains_pending_and_joins_reader() {
         std::thread::spawn(move || transport.request(request()))
     };
     observation.recv().unwrap();
-    transport.cancel.shutdown(Shutdown::Both).unwrap();
+    transport.cancel_connection();
     let result = caller.join().unwrap();
-    peer.join().unwrap();
+    // `shutdown` does not reliably deliver end-of-file to a peer that is just
+    // entering its receive; closing every descriptor does.
     drop(transport);
+    peer.join().unwrap();
     assert!(
         matches!(result, Err(RuntimeError::ContextService(value)) if value == "context service connection closed")
     );

@@ -6156,6 +6156,9 @@ impl V8BindingState {
         *self.resource_timing.borrow_mut() = resource_timing::State::default();
         *self.performance_observers.borrow_mut() = Default::default();
         self.document_authority_epoch.set(0);
+        // The retained Window now has a new Creator, which is a new parent
+        // event recipient. Old delivery receipts do not acknowledge for it.
+        native_platform::reset_event_cursors(self);
         self.origin_agent_cluster.set(None);
         self.sticky_user_activation.set(false);
         self.modals_allowed.set(false);
@@ -6166,6 +6169,7 @@ impl V8BindingState {
         self.current_script.set(None);
         self.parser_input_active.set(false);
         self.pending_location_navigation.borrow_mut().take();
+        navigation_api::discard_replaced_document_history_update(self);
         self.layout_cache_key.borrow_mut().take();
         self.wrapper_graph_revision.set(None);
         self.design_mode.set(false);

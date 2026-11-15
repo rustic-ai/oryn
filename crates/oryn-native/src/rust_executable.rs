@@ -15380,7 +15380,12 @@ impl RustExecutableDocument {
                         .cloned()
                 });
             if let Some(source) = href.strip_prefix("javascript:") {
-                execute_javascript_url(&mut self.agent.host, source, &owner.committed_url)?;
+                execute_javascript_url(
+                    &mut self.agent.host,
+                    source,
+                    &owner.committed_url,
+                    &mut self.diagnostics,
+                )?;
                 if let Some(observer) = request.execution_observer {
                     observer.complete(oryn_js::navigation::NavigationExecutionOutcome::Completed);
                 }
@@ -18088,7 +18093,12 @@ impl RustExecutableDocument {
                     )?;
                 }
                 if let Some(source) = javascript_url.as_deref() {
-                    execute_javascript_url(&mut self.agent.host, source, &committed_url)?;
+                    execute_javascript_url(
+                        &mut self.agent.host,
+                        source,
+                        &committed_url,
+                        &mut self.diagnostics,
+                    )?;
                 }
                 if javascript_url.is_none() && !adopted_initial_document {
                     self.agent
@@ -18652,6 +18662,11 @@ impl RustExecutableDocument {
             form_authority = Some(authority);
         }
         let post = submission.and_then(|transaction| transaction.navigation.post.clone());
+        // A data: form action may only navigate a nested browsing context.
+        // The top-level page and new or remote windows are never navigated
+        // to it; those targets are dropped below once the target is known.
+        let data_form_action =
+            submission.is_some() && Url::parse(&resolved).is_ok_and(|url| url.scheme() == "data");
         // GET form authorization is independent of target transport. POST
         // frames/popups are authorized by their parent-owned body loader.
         if submission.is_some()
@@ -18707,6 +18722,9 @@ impl RustExecutableDocument {
                 || target_name.eq_ignore_ascii_case("_blank")
                 || named_target)
         {
+            if data_form_action {
+                return Ok(());
+            }
             #[cfg(unix)]
             if let Some((client, page_id, _)) = &self.context {
                 if link.is_none()
@@ -18813,6 +18831,15 @@ impl RustExecutableDocument {
                 _ => named_realm.unwrap_or(source_realm),
             }
         };
+        if data_form_action
+            && self
+                .agent
+                .host
+                .realm_descriptor(destination_realm)
+                .is_none_or(|realm| realm.frame_id.is_none())
+        {
+            return Ok(());
+        }
         if post.is_some()
             && !self.authorize_form_navigation(&resolved, "POST", form_authority.clone())?
         {
@@ -19088,8 +19115,12 @@ fn execute_javascript_url(
     host: &mut RawV8Host,
     source: &str,
     committed_url: &str,
+    diagnostics: &mut Vec<oryn_common::v3::CapabilityDiagnostic>,
 ) -> Result<(), HostError> {
     host.commit_location(committed_url)?;
+    // HTML "evaluate a javascript: URL": the script source is the UTF-8
+    // decoding (without BOM) of the percent-decoded URL after its scheme.
+    let source = decode_javascript_navigation_source(&format!("javascript:{source}"))?;
     let source = source.trim();
     let evaluation = if let Some(literal) = source
         .strip_prefix('\'')
@@ -19108,9 +19139,18 @@ fn execute_javascript_url(
             .map_err(|error| HostError::Execution(error.to_string()))?;
         format!("const __html=(0,eval)({source});")
     };
-    host.execute(&format!(
+    match host.execute(&format!(
         "{{{evaluation}if(typeof __html==='string'){{document.open();document.write(__html);document.close()}}}}"
-    ))
+    )) {
+        // An abrupt completion of the URL's script is reported and yields no
+        // document; it is not a failure of the frame or of the embedding
+        // navigation. Top-level javascript: navigation does the same.
+        Err(error @ HostError::Execution(_)) => {
+            diagnostics.push(script_diagnostic(error));
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn subtree_nodes(dom: &DomRuntime, root: NodeId) -> Result<Vec<NodeId>, HostError> {

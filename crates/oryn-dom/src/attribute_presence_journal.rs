@@ -45,6 +45,15 @@ impl DomRuntime {
         }
         AttributePresenceRead { next: MutationCursor(journal.next.saturating_sub(1)), truncated: false, change: None }
     }
+
+    /// The cursor immediately before the oldest retained journal entry. A
+    /// consumer whose read reported `truncated` resumes here: every retained
+    /// entry is still delivered and only the evicted prefix is skipped.
+    pub fn oldest_retained_mutation_cursor(&self) -> MutationCursor {
+        let journal = &self.mutations;
+        let oldest = journal.entries.front().map_or(journal.next, |(sequence, _)| *sequence);
+        MutationCursor(oldest.saturating_sub(1))
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +95,13 @@ mod tests {
         assert!(read.truncated);
         assert_eq!(read.next, cursor);
         assert!(read.change.is_none());
+        // Resuming at the retained window is not truncated and still delivers
+        // a later presence change.
+        dom.set_attribute(node, "open", "").unwrap();
+        let resumed = dom.oldest_retained_mutation_cursor();
+        assert!(resumed.0 > cursor.0);
+        let read = dom.next_attribute_presence_change(resumed, "open");
+        assert!(!read.truncated);
+        assert_eq!(read.change, Some(AttributePresenceChange { node, was_present: false, is_present: true }));
     }
 }

@@ -10,6 +10,10 @@ pub(super) struct PendingDocumentPublication {
     retry: Cell<Option<Instant>>,
     active: Cell<bool>,
     parent: Cell<Option<RealmId>>,
+    // Parent load-cancellation and stream epochs captured before the frame
+    // load receipt was issued. Window.stop and document.open advance them and
+    // retire every parser receipt of that parent, including this one.
+    parent_epochs: Cell<(Option<u64>, Option<u64>)>,
 }
 impl PendingDocumentPublication {
     fn new(generation: u64, stream: u64, stage: u8) -> Self {
@@ -21,6 +25,7 @@ impl PendingDocumentPublication {
             retry: Cell::new(None),
             active: Cell::new(false),
             parent: Cell::new(None),
+            parent_epochs: Cell::new((None, None)),
         }
     }
 }
@@ -480,6 +485,14 @@ impl RustExecutableDocument {
                         return Ok(false);
                     }
                     self.agent.host.activate_realm(owner.parent_realm)?;
+                    // Capture before admission: starting the publication can
+                    // already run the frame's load listener.
+                    pending.parent_epochs.set((
+                        self.agent
+                            .host
+                            .document_load_cancellation_epoch(owner.parent_realm),
+                        self.agent.host.document_stream_epoch(owner.parent_realm),
+                    ));
                     let Some(receipt) = self.agent.host.start_native_frame_load_publication(
                         owner.frame,
                         realm,
@@ -497,6 +510,18 @@ impl RustExecutableDocument {
                 6 => {
                     let parent = pending.parent.get().unwrap();
                     if !self.agent.host.realm_execution_live(parent) {
+                        return Ok(true);
+                    }
+                    // The parent retired its parser receipts (Window.stop or
+                    // document.open, possibly from this frame's own load
+                    // listener). The receipt no longer exists there; resuming
+                    // it would report InvalidStateError as a realm failure.
+                    if pending.parent_epochs.get()
+                        != (
+                            self.agent.host.document_load_cancellation_epoch(parent),
+                            self.agent.host.document_stream_epoch(parent),
+                        )
+                    {
                         return Ok(true);
                     }
                     self.agent.host.activate_realm(parent)?;

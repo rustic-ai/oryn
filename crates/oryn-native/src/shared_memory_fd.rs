@@ -150,6 +150,54 @@ mod tests {
     }
 }
 
+/// Cancellation wake for a blocking [`DescriptorReader`]. `shutdown` on the
+/// socket is not sufficient by itself: when it races with a receive that is
+/// just entering the kernel, the receive can stay asleep (reproduced on macOS
+/// 27.2.1 without Oryn code). A cancellable reader therefore waits in `poll`
+/// on the socket and on this pipe before every receive. The wake is a byte
+/// that stays in the pipe, so it cannot be missed.
+pub(crate) struct ReaderWake {
+    write: OwnedFd,
+    // Keeps the pipe readable after the reader exits, so a late wake cannot
+    // fail with a broken pipe (or raise SIGPIPE where it is not ignored).
+    _read: OwnedFd,
+}
+impl ReaderWake {
+    /// Returns the wake handle and the read end to give to the reader.
+    pub(crate) fn pair() -> io::Result<(Self, OwnedFd)> {
+        let mut ends: [libc::c_int; 2] = [0; 2];
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        for end in [&read, &write] {
+            if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Repeated wakes must never block the cancelling thread.
+        let flags = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let kept = read.try_clone()?;
+        Ok((
+            Self {
+                write,
+                _read: kept,
+            },
+            read,
+        ))
+    }
+    /// Idempotent. A full pipe already holds a wake, so errors are ignored.
+    pub(crate) fn wake(&self) {
+        let byte = [1u8];
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+}
+
 /// Buffered JSON and descriptor reader. Every kernel read uses recvmsg so a
 /// read-ahead across a JSON newline cannot silently discard SCM_RIGHTS.
 pub(crate) struct DescriptorReader {
@@ -158,6 +206,7 @@ pub(crate) struct DescriptorReader {
     position: usize,
     filled: usize,
     descriptors: std::collections::VecDeque<OwnedFd>,
+    wake: Option<OwnedFd>,
 }
 impl DescriptorReader {
     pub(crate) fn new(stream: UnixStream) -> Self {
@@ -167,6 +216,45 @@ impl DescriptorReader {
             position: 0,
             filled: 0,
             descriptors: Default::default(),
+            wake: None,
+        }
+    }
+    /// A reader whose blocking receive ends as end-of-file once the paired
+    /// [`ReaderWake`] is signalled.
+    pub(crate) fn cancellable(stream: UnixStream, wake: OwnedFd) -> Self {
+        Self {
+            wake: Some(wake),
+            ..Self::new(stream)
+        }
+    }
+    /// True when the reader was cancelled; false when the socket is readable.
+    fn wait_readable(&self) -> io::Result<bool> {
+        let Some(wake) = &self.wake else {
+            return Ok(false);
+        };
+        let mut waited = [
+            libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let ready = unsafe { libc::poll(waited.as_mut_ptr(), 2, -1) };
+            if ready > 0 {
+                return Ok(waited[1].revents != 0);
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
     }
     pub(crate) fn attachment(&mut self, request: u64) -> io::Result<OwnedFd> {
@@ -192,6 +280,10 @@ impl DescriptorReader {
         self.buffer.resize(64 * 1024, 0);
         self.position = 0;
         self.filled = 0;
+        if self.wait_readable()? {
+            // Cancelled: report end-of-file without entering a blocking receive.
+            return Ok(());
+        }
         let mut vector = libc::iovec {
             iov_base: self.buffer.as_mut_ptr().cast(),
             iov_len: self.buffer.len(),
@@ -314,6 +406,34 @@ mod buffered_tests {
         sender.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(reader.fill_buf().unwrap().is_empty());
         assert!(reader.fill_buf().unwrap().is_empty());
+    }
+    #[test]
+    fn cancellable_reader_reports_eof_after_wake_without_socket_shutdown() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let (wake, end) = ReaderWake::pair().unwrap();
+        let mut reader = DescriptorReader::cancellable(receiver, end);
+        sender.write_all(b"y").unwrap();
+        assert_eq!(reader.fill_buf().unwrap(), b"y");
+        reader.consume(1);
+        let blocked = std::thread::spawn(move || reader.fill_buf().map(|bytes| bytes.len()));
+        wake.wake();
+        wake.wake();
+        assert_eq!(blocked.join().unwrap().unwrap(), 0);
+        drop(sender);
+    }
+    #[test]
+    fn cancellable_reader_wake_racing_receive_entry_never_strands_the_reader() {
+        // The stranded case needs the wake to land while the reader is entering
+        // its wait, so repeat with no synchronisation between the two threads.
+        for _ in 0..2000 {
+            let (sender, receiver) = UnixStream::pair().unwrap();
+            let (wake, end) = ReaderWake::pair().unwrap();
+            let mut reader = DescriptorReader::cancellable(receiver, end);
+            let blocked = std::thread::spawn(move || reader.fill_buf().map(|bytes| bytes.len()));
+            wake.wake();
+            let _ = sender.shutdown(std::net::Shutdown::Both);
+            assert_eq!(blocked.join().unwrap().unwrap(), 0);
+        }
     }
     #[test]
     fn buffered_json_read_ahead_preserves_correlated_descriptor() {

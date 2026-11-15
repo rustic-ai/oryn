@@ -2412,6 +2412,7 @@ mod context_reply_wait_tests;
 struct IpcContextTransport {
     writer: Arc<Mutex<UnixStream>>,
     cancel: UnixStream,
+    wake: crate::shared_memory_fd::ReaderWake,
     reader: Option<std::thread::JoinHandle<()>>,
     next_message_id: AtomicU64,
     pending: Arc<Mutex<PendingContextReplies>>,
@@ -2430,6 +2431,8 @@ impl IpcContextTransport {
         let reader_cancel = cancel
             .try_clone()
             .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
+        let (wake, reader_wake) = crate::shared_memory_fd::ReaderWake::pair()
+            .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
         let pending = Arc::new(Mutex::new(PendingContextReplies::new()));
         let reader_pending = pending.clone();
         let writer = Arc::new(Mutex::new(client.stream));
@@ -2437,7 +2440,10 @@ impl IpcContextTransport {
         let reader = std::thread::Builder::new()
             .name("oryn-context-response-reader".into())
             .spawn(move || {
-                let mut reader = crate::shared_memory_fd::DescriptorReader::new(reader_stream);
+                let mut reader = crate::shared_memory_fd::DescriptorReader::cancellable(
+                    reader_stream,
+                    reader_wake,
+                );
                 loop {
                     let mut line = Vec::new();
                     let read = read_bounded_line(&mut reader, &mut line, MAX_CONTEXT_FRAME_BYTES);
@@ -2534,16 +2540,24 @@ impl IpcContextTransport {
         Ok(Self {
             writer,
             cancel,
+            wake,
             reader: Some(reader),
             next_message_id: AtomicU64::new(client.next_message_id),
             pending,
         })
     }
+    /// Ends the connection. The reader is woken through its own pipe first:
+    /// `shutdown` alone can leave a receive that is just entering the kernel
+    /// asleep, and `Drop` joins that reader.
+    fn cancel_connection(&self) {
+        self.wake.wake();
+        let _ = self.cancel.shutdown(Shutdown::Both);
+    }
 }
 
 impl Drop for IpcContextTransport {
     fn drop(&mut self) {
-        let _ = self.cancel.shutdown(Shutdown::Both);
+        self.cancel_connection();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -2598,7 +2612,7 @@ impl ContextTransport for IpcContextTransport {
         let written = write_context_json_line(&mut *writer, &envelope);
         drop(writer);
         if let Err(error) = written {
-            let _ = self.cancel.shutdown(Shutdown::Both);
+            self.cancel_connection();
             self.pending
                 .lock()
                 .ok()
@@ -3549,6 +3563,26 @@ impl SharedContextClient {
                 }
                 _ => "request.platform_other",
             },
+            // Payload-free names for the requests a waiting page repeats.
+            ContextServiceRequest::PollEvents { .. } => "request.poll_events",
+            ContextServiceRequest::MessageWire { .. } => "request.message_wire",
+            ContextServiceRequest::WorkerService { .. } => "request.worker_service",
+            ContextServiceRequest::NavigationCheckpoint { .. } => "request.navigation_checkpoint",
+            ContextServiceRequest::NavigationEvent { .. } => "request.navigation_event",
+            ContextServiceRequest::NativeWindowGroup { .. } => "request.native_window_group",
+            ContextServiceRequest::PublishNativeWindowInventory { .. } => {
+                "request.window_inventory"
+            }
+            ContextServiceRequest::ReadRelatedWindow { .. } => "request.read_related_window",
+            ContextServiceRequest::ReadScriptCloseState { .. } => "request.script_close_state",
+            ContextServiceRequest::UserPrompt { .. } => "request.user_prompt",
+            ContextServiceRequest::Storage { .. } => "request.storage",
+            ContextServiceRequest::GetDocumentCookie { .. } => "request.document_cookie",
+            ContextServiceRequest::HttpStreamRead { .. } => "request.http_stream_read",
+            ContextServiceRequest::WebSocketPoll { .. } => "request.websocket_poll",
+            ContextServiceRequest::SharedMemory { .. } => "request.shared_memory",
+            ContextServiceRequest::RunScriptLoad { .. } => "request.run_script_load",
+            ContextServiceRequest::LoadPageResource { .. } => "request.load_page_resource",
             _ => "request.context_other",
         };
         let _profile = crate::native_timing::stage(operation);
@@ -3690,8 +3724,10 @@ pub(crate) struct ContextNavigationStop {
 }
 #[cfg(any(test, feature = "v8-host"))]
 impl ContextNavigationStop {
-    #[cfg(feature = "v8-host")]
-    pub(crate) fn cancel(&self) {
+    /// Abandon the publisher and tell the parent why. The reserved text stays
+    /// the prefix; the local cause is appended for the stopped navigation.
+    pub(crate) fn cancel_with(&self, cause: &crate::navigation_control::NavigationStop) {
+        self.ticket.annotate_navigation_stop(&cause.to_string());
         self.ticket.cancel();
     }
     pub(crate) fn finish(&self) {
@@ -8001,7 +8037,19 @@ impl ParentContextService {
                         "worker cannot authorize form submission for another page".into(),
                     ));
                 }
-                self.context_owner()?.validate_page_url(page_id, &url)?;
+                // The form-submission scheme table sends a data: action to the
+                // selected navigable. This reply authorizes the submission
+                // only; it is not a navigation grant, and redirect hops keep
+                // the page scheme list.
+                let data_action = report_source.is_none()
+                    && self
+                        .context_owner()?
+                        .resolve_navigation_url(page_id, &url)?
+                        .scheme()
+                        == "data";
+                if !data_action {
+                    self.context_owner()?.validate_page_url(page_id, &url)?;
+                }
                 let resolved = self
                     .context_owner()?
                     .resolve_navigation_url(page_id, &url)?;
@@ -18829,6 +18877,43 @@ mod tests {
             context.security_audit()[0].decision,
             crate::PolicyDecision::Denied
         );
+    }
+
+    #[tokio::test]
+    async fn form_submission_admits_data_action_but_not_redirect_hops_or_other_schemes() {
+        let context = Browser::in_process_probe().new_context();
+        let page = context.new_page();
+        page.load_html("https://app.example/", "<form></form>")
+            .await
+            .unwrap();
+        let service = ParentContextService::new(context.clone(), page.page_id());
+        let request = |report_source: Option<String>, url: &str| {
+            ContextServiceRequest::AuthorizeFormSubmission {
+                report_source,
+                authority: None,
+                page_id: page.page_id(),
+                url: url.into(),
+                method: "get".into(),
+            }
+        };
+        // Action policy may still deny it; the scheme is not a service failure.
+        assert!(matches!(
+            service.handle(request(None, "data:text/html,submitted")),
+            Ok(ContextServiceResponse::FormSubmissionAuthorized
+                | ContextServiceResponse::PageDenied { .. })
+        ));
+        for (report_source, url) in [
+            (
+                Some("https://app.example/".to_owned()),
+                "data:text/html,submitted",
+            ),
+            (None, "ftp://app.example/"),
+        ] {
+            assert!(matches!(
+                service.handle(request(report_source, url)),
+                Err(error) if error.to_string().contains("is not permitted")
+            ));
+        }
     }
 
     #[test]

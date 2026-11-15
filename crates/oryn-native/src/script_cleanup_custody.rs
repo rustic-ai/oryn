@@ -280,6 +280,28 @@ impl Ticket {
             _ => panic!("audit capability completion owner"),
         }
     }
+    /// Name the local cause on a reserved navigation stop before abandonment.
+    /// Only the reserved failure text grows; identity, custody and the fixed
+    /// prefix are unchanged, and a stop already handed to the executor is not
+    /// rewritten.
+    #[cfg(any(test, feature = "v8-host"))]
+    pub(super) fn annotate_navigation_stop(&self, cause: &str) {
+        let mut state = self.job.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.abandoned || state.done {
+            return;
+        }
+        if let Some(ContextServiceRequest::NavigationEvent {
+            event:
+                crate::navigation_control::NavigationEvent::Stopped(
+                    crate::navigation_control::NavigationStop::Failed(text),
+                ),
+            ..
+        }) = state.request.as_mut()
+        {
+            text.push_str(": ");
+            text.extend(cause.chars().take(512));
+        }
+    }
     pub(crate) fn cancel(&self) {
         let mut state = self.job.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.done {
@@ -1104,6 +1126,52 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
         drain(&client, Duration::from_secs(5)).unwrap();
+        shutdown.shutdown(std::net::Shutdown::Both).unwrap();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_navigation_stop_names_the_local_publication_failure() {
+        use crate::navigation_control::{NavigationEvent, NavigationId, NavigationStop};
+        struct Service {
+            seen: mpsc::Sender<String>,
+        }
+        impl ContextTransport for Service {
+            fn request(
+                &self,
+                request: ContextServiceRequest,
+            ) -> Result<ContextServiceResponse, crate::RuntimeError> {
+                let ContextServiceRequest::NavigationEvent {
+                    event: NavigationEvent::Stopped(NavigationStop::Failed(text)),
+                    ..
+                } = request
+                else {
+                    panic!("unexpected navigation cleanup")
+                };
+                self.seen.send(text).unwrap();
+                Ok(ContextServiceResponse::NavigationControl { result: Ok(()) })
+            }
+        }
+        let (worker, parent) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shutdown = parent.try_clone().unwrap();
+        let (seen, observed) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            serve_context_transport(parent, Arc::new(Service { seen }))
+        });
+        let client = SharedContextClient::new(IpcContextClient::new(worker));
+        let stop = client
+            .reserve_navigation_stop(oryn_common::v3::PageId(71), NavigationId(31))
+            .unwrap();
+        stop.cancel_with(&NavigationStop::Failed("pending context operations".into()));
+        // A later annotation cannot rewrite a stop already owned by the executor.
+        stop.cancel_with(&NavigationStop::Poisoned);
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "navigation publisher retired before terminal acknowledgement: \
+             native navigation failed: pending context operations"
+        );
+        drain(&client, Duration::from_secs(5)).unwrap();
+        drop(stop);
         shutdown.shutdown(std::net::Shutdown::Both).unwrap();
         let _ = server.join().unwrap();
     }

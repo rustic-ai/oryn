@@ -360,6 +360,17 @@ impl NavigationControl {
                 .finished),
         }
     }
+    /// Latch a terminal reason on the current operation without retiring the
+    /// page's control. The first reason wins, so a retirement that follows
+    /// cannot replace it with the uninformative `Retired`.
+    #[cfg(any(unix, test))]
+    pub(crate) fn stop_active(&self, reason: NavigationStop) -> Result<(), NavigationStop> {
+        let state = self.state.lock().map_err(|_| NavigationStop::Poisoned)?;
+        match state.active.as_ref() {
+            Some(job) => job.stop(reason),
+            None => Ok(()),
+        }
+    }
     pub fn retire(&self) -> Result<(), NavigationStop> {
         let mut state = self.state.lock().map_err(|_| NavigationStop::Poisoned)?;
         state.retired = true;
@@ -452,7 +463,7 @@ impl RemoteNavigation {
                 delivery.ack.finish(Err(error.clone()));
             }
             state.outstanding -= queued;
-            self.terminal_custody.cancel();
+            self.terminal_custody.cancel_with(&error);
             return Err(error);
         }
         let custody = match self.client.track_control_job() {
@@ -465,7 +476,7 @@ impl RemoteNavigation {
                     delivery.ack.finish(Err(error.clone()));
                 }
                 state.outstanding -= queued;
-                self.terminal_custody.cancel();
+                self.terminal_custody.cancel_with(&error);
                 return Err(error);
             }
         };
@@ -509,7 +520,7 @@ impl RemoteNavigation {
                     delivery.ack.finish(Err(error.clone()));
                 }
                 state.outstanding = 0;
-                self.terminal_custody.cancel();
+                self.terminal_custody.cancel_with(&error);
                 return Err(error);
             }
         }
@@ -570,7 +581,7 @@ impl RemoteNavigation {
                 state.outstanding = 0;
                 state.running = false;
                 if !parent_terminal {
-                    self.terminal_custody.cancel();
+                    self.terminal_custody.cancel_with(error);
                 }
             }
             if parent_terminal || (terminal && result.is_ok()) {
@@ -1048,6 +1059,13 @@ mod tests {
         );
         control.retire().unwrap();
         assert_eq!(new.wait_ready().await, Err(NavigationStop::Retired));
+        let named = NavigationControl::default();
+        named.stop_active(NavigationStop::Cancelled).unwrap();
+        let job = named.begin(request(PageLoadStrategy::Normal)).unwrap();
+        let reason = NavigationStop::Failed("worker retired after request failure".into());
+        named.stop_active(reason.clone()).unwrap();
+        named.retire().unwrap();
+        assert_eq!(job.wait_ready().await, Err(reason));
         assert!(matches!(
             control.begin(request(PageLoadStrategy::None)),
             Err(NavigationStop::Retired)
