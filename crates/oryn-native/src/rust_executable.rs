@@ -15378,7 +15378,11 @@ impl RustExecutableDocument {
                             destination.document_id.clone(),
                         ))
                         .cloned()
-                });
+                })
+                // Sources are archived when their document departs. Reloading
+                // the active about:srcdoc document reparses the source it was
+                // committed from; its URL names no fetchable resource.
+                .or_else(|| request.reload.then(|| owner.source.clone()).flatten());
             if let Some(source) = href.strip_prefix("javascript:") {
                 execute_javascript_url(
                     &mut self.agent.host,
@@ -17780,6 +17784,14 @@ impl RustExecutableDocument {
                         .map_err(|error| {
                             HostError::Execution(format!("dynamic frame location: {error}"))
                         })?;
+                    if adopted_initial_document {
+                        // Adoption installs no session history below. Keep the
+                        // retained entry on the URL just committed, which is
+                        // also the URL the inherited policy is bound to next.
+                        self.agent
+                            .host
+                            .rebase_initial_navigation_entry_url(&committed_url)?;
+                    }
                 }
                 #[cfg(unix)]
                 if let Some(token) = &response_worker_policy_token {
@@ -19111,6 +19123,15 @@ fn decode_javascript_navigation_source(url: &str) -> Result<String, HostError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A frame's `src` attribute is unparsed author text. The URL parser removes
+/// ASCII tab and newline and trims C0 control and space before the script
+/// source is taken from the serialized URL. An already serialized URL is
+/// unchanged; text the parser rejects is evaluated as given.
+fn javascript_navigation_url(source: &str) -> String {
+    let raw = format!("javascript:{source}");
+    Url::parse(&raw).map_or(raw, String::from)
+}
+
 fn execute_javascript_url(
     host: &mut RawV8Host,
     source: &str,
@@ -19120,7 +19141,7 @@ fn execute_javascript_url(
     host.commit_location(committed_url)?;
     // HTML "evaluate a javascript: URL": the script source is the UTF-8
     // decoding (without BOM) of the percent-decoded URL after its scheme.
-    let source = decode_javascript_navigation_source(&format!("javascript:{source}"))?;
+    let source = decode_javascript_navigation_source(&javascript_navigation_url(source))?;
     let source = source.trim();
     let evaluation = if let Some(literal) = source
         .strip_prefix('\'')
@@ -19292,6 +19313,21 @@ mod tests {
             "%XX�"
         );
         assert!(decode_javascript_navigation_source("https://example.test/").is_err());
+    }
+
+    #[test]
+    fn javascript_frame_source_drops_tab_and_newline_before_decoding() {
+        // A multi-line attribute value must not leave a line terminator
+        // inside the string literal the URL evaluates.
+        let attribute = "\"<img\n      onload='post(\\\"load\\\")'\r\n\t>\"";
+        assert_eq!(
+            decode_javascript_navigation_source(&javascript_navigation_url(attribute)).unwrap(),
+            "\"<img      onload='post(\\\"load\\\")'>\""
+        );
+        assert_eq!(
+            javascript_navigation_url("'%E2%82%AC'+1"),
+            "javascript:'%E2%82%AC'+1"
+        );
     }
 
     #[test]

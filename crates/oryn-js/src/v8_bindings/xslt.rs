@@ -479,11 +479,179 @@ fn dependencies(
     Ok(resources)
 }
 
+fn expression_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'$') || byte >= 0x80
+}
+
+/// String-literal first arguments of unprefixed `document()` calls in one
+/// XPath expression. Computed arguments are not evaluated here.
+fn document_literals(expression: &str, found: &mut Vec<String>) {
+    let bytes = expression.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' || byte == b'"' {
+            // A literal that is not a document() argument.
+            let Some(length) = bytes[index + 1..].iter().position(|next| *next == byte) else {
+                return;
+            };
+            index += length + 2;
+            continue;
+        }
+        if !bytes[index..].starts_with(b"document")
+            || (index > 0 && expression_name_byte(bytes[index - 1]))
+        {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + "document".len();
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            index += "document".len();
+            continue;
+        }
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        let Some(quote) = bytes
+            .get(cursor)
+            .copied()
+            .filter(|quote| *quote == b'\'' || *quote == b'"')
+        else {
+            index = cursor;
+            continue;
+        };
+        let start = cursor + 1;
+        let Some(length) = bytes[start..].iter().position(|next| *next == quote) else {
+            return;
+        };
+        let mut after = start + length + 1;
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if bytes
+            .get(after)
+            .is_some_and(|next| *next == b')' || *next == b',')
+        {
+            // Both quote bytes are ASCII, so these are character boundaries.
+            found.push(expression[start..start + length].to_owned());
+        }
+        index = start + length + 1;
+    }
+}
+
+/// Expressions inside the `{...}` parts of an attribute value template.
+fn template_expressions(value: &str) -> Vec<&str> {
+    let bytes = value.as_bytes();
+    let mut expressions = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let start = index + 1;
+        let mut quote: Option<u8> = None;
+        let mut end = start;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            match quote {
+                Some(open) if byte == open => quote = None,
+                Some(_) => {}
+                None if byte == b'\'' || byte == b'"' => quote = Some(byte),
+                None if byte == b'}' => break,
+                None => {}
+            }
+            end += 1;
+        }
+        if end == bytes.len() {
+            break;
+        }
+        expressions.push(&value[start..end]);
+        index = end + 1;
+    }
+    expressions
+}
+
+/// Absolute URLs that one stylesheet module names as string-literal
+/// `document()` arguments. The transform helper has no network authority and
+/// answers every `document()` call with the empty node set, so these loads
+/// never happen; this list only lets the embedder report the ones that the
+/// document's policy forbids. A call whose template is never instantiated is
+/// still listed, and a computed argument is not.
+fn document_function_targets(
+    source: &str,
+    base: &str,
+    targets: &mut Vec<String>,
+) -> Result<(), V8BindingError> {
+    let parsed = oryn_dom::xml::parse(source, "application/xml");
+    if !parsed.errors.is_empty() {
+        return Ok(());
+    }
+    let Ok(base) = Url::parse(base) else {
+        return Ok(());
+    };
+    let dom = parsed.into_runtime()?;
+    let mut nodes = vec![(dom.document(), base)];
+    while let Some((node, mut base)) = nodes.pop() {
+        let record = dom.arena().get(node)?;
+        let NodeKind::Element { name } = &record.kind else {
+            nodes.extend(record.children.iter().map(|node| (*node, base.clone())));
+            continue;
+        };
+        if let Some(value) =
+            dom.attribute_ns(node, Some("http://www.w3.org/XML/1998/namespace"), "base")?
+        {
+            let Ok(joined) = base.join(value) else {
+                continue;
+            };
+            base = joined;
+        }
+        nodes.extend(record.children.iter().map(|node| (*node, base.clone())));
+        let instruction = name.ns.as_ref() == "http://www.w3.org/1999/XSL/Transform";
+        let mut literals = Vec::new();
+        for (attribute, value) in record.attributes.iter() {
+            if instruction && matches!(attribute.as_str(), "select" | "test" | "use" | "value") {
+                document_literals(value, &mut literals);
+            } else {
+                for expression in template_expressions(value) {
+                    document_literals(expression, &mut literals);
+                }
+            }
+        }
+        for literal in literals {
+            // document('') is the stylesheet itself, not another load.
+            if literal.is_empty() {
+                continue;
+            }
+            let Ok(mut url) = base.join(&literal) else {
+                continue;
+            };
+            url.set_fragment(None);
+            let url = url.to_string();
+            if targets.len() < 64 && !targets.contains(&url) {
+                targets.push(url);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Called at native XML parser completion, before readiness. PI resources use
 /// the same document-owned XSLT request path as processor dependencies.
+/// `document_targets` receives the `document()` URLs named by the loaded
+/// stylesheet modules, also when the transform itself then fails.
 pub fn transform_document(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
+    document_targets: &mut Vec<String>,
 ) -> Result<Option<(String, i32)>, V8BindingError> {
     let document = state.document_root();
     let sheet = oryn_dom::document_xslt_stylesheet(state.dom.borrow().arena(), document)?;
@@ -501,6 +669,12 @@ pub fn transform_document(
         std::time::Instant::now() + std::time::Duration::from_secs(10),
     )?;
     let resources = dependencies(scope, state, &stylesheet, &base)?;
+    // Reporting input only: a module that cannot be scanned names no target
+    // and must not turn a usable stylesheet into a failed transform.
+    let _ = document_function_targets(&stylesheet, &base, document_targets);
+    for (_, final_url, text) in &resources.0 {
+        let _ = document_function_targets(text, final_url, document_targets);
+    }
     let source = template_links::serialize_xml(scope, state, document)?;
     native_transform(
         scope,
@@ -514,4 +688,54 @@ pub fn transform_document(
     .output
     .map(Some)
     .ok_or_else(|| failure("XSLT PI transform failed"))
+}
+
+#[cfg(test)]
+mod document_target_tests {
+    use super::{document_function_targets, document_literals, template_expressions};
+
+    #[test]
+    fn literal_document_arguments_are_found() {
+        let mut found = Vec::new();
+        document_literals(
+            "document('/a.xml')//foo | document ( \"b.xml\" , /)/x | my:document('c') | \
+             documents('d') | 'document(\"e\")' | document($name) | document('f'",
+            &mut found,
+        );
+        assert_eq!(found, ["/a.xml", "b.xml"]);
+    }
+
+    #[test]
+    fn attribute_value_templates_expose_only_braced_expressions() {
+        assert_eq!(
+            template_expressions("a{{b}}{document('}')}c{d"),
+            ["document('}')"]
+        );
+    }
+
+    #[test]
+    fn stylesheet_targets_resolve_against_the_module_base() {
+        let mut targets = Vec::new();
+        document_function_targets(
+            r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:template match="/">
+    <xsl:value-of select="document('/support/empty.xml')//foo"/>
+    <a href="{document('other.xml#part')/x}" title="document('plain.xml')"/>
+    <xsl:value-of select="document('')/x"/>
+    <xsl:value-of select="document('/support/empty.xml')/y"/>
+  </xsl:template>
+</xsl:stylesheet>"#,
+            "https://example.test/xslt/sheet.xsl",
+            &mut targets,
+        )
+        .unwrap();
+        targets.sort();
+        assert_eq!(
+            targets,
+            [
+                "https://example.test/support/empty.xml",
+                "https://example.test/xslt/other.xml"
+            ]
+        );
+    }
 }

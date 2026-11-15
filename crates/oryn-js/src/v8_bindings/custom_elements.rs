@@ -3256,6 +3256,109 @@ impl Drop for MutationAdmission<'_> {
         }
     }
 }
+/// Reconcile native custom-element state with the current tree after the
+/// bounded mutation journal evicted entries this registry had not converted.
+/// The evicted records cannot be replayed, so their net effect is recovered:
+/// registry stamping and upgrade candidates by walking this realm's document
+/// and the trees the retained insertions belong to, connectedness and
+/// document ownership by comparing each tracked element with its recorded
+/// state. Intermediate transitions collapse into at most one callback, and
+/// attributeChangedCallback for evicted attribute records is not delivered:
+/// neither their order nor their old values exist any more. Runs under the
+/// caller's MutationAdmission, so a failure rolls the staging back and the
+/// unchanged cursor retries the same resynchronization.
+fn resynchronize_evicted_mutations(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    retained: &[Mutation],
+) -> Result<(), V8BindingError> {
+    let mut roots = BTreeSet::new();
+    roots.insert(state.document_root());
+    {
+        let dom = state.dom.borrow();
+        for mutation in retained {
+            let Mutation::Inserted {
+                node,
+                parent: Some(_),
+                ..
+            } = mutation
+            else {
+                continue;
+            };
+            // A stale or released identity contributes no tree to revisit.
+            let mut current = *node;
+            let mut visited = BTreeSet::new();
+            while let Ok(record) = dom.arena().get(current) {
+                match record.parent {
+                    Some(parent) if visited.insert(current) => current = parent,
+                    _ => {
+                        roots.insert(current);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for root in roots {
+        if root == state.document_root() {
+            stamp_uninitialized_subtree(state, root)?;
+        } else {
+            // Ordinary conversion stamps inserted nodes only, never the root
+            // they were inserted under: an unassigned registry on a foreign
+            // document or detached root must stay distinct from explicit null.
+            let children = state.dom.borrow().arena().get(root)?.children.clone();
+            for child in children {
+                stamp_uninitialized_subtree(state, child)?;
+            }
+        }
+        // Implicit upgrades apply only to nodes owned by this realm's document
+        // and skip elements already admitted, so revisiting a tree is inert.
+        if state.dom.borrow().arena().node_document(root)? == Some(state.document_root()) {
+            enqueue_upgrade_subtree(scope, state, root)?;
+        }
+    }
+    let tracked = state
+        .custom_elements
+        .elements
+        .borrow()
+        .keys()
+        .copied()
+        .collect::<Vec<_>>();
+    for node in tracked {
+        if state.dom.borrow().arena().get(node).is_err() {
+            continue;
+        }
+        let connected = state.dom.borrow().is_document_connected(node)?;
+        if !connected {
+            connection(scope, state, node, false)?;
+        }
+        let document = state.dom.borrow().arena().node_document(node)?;
+        if let Some(document) = document {
+            let old = {
+                let mut elements = state.custom_elements.elements.borrow_mut();
+                elements.get_mut(&node).and_then(|element| {
+                    let old = element.document;
+                    element.document = document;
+                    (old != document).then_some(old)
+                })
+            };
+            // A released previous document has no wrapper identity left to
+            // report; the recorded owner is still brought up to date.
+            if let Some(old) = old
+                && state.dom.borrow().arena().get(old).is_ok()
+            {
+                let old = wrap_node(scope, state, old)?;
+                let new = wrap_node(scope, state, document)?;
+                enqueue(scope, state, node, 2, &[old.into(), new.into()])?;
+            }
+        }
+        if connected {
+            connection(scope, state, node, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// Admit native lifecycle records without invoking author callbacks. Adoption
 /// uses this while source identities are still addressable, before relocation.
 pub(super) fn retain_parser_reaction_span(
@@ -3291,11 +3394,17 @@ pub(super) fn collect_for_migration(
         .dom
         .borrow()
         .mutations_since(state.custom_elements.cursor.get());
-    if batch.truncated {
-        return Err(V8BindingError::EventCallback(
-            "custom-element mutation journal overflow".into(),
-        ));
-    }
+    // One native operation (for example importing a large parsed document)
+    // can journal more entries than the bounded journal retains before this
+    // lazily advanced cursor is read. Failing here never advanced the cursor,
+    // so every later reaction checkpoint in the agent threw. A truncated read
+    // already holds every retained entry; resume immediately before the oldest
+    // one and reconcile the evicted prefix against the current tree below.
+    let resumed = if batch.truncated {
+        state.dom.borrow().oldest_retained_mutation_cursor()
+    } else {
+        state.custom_elements.cursor.get()
+    };
     let admission = MutationAdmission::new(scope, &state.custom_elements);
     struct ConversionCursor<'a>(&'a Cell<Option<u64>>);
     impl Drop for ConversionCursor<'_> {
@@ -3304,7 +3413,10 @@ pub(super) fn collect_for_migration(
         }
     }
     let _conversion_cursor = ConversionCursor(&state.custom_elements.converting_cursor);
-    let start = state.custom_elements.cursor.get().0;
+    let start = resumed.0;
+    if batch.truncated {
+        resynchronize_evicted_mutations(scope, state, &batch.mutations)?;
+    }
     for (offset, mutation) in batch.mutations.into_iter().enumerate() {
         state
             .custom_elements
@@ -7376,6 +7488,53 @@ mod reaction_custody_tests {
         assert!(eval(scope, "log.join(',')==='form:b,disabled:true'").is_true());
         finish(scope, &state).unwrap();
         assert!(eval(scope, "log.length===2").is_true());
+    }
+    #[test]
+    fn evicted_mutation_journal_prefix_resynchronizes_instead_of_failing() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        eval(
+            scope,
+            "globalThis.log=[];customElements.define('x-log',class extends HTMLElement{static observedAttributes=['a'];connectedCallback(){log.push('connected')}disconnectedCallback(){log.push('disconnected')}attributeChangedCallback(n,o,v){log.push(n+':'+v)}});globalThis.added=document.createElement('x-log');globalThis.gone=document.createElement('x-log');document.body.appendChild(gone)",
+        );
+        finish(scope, &state).unwrap();
+        eval(scope, "log.length=0");
+        let cursor = state.custom_elements.cursor.get();
+        state.custom_elements.processing.set(true);
+        // The insertion and removal are evicted by more unrelated records than
+        // the journal retains; the final attribute change stays retained.
+        eval(
+            scope,
+            "document.body.appendChild(added);gone.remove();for(let i=0;i<20000;i++)document.body.setAttribute('data-n',String(i));added.setAttribute('a','1')",
+        );
+        state.custom_elements.processing.set(false);
+        assert!(state.dom.borrow().mutations_since(cursor).truncated);
+        finish(scope, &state).unwrap();
+        finish(scope, &state).unwrap();
+        assert_eq!(
+            state.custom_elements.cursor.get(),
+            state.dom.borrow().mutation_cursor()
+        );
+        assert!(
+            eval(
+                scope,
+                "log.slice().sort().join()==='a:1,connected,disconnected'"
+            )
+            .is_true()
+        );
+        // The next ordinary mutation is converted without another overflow.
+        eval(scope, "log.length=0;added.setAttribute('a','2')");
+        finish(scope, &state).unwrap();
+        assert!(eval(scope, "log.join()==='a:2'").is_true());
     }
     #[test]
     fn failed_mutation_conversion_retains_cursor_and_does_not_duplicate_callbacks() {

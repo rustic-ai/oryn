@@ -6365,6 +6365,12 @@ mod raw_v8 {
                 v8::scope!(let scope,&mut self.isolate);
                 let old = v8::Local::new(scope, &old);
                 let lineage = old.get_slot::<NativeRootProxyLineage>();
+                // Logical closing belongs to the traversable, not to one
+                // Document: the parent keeps it across this replacement and
+                // refuses a published forest for the page until it retires.
+                let closing = old
+                    .get_slot::<NativeWindowLifecycle>()
+                    .is_some_and(|window| window.closed.get());
                 let proxy = v8::Global::new(scope, old.global(scope));
                 if preserve_microtasks {
                     oryn_js::v8_context_bridge::detach_global_preserving_microtasks(scope, old);
@@ -6388,6 +6394,11 @@ mod raw_v8 {
                         let local = v8::Local::new(scope, &context);
                         if let Some(lineage) = lineage {
                             local.set_slot(lineage);
+                        }
+                        if closing
+                            && let Some(window) = local.get_slot::<NativeWindowLifecycle>()
+                        {
+                            window.closed.set(true);
                         }
                         local.set_slot(Rc::new(NativeRootGeneration(document_generation)));
                         local.set_slot(Rc::new(oryn_js::realm::SecureContextState(secure_context)));
@@ -9658,6 +9669,16 @@ mod raw_v8 {
                 .set_navigation_initial_document(initial);
             Ok(())
         }
+        /// See `V8BindingState::rebase_initial_navigation_entry_url`.
+        pub fn rebase_initial_navigation_entry_url(&self, url: &str) -> Result<(), HostError> {
+            self.binding_states
+                .get(&self.active_realm)
+                .ok_or_else(|| {
+                    HostError::Execution("active navigation document unavailable".into())
+                })?
+                .rebase_initial_navigation_entry_url(url);
+            Ok(())
+        }
         pub fn has_location_navigation(&self) -> bool {
             self.binding_states
                 .get(&self.active_realm)
@@ -9839,7 +9860,59 @@ mod raw_v8 {
             v8::scope!(let scope,&mut self.isolate);
             let context = v8::Local::new(scope, context);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let result = oryn_js::v8_bindings::transform_document_xslt(scope, &state);
+            let mut document_targets = Vec::new();
+            let result = oryn_js::v8_bindings::transform_document_xslt(
+                scope,
+                &state,
+                &mut document_targets,
+            );
+            // The helper never loads a document() target: every call yields
+            // the empty node set. That is a silent block. Give the parent
+            // each literal target as a connect request to evaluate against
+            // this document's policy, so a forbidden one is reported to the
+            // document as a violation. Nothing is fetched and an allowed
+            // target stays unavailable exactly as before.
+            #[cfg(unix)]
+            if !document_targets.is_empty()
+                && !state.execution_retired()
+                && !matches!(
+                    &result,
+                    Err(oryn_js::v8_bindings::V8BindingError::Unsupported { member, .. })
+                        if member == "AbortError"
+                )
+            {
+                if let (Some(endpoint), Ok(creator)) =
+                    (current_context_endpoint(scope), state.native_worker_creator())
+                {
+                    for url in document_targets {
+                        let reported =
+                            endpoint
+                                .client
+                                .request(ContextServiceRequest::ReportRealmCspRequest {
+                                    page_id: endpoint.page_id,
+                                    creator: creator.clone(),
+                                    request: crate::csp::CspRequest {
+                                        destination: crate::csp::CspDestination::Connect,
+                                        url,
+                                        nonce: None,
+                                        inline_source: None,
+                                        parser_inserted: false,
+                                        initiated_by_trusted_script: false,
+                                    },
+                                    redirected: false,
+                                    original_url: None,
+                                });
+                        crate::native_timing::count(
+                            if reported.is_ok() {
+                                "xslt.document_function_policy_check"
+                            } else {
+                                "xslt.document_function_policy_check_failure"
+                            },
+                            1,
+                        );
+                    }
+                }
+            }
             match result {
                 // A stylesheet that cannot be fetched (CSP, CORS, HTTP status),
                 // parsed or applied is a failed transform of this document, not
@@ -16172,7 +16245,40 @@ mod raw_v8 {
                         request_id: request_id.ok_or("XSLT requires cancellation identity")?,
                         request,
                     })
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| {
+                        let error = error.to_string();
+                        // The synchronous adapter reduces every failure to
+                        // NetworkError. Keep which fixed stage refused the
+                        // transform; the message itself does not leave.
+                        let stage = [
+                            ("XSLT helper discovery", "helper_discovery"),
+                            ("XSLT binary open", "binary_open"),
+                            ("binary digest changed", "binary_digest"),
+                            ("binary identity changed", "binary_identity"),
+                            ("XSLT helper restrictions", "helper_restrictions"),
+                            ("XSLT helper launch", "helper_launch"),
+                            ("XSLT helper process verification", "helper_verification"),
+                            ("XSLT helper exited", "helper_exit"),
+                            ("XSLT helper capacity", "helper_capacity"),
+                            ("XSLT helper exceeded", "helper_deadline"),
+                            ("XSLT transform cancelled", "cancelled"),
+                            ("establishment cancelled", "cancelled"),
+                            ("invalid XSLT helper response", "helper_response"),
+                            ("XSLT helper returned", "helper_result"),
+                            ("XSLT helper", "helper_other"),
+                            ("XSLT", "request_limit"),
+                            ("request identity", "request_identity"),
+                            ("handshake", "request_admission"),
+                        ]
+                        .into_iter()
+                        .find(|(needle, _)| error.contains(needle))
+                        .map_or("other", |(_, stage)| stage);
+                        crate::native_timing::point(
+                            "xslt_transform_request_failure",
+                            serde_json::json!({ "stage": stage }),
+                        );
+                        error
+                    })?;
                 let ContextServiceResponse::XsltTransformed { transform: result } = response else {
                     return Err("invalid XSLT helper response".into());
                 };
@@ -20111,6 +20217,58 @@ mod raw_v8 {
                     false
                 )
                 .is_err()
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn navigation_root_keeps_logical_closing_across_document_replacement() {
+            let context = crate::Browser::in_process_with_config(Default::default()).new_context();
+            let page = context.new_page();
+            let first_url = Url::parse("https://example.test/first").unwrap();
+            context
+                .install_document_security(page.page_id(), first_url.to_string(), &[])
+                .unwrap();
+            let client = SharedContextClient::direct(context.clone(), page.page_id());
+            let mut host = RawV8Host::new_with_network_context_and_heap_limit(
+                None,
+                Some(first_url),
+                client.clone(),
+                page.page_id(),
+                256 * 1024 * 1024,
+            )
+            .unwrap();
+            let first = host.active_realm();
+            let generation = host.realm_descriptor(first).unwrap().document_generation;
+            host.install_dom(
+                Rc::new(RefCell::new(
+                    oryn_dom::html::parse("<p>First</p>")
+                        .into_runtime()
+                        .unwrap(),
+                )),
+                generation,
+            )
+            .unwrap();
+            let closed = |host: &mut RawV8Host, realm: RealmId| {
+                v8::scope!(let scope,&mut host.isolate);
+                let context = v8::Local::new(scope, &host.contexts[&realm]);
+                let window = context.get_slot::<NativeWindowLifecycle>().unwrap();
+                window
+            };
+            assert!(!closed(&mut host, first).closed.get());
+            // What Window.close records once the parent admits the close.
+            closed(&mut host, first).closed.set(true);
+            let second_url = Url::parse("https://example.test/second").unwrap();
+            context
+                .install_document_security(page.page_id(), second_url.to_string(), &[])
+                .unwrap();
+            let second = host
+                .create_navigation_root(first, None, Some(second_url), client, page.page_id())
+                .unwrap();
+            assert_ne!(first, second);
+            assert!(
+                closed(&mut host, second).closed.get(),
+                "a replacement root of a closing page must stay out of the published forest"
             );
         }
 

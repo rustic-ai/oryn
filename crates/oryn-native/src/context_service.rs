@@ -6911,7 +6911,13 @@ impl ParentContextService {
                     media_destination: None,
                     xslt: true,
                     preload: false,
-                    template_nonce: None,
+                    // A stylesheet named by an xml-stylesheet instruction or
+                    // by xsl:include/xsl:import is never fetched on behalf
+                    // of an already trusted script and carries no nonce.
+                    // Present it to CSP as a parser-inserted, nonce-less
+                    // script request so 'strict-dynamic' blocks and reports
+                    // it instead of admitting it as script-initiated.
+                    template_nonce: Some(None),
                     frozen: None,
                 })
             }

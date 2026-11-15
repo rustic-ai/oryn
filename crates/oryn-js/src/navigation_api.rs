@@ -2913,6 +2913,28 @@ impl V8BindingState {
         }
         navigation.initial_document = initial;
     }
+    /// A frame whose `src` matches about:blank keeps its initial Document and
+    /// Window and only gains the attribute's query and fragment as its URL.
+    /// The entry created with that Window still names the bare initial URL,
+    /// and every later history update would report it for a document whose
+    /// native policy URL has moved on. Rewrite the same entry in place: no
+    /// new key, id or document, no history step and no event.
+    pub fn rebase_initial_navigation_entry_url(&self, url: &str) {
+        let mut navigation = self.navigation_api.borrow_mut();
+        let Some(id) = navigation.current.clone() else {
+            return;
+        };
+        if let Some(entry) = navigation.entries.get_mut(&id) {
+            entry.snapshot.url = url.into();
+        }
+        // An undrained update is a copy taken before this commit.
+        if let Some(update) = navigation.history_update.as_mut()
+            && let Some(entry) = update.entries.get_mut(update.current)
+            && entry.id == id
+        {
+            entry.url = url.into();
+        }
+    }
     pub fn pending_navigation_destination(&self) -> Option<NavigationHistorySnapshot> {
         self.navigation_api
             .borrow()
@@ -9315,6 +9337,32 @@ mod native_source_origin_admission_tests {
         assert!(state.commit_navigation_history_update(&receipt));
         assert!(!state.commit_navigation_history_update(&receipt));
         assert!(state.take_navigation_history_update().is_none());
+    }
+    #[test]
+    fn adopted_initial_document_url_rewrites_the_retained_entry_in_place() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = scroll_fixture(scope);
+        let before = state.navigation_history_snapshot().unwrap();
+        // The first checkpoint publishes an update that copies the old URL.
+        assert!(state.peek_navigation_history_update().is_some());
+        state
+            .commit_location("https://example.test/a?query")
+            .unwrap();
+        state.rebase_initial_navigation_entry_url("https://example.test/a?query");
+        let after = state.navigation_history_snapshot().unwrap();
+        assert_eq!(after.url, "https://example.test/a?query");
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.key, before.key);
+        assert_eq!(after.document_id, before.document_id);
+        assert_eq!(state.navigation_history_entries().len(), 1);
+        let update = state.take_navigation_history_update().unwrap();
+        assert_eq!(update.current, 0);
+        assert_eq!(update.entries[0].url, "https://example.test/a?query");
     }
     #[test]
     fn saved_scroll_retries_on_layout_growth_without_replaying_history_events() {

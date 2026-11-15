@@ -160,7 +160,13 @@ impl InertDetailsImport {
         loop {
             let read = runtime.borrow().next_attribute_presence_change(cursor, "open");
             if read.truncated {
-                return Err(V8BindingError::Allocation("inert details parser journal truncated"));
+                // An inert parse of a large document journals more entries
+                // than the bounded journal retains. The evicted prefix cannot
+                // be recovered; resume at the oldest retained entry instead of
+                // failing the whole DOMParser/parseHTMLUnsafe call. `open`
+                // transitions in the evicted prefix queue no toggle task.
+                cursor = runtime.borrow().oldest_retained_mutation_cursor();
+                continue;
             }
             let Some(change) = read.change else { break };
             if runtime.borrow().is_element(change.node,
