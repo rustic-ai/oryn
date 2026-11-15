@@ -553,6 +553,113 @@ pub(super) fn create_state(
 
     Ok(state)
 }
+
+/// Generated callback and placement of one member template. Prototype and
+/// [Global]-object placements stay distinct so one realm never receives the
+/// same function object for an inherited prototype accessor and the own
+/// accessor that `generated_globals` publishes on its global.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MemberTemplateKind {
+    Getter,
+    Setter,
+    Operation,
+    Iterator,
+    GlobalGetter,
+    GlobalSetter,
+    GlobalOperation,
+}
+
+/// Member callback templates keyed by placement, generated member ID and
+/// function length. Their only callback data is the member ID (a Smi), so a
+/// template holds no realm, wrapper or binding-state edge; every native
+/// context still instantiates its own function objects from it.
+pub(super) type MemberTemplateCache =
+    Rc<RefCell<BTreeMap<(MemberTemplateKind, u32, i32), v8::Global<v8::FunctionTemplate>>>>;
+
+/// Isolate slot: one template per generated member for the isolate lifetime,
+/// instead of one FunctionTemplateInfo (plus name string and, once
+/// instantiated, SharedFunctionInfo) per member in every frame realm.
+struct IsolateMemberTemplates(MemberTemplateCache);
+
+/// Context slot: binding instance whose installation used the isolate cache.
+struct RealmMemberTemplateOwner(u64);
+
+/// Returns the isolate-wide member template cache for the first binding
+/// installation in `context`. A replacement Document installed into an
+/// existing context keeps private templates: V8 caches template
+/// instantiations per native context, so reusing shared templates there would
+/// hand the replacement prototypes the previous Document's function objects.
+pub(super) fn member_template_cache(
+    scope: &mut v8::PinScope,
+    context: v8::Local<v8::Context>,
+    state: &V8BindingState,
+) -> Option<MemberTemplateCache> {
+    match context.get_slot::<RealmMemberTemplateOwner>() {
+        Some(owner) if owner.0 != state.instance_id => return None,
+        Some(_) => {}
+        None => {
+            let _ = context.set_slot(Rc::new(RealmMemberTemplateOwner(state.instance_id)));
+        }
+    }
+    if let Some(shared) = scope.get_slot::<IsolateMemberTemplates>() {
+        return Some(shared.0.clone());
+    }
+    let shared = MemberTemplateCache::default();
+    scope.set_slot(IsolateMemberTemplates(shared.clone()));
+    Some(shared)
+}
+
+/// Builds, or reuses from `cache`, the callback template of one generated
+/// member. The template is complete before it is first instantiated and is
+/// never mutated afterwards.
+pub(super) fn member_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cache: Option<&MemberTemplateCache>,
+    kind: MemberTemplateKind,
+    member: &GeneratedMember,
+    length: i32,
+) -> Result<v8::Local<'s, v8::FunctionTemplate>, V8BindingError> {
+    let key = (kind, member.id.0, length);
+    if let Some(cache) = cache
+        && let Some(template) = cache.borrow().get(&key)
+    {
+        return Ok(v8::Local::new(scope, template));
+    }
+    let data = v8::Integer::new(scope, member.id.0 as i32);
+    let builder = match kind {
+        MemberTemplateKind::Getter | MemberTemplateKind::GlobalGetter => {
+            v8::FunctionTemplate::builder(generated_attribute_getter)
+        }
+        MemberTemplateKind::Setter | MemberTemplateKind::GlobalSetter => {
+            v8::FunctionTemplate::builder(generated_attribute_setter)
+        }
+        MemberTemplateKind::Operation
+        | MemberTemplateKind::Iterator
+        | MemberTemplateKind::GlobalOperation => v8::FunctionTemplate::builder(generated_operation),
+    };
+    let template = builder
+        .data(data.into())
+        .length(length)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    match kind {
+        MemberTemplateKind::Getter => template.set_class_name(
+            v8::String::new(scope, &format!("get {}", member.name))
+                .ok_or(V8BindingError::Allocation("attribute getter name"))?,
+        ),
+        MemberTemplateKind::Setter => template.set_class_name(
+            v8::String::new(scope, &format!("set {}", member.name))
+                .ok_or(V8BindingError::Allocation("attribute setter name"))?,
+        ),
+        _ => {}
+    }
+    if let Some(cache) = cache {
+        cache
+            .borrow_mut()
+            .insert(key, v8::Global::new(scope, template));
+    }
+    Ok(template)
+}
 #[inline(never)]
 pub(super) fn install_interfaces(
     scope: &mut v8::PinScope,
@@ -568,6 +675,7 @@ pub(super) fn install_interfaces(
     let mut templates = BTreeMap::<&'static str, v8::Global<v8::FunctionTemplate>>::new();
     let mut constructors = BTreeMap::<&'static str, v8::Global<v8::Function>>::new();
     let mut unforgeable_getters = BTreeMap::<u32, v8::Global<v8::FunctionTemplate>>::new();
+    let member_templates = member_template_cache(scope, context, state);
     let mut remaining = GENERATED_INTERFACES.iter().enumerate().collect::<Vec<_>>();
     while !remaining.is_empty() {
         let before = remaining.len();
@@ -763,45 +871,48 @@ pub(super) fn install_interfaces(
                 {
                     continue;
                 }
-                let data = v8::Integer::new(scope, member.id.0 as i32);
                 let name = v8::String::new(scope, member.name)
                     .ok_or(V8BindingError::Allocation("member name"))?;
+                // Unforgeable members are installed on several interfaces and
+                // keep their per-installation templates (getters shared through
+                // `unforgeable_getters`, as before).
+                let shared_templates = if member.unforgeable {
+                    None
+                } else {
+                    member_templates.as_ref()
+                };
                 match member.kind {
                     GeneratedMemberKind::Attribute => {
                         let getter = if let Some(getter) = unforgeable_getters.get(&member.id.0) {
                             v8::Local::new(scope, getter)
                         } else {
-                            let getter = v8::FunctionTemplate::builder(generated_attribute_getter)
-                                .data(data.into())
-                                .length(0)
-                                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                                .build(scope);
-                            getter.set_class_name(
-                                v8::String::new(scope, &format!("get {}", member.name))
-                                    .ok_or(V8BindingError::Allocation("attribute getter name"))?,
-                            );
+                            let getter = member_template(
+                                scope,
+                                shared_templates,
+                                MemberTemplateKind::Getter,
+                                member,
+                                0,
+                            )?;
                             if member.unforgeable {
                                 unforgeable_getters
                                     .insert(member.id.0, v8::Global::new(scope, getter));
                             }
                             getter
                         };
-                        let setter = (!member.readonly
+                        let setter = if !member.readonly
                             || member.replaceable
-                            || member.put_forwards.is_some())
-                        .then(|| {
-                            v8::FunctionTemplate::builder(generated_attribute_setter)
-                                .data(data.into())
-                                .length(1)
-                                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                                .build(scope)
-                        });
-                        if let Some(setter) = setter.as_ref() {
-                            setter.set_class_name(
-                                v8::String::new(scope, &format!("set {}", member.name))
-                                    .ok_or(V8BindingError::Allocation("attribute setter name"))?,
-                            );
-                        }
+                            || member.put_forwards.is_some()
+                        {
+                            Some(member_template(
+                                scope,
+                                shared_templates,
+                                MemberTemplateKind::Setter,
+                                member,
+                                1,
+                            )?)
+                        } else {
+                            None
+                        };
                         if member.static_member {
                             template.set_accessor_property(
                                 name.into(),
@@ -852,11 +963,13 @@ pub(super) fn install_interfaces(
                             .map(|overload| overload.arity)
                             .min()
                             .unwrap_or(member.arity);
-                        let function = v8::FunctionTemplate::builder(generated_operation)
-                            .data(data.into())
-                            .length(arity.into())
-                            .constructor_behavior(v8::ConstructorBehavior::Throw)
-                            .build(scope);
+                        let function = member_template(
+                            scope,
+                            shared_templates,
+                            MemberTemplateKind::Operation,
+                            member,
+                            arity.into(),
+                        )?;
                         if member.static_member {
                             template.set(name.into(), function.into());
                         } else if member.unforgeable {
@@ -923,11 +1036,13 @@ pub(super) fn install_interfaces(
                             }
                             continue;
                         }
-                        let function = v8::FunctionTemplate::builder(generated_operation)
-                            .data(data.into())
-                            .length(0)
-                            .constructor_behavior(v8::ConstructorBehavior::Throw)
-                            .build(scope);
+                        let function = member_template(
+                            scope,
+                            shared_templates,
+                            MemberTemplateKind::Iterator,
+                            member,
+                            0,
+                        )?;
                         prototype.set(v8::Symbol::get_iterator(scope).into(), function.into());
                     }
                     GeneratedMemberKind::Constructor => {}

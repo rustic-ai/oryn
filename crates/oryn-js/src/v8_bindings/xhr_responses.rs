@@ -149,10 +149,13 @@ pub(super) fn response<'s>(
             metadata.encoding = encoding.into();
             metadata.content_type = essence.into();
         }
+        // The parsed copy and the imported copy are alive together here.
+        publish_native_binding_memory(scope, "document_import_start");
         let document = state
             .dom
             .borrow_mut()
             .import_subtree(&parsed.dom, parsed.document)?;
+        publish_native_binding_memory(scope, "document_import_end");
         wrap_node(scope, state, document)?.into()
     } else {
         xhr_response_value(scope, state, &kind, &bytes, &mime.serialize())?

@@ -41,6 +41,9 @@ pub(super) fn install(
     });
     let Some(selected) = selected else { return Ok(()); };
     let global = context.global(scope);
+    // Same isolate-wide member templates as interface installation; each realm
+    // still instantiates its own function objects for its global.
+    let member_templates = binding_installation::member_template_cache(scope, context, state);
     let mut installed = BTreeSet::new();
     let mut declaring = Some(selected);
     while let Some(interface) = declaring {
@@ -63,11 +66,11 @@ pub(super) fn install(
                         && (overload.exposed.is_empty()
                             || exposed_on_global(overload.exposed, binding_global, context)))
                     .map(|overload| overload.arity).min().unwrap_or(member.arity);
-                let data = v8::Integer::new(scope, member.id.0 as i32);
-                let function = v8::FunctionTemplate::builder(generated_operation)
-                    .data(data.into()).length(i32::from(arity))
-                    .constructor_behavior(v8::ConstructorBehavior::Throw)
-                    .build(scope).get_function(scope)
+                let function = binding_installation::member_template(scope,
+                    member_templates.as_ref(),
+                    binding_installation::MemberTemplateKind::GlobalOperation,
+                    member, i32::from(arity))?
+                    .get_function(scope)
                     .ok_or(V8BindingError::Allocation("global operation"))?;
                 let name = v8::String::new(scope, member.name)
                     .ok_or(V8BindingError::Allocation("global operation name"))?;
@@ -91,20 +94,19 @@ pub(super) fn install(
             // generated callbacks and member IDs as prototype attributes.
             let name = v8::String::new(scope, member.name)
                 .ok_or(V8BindingError::Allocation("global attribute name"))?;
-            let data = v8::Integer::new(scope, member.id.0 as i32);
-            let getter = v8::FunctionTemplate::builder(generated_attribute_getter)
-                .data(data.into()).length(0)
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope).get_function(scope)
+            let getter = binding_installation::member_template(scope,
+                member_templates.as_ref(),
+                binding_installation::MemberTemplateKind::GlobalGetter, member, 0)?
+                .get_function(scope)
                 .ok_or(V8BindingError::Allocation("global attribute getter"))?;
             getter.set_name(v8::String::new(scope, &format!("get {}", member.name))
                 .ok_or(V8BindingError::Allocation("global getter name"))?);
             let setter: v8::Local<v8::Value> = if !member.readonly || member.replaceable
                 || member.put_forwards.is_some() {
-                let setter = v8::FunctionTemplate::builder(generated_attribute_setter)
-                    .data(data.into()).length(1)
-                    .constructor_behavior(v8::ConstructorBehavior::Throw)
-                    .build(scope).get_function(scope)
+                let setter = binding_installation::member_template(scope,
+                    member_templates.as_ref(),
+                    binding_installation::MemberTemplateKind::GlobalSetter, member, 1)?
+                    .get_function(scope)
                     .ok_or(V8BindingError::Allocation("global attribute setter"))?;
                 setter.set_name(v8::String::new(scope, &format!("set {}", member.name))
                     .ok_or(V8BindingError::Allocation("global setter name"))?);

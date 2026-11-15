@@ -4320,6 +4320,23 @@ mod raw_v8 {
     }
 
     /// Diagnostic-only phase measurements; no URLs or author values are retained.
+    /// Peak resident set of this process as the kernel accounts it (bytes on
+    /// macOS, kilobytes elsewhere). Diagnostic only; zero when unavailable.
+    fn process_peak_resident_bytes() -> u64 {
+        #[cfg(unix)]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: `usage` is a valid, writable rusage for the call.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+                // SAFETY: getrusage succeeded and initialized the structure.
+                let peak = unsafe { usage.assume_init() }.ru_maxrss;
+                let peak = u64::try_from(peak).unwrap_or(0);
+                return if cfg!(target_os = "macos") { peak } else { peak.saturating_mul(1024) };
+            }
+        }
+        0
+    }
+
     fn record_realm_memory(isolate: &mut v8::Isolate, phase: &'static str, realm: RealmId) {
         if !crate::native_timing::enabled() {
             return;
@@ -4335,6 +4352,7 @@ mod raw_v8 {
                 "v8_global_handles_bytes": heap.used_global_handles_size(),
                 "v8_native_contexts": heap.number_of_native_contexts(),
                 "v8_detached_contexts": heap.number_of_detached_contexts(),
+                "process_peak_resident_bytes": process_peak_resident_bytes(),
             }),
         );
     }
@@ -4668,7 +4686,11 @@ mod raw_v8 {
                 |label| Box::new(crate::native_timing::stage(label)),
             )));
             context.set_slot(Rc::new(oryn_js::v8_bindings::NativeBindingMemoryHook(
-                |snapshot| crate::native_timing::point("native_memory_snapshot", snapshot),
+                |mut snapshot| {
+                    snapshot["process_peak_resident_bytes"] =
+                        serde_json::json!(process_peak_resident_bytes());
+                    crate::native_timing::point("native_memory_snapshot", snapshot)
+                },
             )));
         }
         context.set_slot(Rc::new(oryn_js::v8_bindings::NativeModulePreloadHook(

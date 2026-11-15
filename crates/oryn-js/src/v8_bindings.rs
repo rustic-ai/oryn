@@ -2719,6 +2719,8 @@ pub fn publish_native_binding_memory(scope: &mut v8::PinScope, phase: &'static s
         "script_entry" => 1,
         "script_end" => 2,
         "post_removal_release" => 3,
+        "document_import_start" => 4,
+        "document_import_end" => 5,
         _ => 255,
     });
     snapshot["binding_instance"] = serde_json::json!(state.instance_id);
