@@ -2256,6 +2256,19 @@ mod raw_v8 {
         creating: BTreeSet<(EnvironmentId, NodeId)>,
     }
 
+    /// Container attributes the parent bound to one frame document. The
+    /// parent keeps this snapshot for the lifetime of that document identity
+    /// and rejects a different one, so a repeated binding of the same document
+    /// must present it again rather than attributes the page changed since.
+    #[cfg(unix)]
+    struct BoundContainerPolicy {
+        document_generation: u64,
+        stream_epoch: u64,
+        allow: String,
+        source: String,
+        sandbox: Option<String>,
+    }
+
     /// Register native browsing-context ownership from an entered V8 scope.
     /// This is shared by driver linking and insertion-time realm creation; it
     /// does not call a JavaScript proxy factory or borrow the outer host.
@@ -2342,17 +2355,35 @@ mod raw_v8 {
                     .map(str::to_owned),
             )
         };
+        // The initial document outlives changes to its container: a 204 or a
+        // cancelled load, then a fragment or about:blank navigation, binds the
+        // same generation and epoch again after `src`, `allow` or `sandbox`
+        // changed. Those changes apply to the next document, not this one.
+        let document_generation: u64 = state.document_generation();
+        let stream_epoch: u64 = state.document_authority_epoch();
+        let (container_allow, container_source, container_sandbox) =
+            match context.get_slot::<BoundContainerPolicy>().filter(|bound| {
+                bound.document_generation == document_generation
+                    && bound.stream_epoch == stream_epoch
+            }) {
+                Some(bound) => (
+                    bound.allow.clone(),
+                    bound.source.clone(),
+                    bound.sandbox.clone(),
+                ),
+                None => (container_allow, container_source, container_sandbox),
+            };
         match endpoint
             .client
             .request(ContextServiceRequest::InheritFrameWorkerPolicy {
                 document_url: state.current_location_url(),
                 container_allow: container_allow.clone(),
                 container_source: container_source.clone(),
-                container_sandbox,
+                container_sandbox: container_sandbox.clone(),
                 page_id: endpoint.page_id,
                 frame: frame.message_token.clone(),
-                document_generation: state.document_generation(),
-                stream_epoch: state.document_authority_epoch(),
+                document_generation,
+                stream_epoch,
                 parent: parent_target,
                 parent_generation: parent.document_generation(),
                 parent_epoch: parent.document_authority_epoch(),
@@ -2363,6 +2394,13 @@ mod raw_v8 {
                 hide_nonces,
                 automatic_features_allowed,
             }) => {
+                context.set_slot(Rc::new(BoundContainerPolicy {
+                    document_generation,
+                    stream_epoch,
+                    allow: container_allow.clone(),
+                    source: container_source.clone(),
+                    sandbox: container_sandbox,
+                }));
                 state.set_automatic_features_allowed(
                     state.automatic_features_allowed() && automatic_features_allowed,
                 );

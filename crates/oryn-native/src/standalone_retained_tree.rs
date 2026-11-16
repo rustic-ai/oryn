@@ -158,6 +158,14 @@ impl Loader {
                 StylesheetSourceOutcome::Refused
             } else if ancestors.contains(&key) {
                 StylesheetSourceOutcome::Cycle
+            } else if depth >= 8 {
+                // Same bound as the parent-backed walk: stop loading and fail
+                // this occurrence instead of failing the owning document.
+                StylesheetSourceOutcome::Failed {
+                    _diagnostic: crate::RuntimeError::WorkerLimitExceeded {
+                        resource: "stylesheet import depth".into(),
+                    },
+                }
             } else {
                 let fetched = self.retained_response(&requested_url, &response.final_url,
                     &response.referrer_policy, &response.encoding, false,

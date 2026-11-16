@@ -208,7 +208,7 @@ impl PageState {
             }
         });
         self.layout_terminal_checkpoint()?;
-        let (output, style_sample) = computation?;
+        let (mut output, style_sample) = computation?;
         crate::native_timing::count("page.layout_compute", 1);
         let sampled_animation_revision = self
             .executable
@@ -218,7 +218,7 @@ impl PageState {
             {
                 let _profile = crate::native_timing::stage("deep.install_layout_media");
                 executable
-                    .install_layout_with_task_checkpoint(&output, self.viewport, false)
+                    .install_layout_with_task_checkpoint(&mut output, self.viewport, false)
                     .map_err(map_host_error)?;
                 executable
                     .install_media(

@@ -4151,9 +4151,13 @@ impl SocketLifecycle {
             .streams
             .lock()
             .map_err(|_| RuntimeError::ContextService("HTTP stream registry poisoned".into()))?;
+        // A frame document stream records the parent-allocated identity of
+        // its fetch, not a worker request identity. Equal numbers in the two
+        // namespaces are unrelated; such a stream is released by its response
+        // lease, its own stream identity or document retirement.
         let ids = streams
             .iter()
-            .filter(|(_, entry)| entry.request_id == id)
+            .filter(|(_, entry)| entry.request_id == id && entry.frame_deadline.is_none())
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         let entries = ids
@@ -6336,8 +6340,30 @@ impl ParentContextService {
                 url,
             } => {
                 self.validate_socket_owner(page_id)?;
-                context_owner.authorize_page_download(page_id, &creator, &url)?;
-                Ok(ContextServiceResponse::PageDownloadAuthorized)
+                // A refused download is an answer, not a failed request: the
+                // page's activation simply does not download. Policy, the
+                // confirmation requirement and the initiator sandbox are
+                // evaluated exactly as before and nothing is authorized here.
+                // Identity, protocol and capacity failures stay errors.
+                match context_owner.authorize_page_download(page_id, &creator, &url) {
+                    Ok(()) => Ok(ContextServiceResponse::PageDownloadAuthorized),
+                    Err(
+                        error @ (RuntimeError::PolicyDenied {
+                            action: crate::security::ConsequentialAction::Download,
+                        }
+                        | RuntimeError::ConfirmationRequired {
+                            action: crate::security::ConsequentialAction::Download,
+                        }),
+                    ) => Ok(ContextServiceResponse::PageDenied {
+                        reason: error.to_string(),
+                    }),
+                    Err(RuntimeError::ContextService(reason))
+                        if reason == crate::runtime::SANDBOX_DENIED_DOWNLOAD =>
+                    {
+                        Ok(ContextServiceResponse::PageDenied { reason })
+                    }
+                    Err(error) => Err(error),
+                }
             }
             ContextServiceRequest::QuarantinePageDownload {
                 page_id,
@@ -10024,6 +10050,20 @@ impl ParentContextService {
                 "worker cannot read another page's HTTP stream".into(),
             ));
         }
+        // A frame document body that stops arriving (transport failure, a
+        // cancelled or closed operation, or the frame body deadline) ends that
+        // document at the bytes already received: the parser sees end of input
+        // and the frame finishes loading with a truncated document. It is not
+        // a failure of the embedding realm. Nothing more is read afterwards
+        // and the operation is released as on a normal end. Streams read by
+        // script (fetch, XHR) and proof-carrying support responses keep
+        // reporting the error.
+        let frame_document = entry.frame_deadline.is_some()
+            && entry
+                .support
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none();
         let result = (|| {
             // Only this stream is serialized. The registry lock is not held
             // while its transport waits, so unrelated streams and aborts can
@@ -10040,6 +10080,7 @@ impl ParentContextService {
             );
             let requested = max_bytes.clamp(1, 64 * 1024);
             let mut terminal = false;
+            let mut interrupted = false;
             let mut terminal_encoded_bytes = None;
             let mut chunk = Vec::with_capacity(requested);
             while chunk.len() < requested && !terminal {
@@ -10055,18 +10096,30 @@ impl ParentContextService {
                     let operation = stream.operation.as_mut().ok_or_else(||
                         RuntimeError::ProtocolViolation("HTTP stream read after terminal".into()))?;
                     operation.request_body_chunk();
-                    let timeout = entry
-                        .frame_deadline
-                        .map(|deadline| {
-                            deadline
+                    let received = match entry.frame_deadline {
+                        None => receive_network_event(operation, Duration::from_secs(30))?,
+                        Some(deadline) if !frame_document => {
+                            let remaining = deadline
                                 .checked_duration_since(std::time::Instant::now())
                                 .ok_or_else(|| {
                                     RuntimeError::Network("frame response deadline".into())
-                                })
-                        })
-                        .transpose()?
-                        .unwrap_or(Duration::from_secs(30));
-                    match receive_network_event(operation, timeout)? {
+                                })?;
+                            receive_network_event(operation, remaining)?
+                        }
+                        Some(deadline) => {
+                            // The deadline itself is unchanged. Once it has
+                            // passed, only an event that is already queued is
+                            // still taken; an empty queue ends the document.
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            match receive_network_event(operation, remaining) {
+                                Ok(event) => event,
+                                Err(RuntimeError::WorkerLimitExceeded { .. }) => None,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    };
+                    match received {
                         Some(NetworkEvent::Chunk { request_id, bytes })
                             if request_id == operation.request_id =>
                         {
@@ -10089,7 +10142,12 @@ impl ParentContextService {
                         Some(NetworkEvent::Failed { request_id, error })
                             if request_id == operation.request_id =>
                         {
-                            return Err(RuntimeError::from(error));
+                            if !frame_document {
+                                return Err(RuntimeError::from(error));
+                            }
+                            terminal = true;
+                            interrupted = true;
+                            break;
                         }
                         Some(_) => {
                             return Err(RuntimeError::ProtocolViolation(
@@ -10097,9 +10155,14 @@ impl ParentContextService {
                             ));
                         }
                         None => {
-                            return Err(RuntimeError::Network(
-                                "HTTP stream closed without completion".into(),
-                            ));
+                            if !frame_document {
+                                return Err(RuntimeError::Network(
+                                    "HTTP stream closed without completion".into(),
+                                ));
+                            }
+                            terminal = true;
+                            interrupted = true;
+                            break;
                         }
                     }
                 }
@@ -10123,8 +10186,11 @@ impl ParentContextService {
                     resource: "decoded HTTP response body".into(),
                 });
             }
+            // An interrupted frame body is short by definition; a body that
+            // exceeds its declared length is still rejected.
             if stream.content_length.is_some_and(|length| {
-                stream.bytes_read > length || (terminal && stream.bytes_read != length)
+                stream.bytes_read > length
+                    || (terminal && !interrupted && stream.bytes_read != length)
             }) {
                 return Err(RuntimeError::Network(
                     "HTTP response length does not match its terminal body".into(),
@@ -12023,7 +12089,10 @@ impl ParentContextService {
                 })?;
             let mut frame_stream = None;
             let mut response = if document_resource {
-                let cleanup = http_cleanup_custody::Ticket::reserve(
+                // This identity comes from the parent's own counter. Worker
+                // request identities are a separate counter that also starts at
+                // one, so the ticket must not answer to `HttpRequestAbort`.
+                let cleanup = http_cleanup_custody::Ticket::reserve_parent_owned(
                     &self.http_cleanup,
                     request.request_id,
                     network.clone(),
@@ -21099,6 +21168,7 @@ mod document_resource_authority_tests {
                 if request.url.ends_with("cancelled.woff"){return Err(NetworkError::Cancelled)}
                 if request.url.ends_with("capacity.woff"){return Err(NetworkError::ResponseTooLarge{limit:17})}
                 if request.url.ends_with("policy.woff"){return Err(NetworkError::Policy(crate::security::PolicyDenied::Loopback))}
+                if request.url.ends_with("unavailable.woff"){return Err(NetworkError::Unavailable)}
                 Ok(NetworkResponse{response_policy:None,timing:None,request_id:request.request_id,status:404,headers:Vec::new(),body:Vec::new()})
             }
         }
@@ -21115,7 +21185,9 @@ mod document_resource_authority_tests {
         let(worker,parent)=UnixStream::pair().unwrap();let shutdown=parent.try_clone().unwrap();
         let server=std::thread::spawn(move||serve_context_transport(parent,Arc::new(service)));
         let client=SharedContextClient::new(IpcContextClient::new(worker));
-        for(path,class)in[("missing.woff",0),("cancelled.woff",1),("capacity.woff",2),("policy.woff",3)]{
+        // A policy-refused URL is a failed fetch of that font; only a missing
+        // transport remains an infrastructure failure.
+        for(path,class)in[("missing.woff",0),("cancelled.woff",1),("capacity.woff",2),("policy.woff",0),("unavailable.woff",3)]{
             let request=ContextServiceRequest::LoadPageResource{download:None,script_authority:None,page_id,
                 initiator:Box::new(ResourceInitiator{embedded_type:None,request_state:None,navigation:Default::default(),creator:creator.clone(),stylesheet:None,prepared_policy:None}),
                 form_authority:None,url:format!("https://example.test/{path}"),destination:"font".into(),parent_encoding:None,initiator_url:None,referrer_policy:None,post:None};

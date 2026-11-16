@@ -1843,6 +1843,13 @@ impl PageState {
                     Poll::Pending
                 }
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                // A refused download still fails this navigation, as a policy
+                // denial rather than a malformed reply.
+                Poll::Ready(Ok(crate::context_service::ContextServiceResponse::PageDenied {
+                    ..
+                })) => Poll::Ready(Err(RuntimeError::PolicyDenied {
+                    action: ConsequentialAction::Download,
+                })),
                 Poll::Ready(Ok(_)) => Poll::Ready(Err(RuntimeError::ProtocolViolation(
                     "invalid retained download authorization".into(),
                 ))),
@@ -1978,6 +1985,11 @@ impl PageState {
                     Poll::Pending
                 }
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(crate::context_service::ContextServiceResponse::PageDenied {
+                    ..
+                })) => Poll::Ready(Err(RuntimeError::PolicyDenied {
+                    action: ConsequentialAction::Download,
+                })),
                 Poll::Ready(Ok(_)) => Poll::Ready(Err(RuntimeError::ProtocolViolation(
                     "invalid download admission".into(),
                 ))),

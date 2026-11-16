@@ -4736,30 +4736,51 @@ impl ServiceRegistry {
     ) -> Result<Option<WorkerSnapshot>, WorkerError> {
         let context = self.context()?;
         let (partition, origin, policy) = context.native_worker_authority(&owner)?;
-        let mut state = self.state()?;
-        state.observed.insert(owner.clone(), policy.url.clone());
-        let candidate = state
-            .registrations
-            .iter()
-            .filter(|(id, reg)| {
-                claimed.is_none_or(|claimed| claimed == **id)
-                    && Self::visible(reg, &partition, &origin.authority)
-                    && policy.url.starts_with(&reg.snapshot.scope)
-                    && reg.snapshot.active.as_ref().is_some_and(|active| {
-                        matches!(
-                            active.state,
-                            WorkerState::Activating | WorkerState::Activated
-                        )
-                    })
-            })
-            .max_by_key(|(_, reg)| reg.snapshot.scope.len())
-            .map(|(id, reg)| (*id, reg.snapshot.active.clone().unwrap()));
-        if let Some((id, worker)) = candidate {
-            self.retain_profile_client(&mut state, &owner, id, claimed == Some(id))?;
-            state.clients.insert(owner, id);
-            Ok(Some(worker))
-        } else {
-            Ok(None)
+        // The profile coordinator refuses a new client lease while the scope's
+        // worker is between `activating` and its first ready work, and asks
+        // the caller to retry selection. That window is transient and owned by
+        // the activation job's own thread, so retry here without the registry
+        // lock instead of failing the document that is being created.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut state = self.state()?;
+            state.observed.insert(owner.clone(), policy.url.clone());
+            let candidate = state
+                .registrations
+                .iter()
+                .filter(|(id, reg)| {
+                    claimed.is_none_or(|claimed| claimed == **id)
+                        && Self::visible(reg, &partition, &origin.authority)
+                        && policy.url.starts_with(&reg.snapshot.scope)
+                        && reg.snapshot.active.as_ref().is_some_and(|active| {
+                            matches!(
+                                active.state,
+                                WorkerState::Activating | WorkerState::Activated
+                            )
+                        })
+                })
+                .max_by_key(|(_, reg)| reg.snapshot.scope.len())
+                .map(|(id, reg)| (*id, reg.snapshot.active.clone().unwrap()));
+            let Some((id, worker)) = candidate else {
+                return Ok(None);
+            };
+            match self.retain_profile_client(&mut state, &owner, id, claimed == Some(id)) {
+                Ok(()) => {
+                    state.clients.insert(owner, id);
+                    return Ok(Some(worker));
+                }
+                // Message owned by ServiceJobCoordinator::retain_client_for_activation.
+                Err(failure) if failure.message.contains("retry client selection") => {
+                    drop(state);
+                    if Instant::now() >= deadline {
+                        // Still activating: the client starts uncontrolled and
+                        // stays observed, so a later claim can adopt it.
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(failure) => return Err(failure),
+            }
         }
     }
     fn dispose_messages(

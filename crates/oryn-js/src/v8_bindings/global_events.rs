@@ -604,6 +604,12 @@ pub(super) fn resolve_listener_capturing<'s>(
     if let Ok(function) = v8::Local::<v8::Function>::try_from(listener) {
         return Ok((Some((function, receiver)), false));
     }
+    // An event handler whose value is null (never set, or a content attribute
+    // whose body failed to compile and was already reported) has no callback.
+    // ToObject(null) would throw a TypeError into the dispatching task.
+    if !listener.is_object() {
+        return Ok((None, false));
+    }
     let object = listener
         .to_object(scope)
         .ok_or(V8BindingError::Allocation("listener object"))?;
@@ -873,6 +879,36 @@ mod listener_termination_tests {
             assert!(!scope.is_execution_terminating());
         }
         assert!(super::super::test_eval::eval(scope, "errors===3&&calls===3").is_true());
+    }
+
+    #[test]
+    fn null_event_handler_resolves_to_no_callback_without_throwing() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        super::super::test_eval::eval(
+            scope,
+            "globalThis.errors=0;addEventListener('error',e=>{errors++;e.preventDefault()})",
+        );
+        let receiver: v8::Local<v8::Value> = context.global(scope).into();
+        // What a handler slot holds after `<body onerror="{">` fails to compile.
+        let null: v8::Local<v8::Value> = v8::null(scope).into();
+        let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
+        for listener in [null, undefined] {
+            let (callback, threw) = resolve_listener_capturing(scope, listener, receiver).unwrap();
+            assert!(callback.is_none());
+            assert!(!threw);
+        }
+        assert!(!scope.is_execution_terminating());
+        assert!(super::super::test_eval::eval(scope, "errors===0").is_true());
     }
 
     #[test]

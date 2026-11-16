@@ -203,9 +203,14 @@ impl NativePendingImportFetch {
     fn execute(mut self) -> NativePendingImportReply {
         let result = (|| {
             if self.depth > 8 {
-                return Err(HostError::LimitExceeded {
-                    resource: "stylesheet import depth".into(),
-                });
+                // Refuse the request but report it as a failed import, so the
+                // occurrence settles as a web failure instead of an
+                // operational failure of the owning document.
+                return Err(HostError::ScriptLoad(
+                    crate::script_load_failure::ScriptLoadFailure::Fetch(
+                        "stylesheet import depth limit reached".into(),
+                    ),
+                ));
             }
             if let Some(loader) = self.standalone.take() {
                 return loader.load_retained_import_tree(

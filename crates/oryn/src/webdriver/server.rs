@@ -767,7 +767,14 @@ fn command_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
             | ["element", _, "value"]
             | ["oryn", "elements"] => Some(&["POST"]),
             ["element", _, "computedlabel"] | ["element", _, "computedrole"] => Some(&["GET"]),
-            ["oryn", "diagnostics", "navigation" | "retirement" | "support-resource"] => Some(&["GET"]),
+            // Every route answered by `Driver::command` must be admitted here
+            // first: an unlisted route is rejected as an unknown command before
+            // its handler runs. The liveness probe is one of those routes.
+            [
+                "oryn",
+                "diagnostics",
+                "navigation" | "retirement" | "support-resource" | "health",
+            ] => Some(&["GET"]),
             ["oryn", "qualification", "worker-crash"] | ["oryn", "diagnostics", "placement"] => {
                 Some(&["POST"])
             }
@@ -1175,6 +1182,10 @@ mod tests {
     fn diagnostic_and_fault_routes_have_explicit_method_admission() {
         assert_eq!(
             command_methods(&["session", "owned", "oryn", "diagnostics", "navigation"]),
+            Some(&["GET"][..])
+        );
+        assert_eq!(
+            command_methods(&["session", "owned", "oryn", "diagnostics", "health"]),
             Some(&["GET"][..])
         );
         assert_eq!(
@@ -2214,6 +2225,15 @@ mod tests {
                 .await
                 .unwrap(),
             ScriptValue::from(json!("about:blank"))
+        );
+        // The liveness probe must pass method admission and reach its handler.
+        assert_eq!(
+            driver
+                .command("GET", &format!("{base}/oryn/diagnostics/health"), b"")
+                .await
+                .unwrap()
+                .get("live_pages"),
+            Some(&ScriptValue::from(json!(1)))
         );
         assert_eq!(
             driver

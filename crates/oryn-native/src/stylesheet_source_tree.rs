@@ -122,6 +122,18 @@ impl ImportWalk<'_> {
                 StylesheetSourceOutcome::Refused
             } else if ancestors.contains(&stylesheet_cycle_key(&requested_url)) {
                 StylesheetSourceOutcome::Cycle
+            } else if depth >= 8 {
+                // The nesting bound stops loading, exactly like a refused
+                // fetch: this occurrence fails without a request and the
+                // sheets already loaded stay published. A page can reach the
+                // bound on its own (for example a data: sheet whose import
+                // resolves to a longer data: URL), so it is not a native
+                // failure of the owning document.
+                StylesheetSourceOutcome::Failed {
+                    _diagnostic: crate::RuntimeError::WorkerLimitExceeded {
+                        resource: "stylesheet import depth".into(),
+                    },
+                }
             } else {
                 // A resource failure is a terminal failed occurrence. Native
                 // limit/cancellation errors remain errors of the whole graph;

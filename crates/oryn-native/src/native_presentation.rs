@@ -90,7 +90,10 @@ impl PageState {
         let document = self.document.clone().ok_or_else(|| {
             RuntimeError::PaintUnavailable("presentation document unavailable".into())
         })?;
-        let layout = self.layout.clone().ok_or_else(|| {
+        // Lend the committed layout to the capture instead of copying every
+        // glyph and cluster record at each rendering opportunity. The capture
+        // never reads `self.layout`; it is restored before any other use.
+        let layout = self.layout.take().ok_or_else(|| {
             RuntimeError::PaintUnavailable("presentation layout unavailable".into())
         })?;
         let capture_input = self
@@ -104,6 +107,7 @@ impl PageState {
             false,
             capture_input.as_ref(),
         );
+        self.layout = Some(layout);
         let mut plan = prepared?;
         // Bind decoded native <img>, canvas, SVG and video surfaces by node,
         // not by authored URL aliases or a fresh network request.

@@ -252,6 +252,11 @@ fn advance_document_generation(last_issued: u64, base: u64) -> Result<u64, Runti
 #[cfg(feature = "v8-host")]
 const MAX_CACHED_DOCUMENTS_PER_PAGE: usize = 2;
 const NETWORK_IDLE_QUIET_PERIOD: Duration = Duration::from_millis(500);
+/// Refusal text of a download whose initiating document is sandboxed without
+/// `allow-downloads`. The context service matches it to answer the page with a
+/// typed denial instead of a failed request.
+#[cfg(unix)]
+pub(crate) const SANDBOX_DENIED_DOWNLOAD: &str = "initiator sandbox denied download";
 
 // Opt-in native test diagnostics. Records never select execution, invoke author
 // code, poll resources, or carry authority. Weak sessions end with their guard.
@@ -5642,9 +5647,7 @@ impl BrowserContext {
             .sandbox()
             .is_some_and(|sandbox| !sandbox.allow_downloads)
         {
-            return Err(RuntimeError::ContextService(
-                "initiator sandbox denied download".into(),
-            ));
+            return Err(RuntimeError::ContextService(SANDBOX_DENIED_DOWNLOAD.into()));
         }
         self.require_policy(
             PolicyRequest {
@@ -5694,9 +5697,7 @@ impl BrowserContext {
             .sandbox()
             .is_some_and(|sandbox| !sandbox.allow_downloads)
         {
-            return Err(RuntimeError::ContextService(
-                "initiator sandbox denied download".into(),
-            ));
+            return Err(RuntimeError::ContextService(SANDBOX_DENIED_DOWNLOAD.into()));
         }
         Url::parse(&url).map_err(|error| RuntimeError::Network(error.to_string()))?;
         let limit = self

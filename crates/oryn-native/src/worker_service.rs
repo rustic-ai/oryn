@@ -1126,7 +1126,30 @@ impl BrowserContext {
                 .lock()
                 .map_err(|_| worker_lock_error("message hub"))?;
             let result = dispatch(&mut agents, &mut hub);
-            let batch = agents.detach_pending_retirement(&mut hub);
+            let batch = if agents.pending_retirement_waits_for_peer() {
+                // Another thread is joining a detached batch outside both
+                // locks. Its guard is transient: failing here would discard a
+                // dispatch that already succeeded and strand the processes
+                // this dispatch queued. Wait for the handoff exactly as page
+                // and context teardown do, never while holding the hub lock.
+                drop(hub);
+                AgentRegistry::await_retirement(
+                    agents,
+                    &self.inner.agent_retirement_done,
+                    std::time::Duration::from_secs(2),
+                )
+                .and_then(|mut agents| {
+                    let mut hub = self
+                        .inner
+                        .group
+                        .messages
+                        .lock()
+                        .map_err(|_| worker_lock_error("message hub"))?;
+                    agents.detach_pending_retirement(&mut hub)
+                })
+            } else {
+                agents.detach_pending_retirement(&mut hub)
+            };
             (result, batch)
         };
         let mut batch = batch?;

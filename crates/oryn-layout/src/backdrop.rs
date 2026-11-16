@@ -42,11 +42,16 @@ pub(super) fn append_reserved(
         if style_value(&style, "display", "block") == "none" {
             continue;
         }
-        if !output
-            .geometry
-            .get(&entry.node_id)
-            .is_some_and(|geometry| geometry.availability == GeometryAvailability::Available)
-        {
+        // visibility:hidden keeps the originating element's box (only
+        // display:none has no box model), so its ::backdrop still exists and
+        // may itself be visible. Painting continues to follow the owner's
+        // availability; this box is what pointer hit testing consumes.
+        if !output.geometry.get(&entry.node_id).is_some_and(|geometry| {
+            geometry.availability == GeometryAvailability::Available
+                || (geometry.availability == GeometryAvailability::Hidden
+                    && geometry.box_model.is_some()
+                    && style_value(&style, "visibility", "visible") == "visible")
+        }) {
             continue;
         }
         if used.len() >= limits.max_nodes || output.backdrops.len() >= 1024 {

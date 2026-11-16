@@ -3616,10 +3616,18 @@ fn materialize_anonymous_text_items(
     input: &mut LayoutInput,
     styles: &mut ComputedStyles,
 ) -> BTreeMap<u64, u64> {
+    // Reserve every identity that owns a computed style, not only the nodes
+    // left in this formatting tree. Generated pseudo nodes are allocated from
+    // the same top-down range, and a suppressed select subtree (options and
+    // their ::checkmark boxes) is absent from `input.nodes` here. Reusing one
+    // of those identities would overwrite its style and then delete it when
+    // the anonymous items are retired, leaving the picker pass without a
+    // style for a node it still formats.
     let mut used = input
         .nodes
         .iter()
         .map(|node| node.id)
+        .chain(styles.keys().copied())
         .collect::<BTreeSet<_>>();
     for node in &input.nodes {
         for item in node.content.iter().flatten() {

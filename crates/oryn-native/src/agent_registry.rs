@@ -1529,6 +1529,24 @@ impl AgentRegistry {
         }
     }
 
+    /// True when this registry has processes to drain but another thread owns
+    /// the retirement guard. Broker dispatch must then hand off through
+    /// `await_retirement` instead of failing a dispatch that already succeeded.
+    /// A guard owned by the calling thread is reentrancy and is not waited on.
+    pub(crate) fn pending_retirement_waits_for_peer(&self) -> bool {
+        self.retirement_inflight
+            && self.retirement_owner != Some(std::thread::current().id())
+            && self.has_pending_retirement()
+    }
+
+    fn has_pending_retirement(&self) -> bool {
+        !self.pending_termination.is_empty()
+            || self.agents.values().any(|agent| {
+                agent.failure.is_some()
+                    || (agent.closed && agent.clients.is_empty() && agent.control.is_empty())
+            })
+    }
+
     /// Broker dispatch drains this batch outside registry/message locks after
     /// release, termination, failed creation, or a terminal poll failure.
     pub fn detach_pending_retirement(
@@ -1539,12 +1557,7 @@ impl AgentRegistry {
             .retry_shared_disposals()
             .err()
             .map(|error| WorkerError::new("DataCloneError", error));
-        if self.pending_termination.is_empty()
-            && self.agents.values().all(|agent| {
-                agent.failure.is_none()
-                    && !(agent.closed && agent.clients.is_empty() && agent.control.is_empty())
-            })
-        {
+        if !self.has_pending_retirement() {
             return Ok(DetachedAgentRetirement {
                 completed_services: Default::default(),
                 agents: BTreeMap::new(),

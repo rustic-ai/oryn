@@ -748,9 +748,15 @@ impl NativePointerDispatch {
                     }
                     speculation_registry::observe_native_pointer(&state, self.hit, &input, action)?;
                     if self.target.is_none() {
-                        return Err(V8BindingError::Allocation("pointer target unavailable"));
+                        // Nothing under the pointer is eligible (for example
+                        // the root is inert below a modal dialog). That is an
+                        // input with no event target, not a failed allocation:
+                        // complete without dispatching, like the other
+                        // target-less completions above.
+                        self.done(state.document_root(), true);
+                    } else {
+                        self.phase = Phase::Boundary;
                     }
-                    self.phase = Phase::Boundary;
                 }
                 Phase::Boundary => {
                     if action == NativePointerAction::Cancel {

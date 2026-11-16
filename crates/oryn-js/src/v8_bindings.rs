@@ -4434,6 +4434,14 @@ impl V8BindingState {
                     break;
                 }
             }
+            // A task delivered above can retire this realm from inside its own
+            // callback (a listener removing the frame it runs in). Retirement
+            // cleared every queue; the image and listener-graph passes below
+            // belong to a live document and their retained-allocation entry
+            // reports the retired owner as a pending-exception error.
+            if self.execution_retired() {
+                return Ok(count);
+            }
             self.prefer_deferred_platform_tasks
                 .set(count > 0 && !prefer_deferred);
             self.expire_xhr_timeouts(scope)?;
@@ -4455,6 +4463,18 @@ impl V8BindingState {
             Ok(count)
         })();
         platform_listener_graph::reconcile_activity(scope, self);
+        // This drain started on a live realm (see the entry check). If a task
+        // retired it, the rest of that task has no document to act on: native
+        // steps on the retired owner report `JavaScriptException` with nothing
+        // thrown. Drop the remainder instead of failing every realm in the
+        // isolate. Count the task so the caller runs its microtask checkpoint.
+        // Termination (wall limit) is not an ordinary retirement; keep it.
+        if matches!(result, Err(V8BindingError::JavaScriptException))
+            && self.execution_retired()
+            && !scope.is_execution_terminating()
+        {
+            return Ok(1);
+        }
         result
     }
 

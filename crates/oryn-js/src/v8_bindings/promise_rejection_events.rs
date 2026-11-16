@@ -224,6 +224,43 @@ mod tests {
         assert_eq!(scope.get_slot::<Vec<u64>>().unwrap(), &[1, 2, 3]);
     }
 
+    // A listener that removes the frame it runs in retires this state from
+    // inside its own task; later native steps then report the retired owner.
+    fn retire_owner_task(_scope: &mut v8::PinScope, state: &Rc<V8BindingState>, _id: u64)
+        -> Result<(), V8BindingError>
+    {
+        state.retire_execution();
+        Err(V8BindingError::JavaScriptException)
+    }
+
+    fn failing_task(_scope: &mut v8::PinScope, _state: &Rc<V8BindingState>, _id: u64)
+        -> Result<(), V8BindingError>
+    {
+        Err(V8BindingError::JavaScriptException)
+    }
+
+    #[test]
+    fn task_that_retires_its_own_realm_is_dropped_instead_of_failing_the_drain() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let handles, &mut isolate);
+        let context = v8::Context::new(handles, Default::default());
+        let scope = &mut v8::ContextScope::new(handles, context);
+        let dom = Rc::new(RefCell::new(html::parse("<body></body>").into_runtime().unwrap()));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        // A live realm keeps reporting the failure.
+        state.queue_promise_rejection_task(scope, 1, failing_task).unwrap();
+        assert!(matches!(
+            state.drain_platform_completions(scope, 16),
+            Err(V8BindingError::JavaScriptException)
+        ));
+        assert!(!state.execution_retired());
+        state.queue_promise_rejection_task(scope, 2, retire_owner_task).unwrap();
+        assert_eq!(state.drain_platform_completions(scope, 16).unwrap(), 1);
+        assert!(state.execution_retired());
+        assert_eq!(state.drain_platform_completions(scope, 16).unwrap(), 0);
+    }
+
     #[test]
     fn promise_rejection_native_dispatch_uses_templates_on_each_global() {
         super::super::tests::initialize_v8();

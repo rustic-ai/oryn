@@ -6472,82 +6472,115 @@ fn run_joint_history_delta_with_admission(
     if state.execution_retired() || state.execution_suspended() {
         return Err(failure("InvalidStateError: inactive joint traversal"));
     }
-    let Some(plan) = state.plan_joint_history(delta)? else {
+    let Some(mut plan) = state.plan_joint_history(delta)? else {
         return Ok(None);
     };
     let group = state.joint_history.borrow().clone();
-    let owners = scope
-        .get_slot::<BindingStateRegistry>()
-        .ok_or_else(|| failure("InvalidStateError"))?
-        .instances
-        .borrow()
-        .values()
-        .filter_map(RcWeak::upgrade)
-        .filter(|owner| {
-            !owner.execution_retired() && Rc::ptr_eq(&group, &owner.joint_history.borrow())
-        })
-        .collect::<Vec<_>>();
-    let mut targets = std::collections::VecDeque::new();
-    targets
-        .try_reserve(plan.destinations.len())
-        .map_err(|_| failure("QuotaExceededError: joint traversal"))?;
-    for (route, destination) in &plan.destinations {
-        let mut matches = owners
-            .iter()
-            .filter(|owner| owner.joint_history_route() == *route && !owner.execution_suspended());
-        if let Some(owner) = matches.next() {
-            if matches.next().is_some() {
-                return Err(failure("InvalidStateError: duplicate joint route"));
-            }
-            targets.push_back(JointTarget {
-                owner: owner.clone(),
-                document: AdmissionDocument::capture(owner),
-                destination: destination.clone(),
-                admitted: false,
-                operation: None,
+    // Aborting a predecessor below can cancel an in-flight joint traversal.
+    // That rolls the shared cursor back and advances the timeline revision, so
+    // the plan frozen above no longer commits. The requested destination step
+    // is unchanged: re-freeze toward it from the restored cursor (back, back
+    // lands two steps back; back, forward goes nowhere) instead of failing the
+    // realm. The retry is bounded; author callbacks can keep moving the cursor.
+    let mut replans = 0u8;
+    let targets = loop {
+        let owners = scope
+            .get_slot::<BindingStateRegistry>()
+            .ok_or_else(|| failure("InvalidStateError"))?
+            .instances
+            .borrow()
+            .values()
+            .filter_map(RcWeak::upgrade)
+            .filter(|owner| {
+                !owner.execution_retired() && Rc::ptr_eq(&group, &owner.joint_history.borrow())
+            })
+            .collect::<Vec<_>>();
+        let mut targets = std::collections::VecDeque::new();
+        targets
+            .try_reserve(plan.destinations.len())
+            .map_err(|_| failure("QuotaExceededError: joint traversal"))?;
+        for (route, destination) in &plan.destinations {
+            let mut matches = owners.iter().filter(|owner| {
+                owner.joint_history_route() == *route && !owner.execution_suspended()
             });
-        }
-    }
-    {
-        let mut navigation = state.navigation_api.borrow_mut();
-        if navigation.joint_tasks.len() >= 128 {
-            return Err(failure("QuotaExceededError: joint traversals"));
-        }
-        navigation
-            .joint_tasks
-            .try_reserve(1)
-            .map_err(|_| failure("QuotaExceededError: joint traversals"))?;
-    }
-    // Abort predecessor navigations before registering the new receipt. A
-    // restored document can still hold a pending navigation to this same entry;
-    // rejecting it must retire only older traversals, not the one being admitted.
-    for target in &targets {
-        if Rc::ptr_eq(&target.owner, &state)
-            && let Some(token) = &admission
-        {
-            if token.destination.as_deref() != Some(target.destination.id.as_str())
-                || !native_navigation_matches(&state, token)
-            {
-                return Err(failure("AbortError: queued traversal admission superseded"));
+            if let Some(owner) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(failure("InvalidStateError: duplicate joint route"));
+                }
+                targets.push_back(JointTarget {
+                    owner: owner.clone(),
+                    document: AdmissionDocument::capture(owner),
+                    destination: destination.clone(),
+                    admitted: false,
+                    operation: None,
+                });
             }
-            // The Navigation API has already dispatched this exact operation.
-            // Reuse it; only browser/History requests supersede old admission.
-            continue;
         }
-        if !target.document.current(&target.owner) {
-            return Err(failure("InvalidStateError: joint traversal source retired"));
+        {
+            let mut navigation = state.navigation_api.borrow_mut();
+            if navigation.joint_tasks.len() >= 128 {
+                return Err(failure("QuotaExceededError: joint traversals"));
+            }
+            navigation
+                .joint_tasks
+                .try_reserve(1)
+                .map_err(|_| failure("QuotaExceededError: joint traversals"))?;
         }
-        let context = target
-            .owner
-            .global_object
-            .to_local(scope)
-            .and_then(|window| window.get_creation_context(scope))
-            .ok_or_else(|| failure("InvalidStateError: joint traversal context"))?;
-        let scope = &mut v8::ContextScope::new(scope, context);
-        if !abort_ongoing(scope, &target.owner)? {
+        // Abort predecessor navigations before registering the new receipt. A
+        // restored document can still hold a pending navigation to this same entry;
+        // rejecting it must retire only older traversals, not the one being admitted.
+        let mut superseded = false;
+        for target in &targets {
+            if Rc::ptr_eq(&target.owner, &state)
+                && let Some(token) = &admission
+            {
+                if token.destination.as_deref() != Some(target.destination.id.as_str())
+                    || !native_navigation_matches(&state, token)
+                {
+                    return Err(failure("AbortError: queued traversal admission superseded"));
+                }
+                // The Navigation API has already dispatched this exact operation.
+                // Reuse it; only browser/History requests supersede old admission.
+                continue;
+            }
+            if !target.document.current(&target.owner) {
+                // An earlier target's abort callbacks replaced this document.
+                superseded = true;
+                break;
+            }
+            let context = target
+                .owner
+                .global_object
+                .to_local(scope)
+                .and_then(|window| window.get_creation_context(scope))
+                .ok_or_else(|| failure("InvalidStateError: joint traversal context"))?;
+            let scope = &mut v8::ContextScope::new(scope, context);
+            if !abort_ongoing(scope, &target.owner)? {
+                superseded = true;
+                break;
+            }
+        }
+        if !superseded && group.borrow().revision() == plan.revision {
+            break targets;
+        }
+        if scope.is_execution_terminating() || state.execution_retired() {
+            return Ok(None);
+        }
+        if replans >= 2 {
             return Err(failure("InvalidStateError: joint traversal superseded"));
         }
-    }
+        replans += 1;
+        let next = group
+            .borrow()
+            .plan_to(plan.to)
+            .map_err(|_| failure("InvalidStateError: joint history"))?;
+        let Some(next) = next else {
+            // The predecessor's rollback already left the cursor on the
+            // requested step, or author code removed that step.
+            return Ok(None);
+        };
+        plan = next;
+    };
     let receipt = group
         .borrow_mut()
         .begin_execution(&plan)

@@ -1237,6 +1237,19 @@ fn freeze_link(
     if document != state.document_root() {
         return Ok(None);
     }
+    // An editable hyperlink is not live: activating it edits, it does not
+    // navigate. Without this a click on a link inside (or made into) an editing
+    // host replaces the document that dispatched the click.
+    if editing_host_for_node(
+        &state.dom.borrow(),
+        Some(node),
+        state.design_mode_enabled(),
+        state.document_root(),
+    )?
+    .is_some()
+    {
+        return Ok(None);
+    }
     let (base, encoding) = hyperlinks::document_base(scope, state, document)?;
     let (raw, target, policy, rel, download) = {
         let dom = state.dom.borrow();

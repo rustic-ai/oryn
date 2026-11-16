@@ -2050,7 +2050,7 @@ impl BindingLayoutProvider for LiveLayoutProvider {
         element_scrolls: &BTreeMap<NodeId, (f64, f64)>,
     ) -> Result<BindingLayout, String> {
         self.native_layout(None, custom_states, scroll, element_scrolls)
-            .map(|output| binding_layout_from_output(&output, self.viewport.get()))
+            .map(|mut output| binding_layout_taking_clusters(&mut output, self.viewport.get()))
     }
     fn permission_paint_coverage(
         &self,
@@ -2296,6 +2296,19 @@ fn binding_layout_from_output(
             })
             .collect(),
     }
+}
+
+/// Per-cluster text geometry is the largest per-character record of a layout
+/// (about 200 bytes per cluster). Move it into the binding projection instead
+/// of copying it; no reader of the remaining `LayoutOutput` consumes it.
+fn binding_layout_taking_clusters(
+    output: &mut oryn_layout::LayoutOutput,
+    viewport: oryn_common::v4::ViewportState,
+) -> BindingLayout {
+    let text_clusters = std::mem::take(&mut output.text_clusters);
+    let mut binding = binding_layout_from_output(output, viewport);
+    binding.text_clusters = text_clusters;
+    binding
 }
 
 fn resource_entry<'a>(
@@ -14690,12 +14703,25 @@ impl RustExecutableDocument {
         output: &oryn_layout::LayoutOutput,
         viewport: oryn_common::v4::ViewportState,
     ) -> Result<(), HostError> {
-        self.install_layout_with_task_checkpoint(output, viewport, true)
+        self.install_layout_binding(output, None, viewport, true)
     }
 
+    /// Installs the binding projection and moves `output.text_clusters` into
+    /// it. The page keeps the rest of the layout; only bindings read clusters.
     pub(crate) fn install_layout_with_task_checkpoint(
         &mut self,
+        output: &mut oryn_layout::LayoutOutput,
+        viewport: oryn_common::v4::ViewportState,
+        task_checkpoint: bool,
+    ) -> Result<(), HostError> {
+        let text_clusters = std::mem::take(&mut output.text_clusters);
+        self.install_layout_binding(output, Some(text_clusters), viewport, task_checkpoint)
+    }
+
+    fn install_layout_binding(
+        &mut self,
         output: &oryn_layout::LayoutOutput,
+        text_clusters: Option<BTreeMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>>,
         viewport: oryn_common::v4::ViewportState,
         task_checkpoint: bool,
     ) -> Result<(), HostError> {
@@ -14709,9 +14735,11 @@ impl RustExecutableDocument {
         self.agent
             .host
             .set_document_scroll_offset((output.scroll.x, output.scroll.y))?;
-        self.agent
-            .host
-            .install_layout(binding_layout_from_output(output, viewport))?;
+        let mut binding = binding_layout_from_output(output, viewport);
+        if let Some(text_clusters) = text_clusters {
+            binding.text_clusters = text_clusters;
+        }
+        self.agent.host.install_layout(binding)?;
         self.sync_frame_viewports()?;
         // Observer delivery belongs to native rendering updates, never a
         // forced style/layout query or an authored bootstrap function.
@@ -18955,6 +18983,19 @@ impl RustExecutableDocument {
                 .map_err(|error| HostError::Execution(error.to_string()))?
             {
                 crate::context_service::ContextServiceResponse::PageDownloadAuthorized => {}
+                crate::context_service::ContextServiceResponse::PageDenied { .. } => {
+                    // The host refused this download. Nothing is fetched and
+                    // the source document is left as it is; like a completed
+                    // download there is no destination entry, so only native
+                    // navigation custody is settled.
+                    if let Some(operation) = navigation_operation.as_ref() {
+                        self.agent.host.activate_realm(destination_realm)?;
+                        self.agent
+                            .host
+                            .settle_joint_navigation_without_commit(operation, None)?;
+                    }
+                    return Ok(());
+                }
                 _ => {
                     return Err(HostError::Execution(
                         "invalid download admission response".into(),

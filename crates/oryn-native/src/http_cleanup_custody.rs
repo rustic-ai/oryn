@@ -37,6 +37,10 @@ struct State {
 }
 struct Job {
     protected_keepalive: bool,
+    /// `public` was allocated by the parent service, not supplied by the
+    /// caller. It shares no namespace with caller request identities, so a
+    /// caller's abort-by-identity must never select this job.
+    parent_owned: bool,
     scope: Scope,
     public: u64,
     network: SharedNetworkBroker,
@@ -185,7 +189,7 @@ impl Ticket {
         public: u64,
         network: SharedNetworkBroker,
     ) -> Result<Self, RuntimeError> {
-        Self::reserve_inner(scope, public, network, false)
+        Self::reserve_inner(scope, public, network, false, false)
     }
     /// Only a natively frozen, previously accepted keepalive may use this after
     /// the document scope seals. Explicit request cancellation still applies.
@@ -194,13 +198,24 @@ impl Ticket {
         public: u64,
         network: SharedNetworkBroker,
     ) -> Result<Self, RuntimeError> {
-        Self::reserve_inner(scope, public, network, true)
+        Self::reserve_inner(scope, public, network, true, false)
+    }
+    /// For an operation the parent started under its own identity (a frame
+    /// document fetch). Scope retirement and the ticket itself still cancel
+    /// it; only cancellation by a caller-chosen request identity skips it.
+    pub(crate) fn reserve_parent_owned(
+        scope: &Scope,
+        public: u64,
+        network: SharedNetworkBroker,
+    ) -> Result<Self, RuntimeError> {
+        Self::reserve_inner(scope, public, network, false, true)
     }
     fn reserve_inner(
         scope: &Scope,
         public: u64,
         network: SharedNetworkBroker,
         protected_keepalive: bool,
+        parent_owned: bool,
     ) -> Result<Self, RuntimeError> {
         let pool = pool().map_err(RuntimeError::ContextService)?;
         let mut queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,6 +231,7 @@ impl Ticket {
         }
         let job = Arc::new(Job {
             protected_keepalive,
+            parent_owned,
             scope: scope.clone(),
             public,
             network,
@@ -348,7 +364,9 @@ impl Scope {
         if let Some(Ok(pool)) = POOL.get() {
             let queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             for job in &queue.jobs {
-                if Arc::ptr_eq(&self.0, &job.scope.0) && public.is_none_or(|id| id == job.public) {
+                if Arc::ptr_eq(&self.0, &job.scope.0)
+                    && public.is_none_or(|id| id == job.public && !job.parent_owned)
+                {
                     found = true;
                     job.cancelled.store(true, Ordering::Release);
                     job.state.lock().unwrap_or_else(|e| e.into_inner()).cancel = true;

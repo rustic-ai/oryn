@@ -1479,6 +1479,27 @@ impl OrynTreeSink {
                 {
                     return Ok(());
                 }
+                // Script, or a custom element constructor, can move the
+                // insertion target underneath the node while the tree builder
+                // still holds both handles (adoption agency, element
+                // insertion). The parser has no HierarchyRequestError to
+                // throw: drop this insertion and keep parsing. The node stays
+                // where the preceding parser step left it (the adoption agency
+                // detaches it first; a new element is parentless). The check
+                // follows shadow hosts and template hosts, and runs before
+                // adoption so a dropped node is not moved between documents.
+                // Author DOM APIs keep their own validation and still throw.
+                if std::rc::Rc::ptr_eq(&parent_owner, &child_owner)
+                    && matches!(
+                        parent_owner
+                            .borrow()
+                            .arena()
+                            .validate_tree_edge(parent_node, child),
+                        Err(DomError::Cycle | DomError::SelfParent)
+                    )
+                {
+                    return Ok(());
+                }
                 let parent_document = parent_owner.borrow().node_document(parent_node)?;
                 let child_document = child_owner.borrow().node_document(child)?;
                 if !std::rc::Rc::ptr_eq(&parent_owner, &child_owner)
@@ -4166,6 +4187,50 @@ mod parser_admission_order_tests {
 #[cfg(test)]
 mod parser_native_receipt_tests {
     use super::*;
+    #[test]
+    fn insertion_that_would_create_a_cycle_is_dropped_without_failing_the_parser() {
+        let owner = std::rc::Rc::new(RefCell::new(DomRuntime::new()));
+        let document = owner.borrow().document();
+        let sink = OrynTreeSink::with_runtime(owner.clone(), document);
+        // Author script moved the insertion target under the node the parser
+        // is about to insert: <p> contains <div>, parser inserts <p> into <div>.
+        let block = owner.borrow_mut().create_element("p");
+        let ancestor = owner.borrow_mut().create_element("div");
+        owner.borrow_mut().append_child(block, ancestor).unwrap();
+        let block_key = sink.key(&owner, block);
+        let ancestor_key = sink.key(&owner, ancestor);
+        sink.queue_mutation(ParserMutation::Insert {
+            parent: ancestor_key,
+            node: block_key,
+            before: None,
+            receipt: None,
+        });
+        assert!(!sink.mutation_failed.get());
+        assert!(sink.pending_mutations.borrow().is_empty());
+        assert_eq!(owner.borrow().parent(block).unwrap(), None);
+        assert!(owner.borrow().children(ancestor).unwrap().is_empty());
+        assert_eq!(owner.borrow().parent(ancestor).unwrap(), Some(block));
+        // A node is never its own parent either.
+        sink.queue_mutation(ParserMutation::Insert {
+            parent: block_key,
+            node: block_key,
+            before: None,
+            receipt: None,
+        });
+        assert!(!sink.mutation_failed.get());
+        assert!(sink.pending_mutations.borrow().is_empty());
+        // The parser keeps working after the dropped insertions.
+        let later = owner.borrow_mut().create_element("span");
+        let later_key = sink.key(&owner, later);
+        sink.queue_mutation(ParserMutation::Insert {
+            parent: ancestor_key,
+            node: later_key,
+            before: None,
+            receipt: None,
+        });
+        assert!(!sink.mutation_failed.get());
+        assert_eq!(owner.borrow().children(ancestor).unwrap(), &[later]);
+    }
     #[test]
     fn insertion_failures_keep_one_native_edge_and_intervening_author_attribute() {
         for failure in 0..48 {

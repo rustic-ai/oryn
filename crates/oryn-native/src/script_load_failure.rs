@@ -60,9 +60,14 @@ impl ScriptLoadFailure {
             NetworkError::ResponseTooLarge { limit } => {
                 Self::Capacity(format!("{limit}-byte response limit"))
             }
-            error @ (NetworkError::Unavailable
-            | NetworkError::Policy(_)
-            | NetworkError::Replay(_)) => Self::Infrastructure(error.to_string()),
+            // A URL the network policy refuses (denied scheme, host, port or
+            // address class) is never requested. For the page that is a
+            // network error on this one load, so it stays a fetch failure and
+            // reaches the element as an error event; the refusal itself is
+            // unchanged. Only a missing or replay transport is infrastructure.
+            error @ (NetworkError::Unavailable | NetworkError::Replay(_)) => {
+                Self::Infrastructure(error.to_string())
+            }
             error => Self::Fetch(error.to_string()),
         }
     }
@@ -109,6 +114,19 @@ mod tests {
         assert!(matches!(ScriptLoadFailure::network(NetworkError::ResponseTooLarge { limit:16 }), ScriptLoadFailure::Capacity(_)));
         assert!(matches!(ScriptLoadFailure::network(NetworkError::Cancelled), ScriptLoadFailure::Cancelled));
         assert!(matches!(ScriptLoadFailure::network(NetworkError::Transport("x".into())), ScriptLoadFailure::Fetch(_)));
+    }
+    #[test]
+    fn policy_refused_url_is_a_fetch_failure_of_that_load() {
+        use crate::network::NetworkError;
+        use crate::security::PolicyDenied;
+        for denied in [
+            PolicyDenied::Scheme("file".into()),
+            PolicyDenied::HostNotAllowed("other.test".into()),
+            PolicyDenied::Loopback,
+        ] {
+            let failure = ScriptLoadFailure::network(NetworkError::Policy(denied));
+            assert!(failure.is_fetch_failure(), "{failure:?}");
+        }
     }
     #[test]
     fn worker_wire_provenance_survives_serialization_without_exception_name_inference() {

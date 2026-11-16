@@ -796,6 +796,21 @@ impl Timeline {
             destinations,
         }))
     }
+    /// Re-freeze a traversal toward a step that an earlier plan selected.
+    /// Aborting a predecessor traversal rolls its uncommitted cursor back, so
+    /// the earlier plan's origin and revision are stale while its destination
+    /// step is still the one the caller asked for. `None` means that step is
+    /// gone or is already the current one.
+    pub fn plan_to(&self, to: u64) -> Result<Option<Traversal>, &'static str> {
+        let steps: Vec<_> = self.steps().into_iter().collect();
+        let Some(index) = steps.iter().position(|step| *step == self.current) else {
+            return Err("joint history cursor missing");
+        };
+        let Some(target) = steps.iter().position(|step| *step == to) else {
+            return Ok(None);
+        };
+        self.plan(target as i64 - index as i64)
+    }
     pub fn commit(&mut self, traversal: &Traversal) -> Result<bool, &'static str> {
         if self.revision != traversal.revision || self.current != traversal.from {
             return Ok(false);
@@ -1041,6 +1056,38 @@ mod tests {
         receipt.cancel();
         history.reconcile_executions();
         assert_eq!(history.selected("root").unwrap().id, "author");
+    }
+    #[test]
+    fn replanned_traversal_keeps_its_step_after_predecessor_rollback() {
+        let mut history = Timeline::default();
+        history.attach("root".into(), entry("a")).unwrap();
+        history.push("root", entry("b")).unwrap();
+        history.push("root", entry("c")).unwrap();
+        // back(): c -> b is committed while its execution is still in flight.
+        let first = history.plan(-1).unwrap().unwrap();
+        let receipt = history.begin_execution(&first).unwrap();
+        assert!(history.commit(&first).unwrap());
+        // back() again freezes b -> a; aborting the predecessor rolls back to c.
+        let second = history.plan(-1).unwrap().unwrap();
+        history.fail_execution(receipt.token(), JointTraversalFailure::Canceled);
+        assert_eq!(history.selected("root").unwrap().id, "c");
+        assert!(!history.commit(&second).unwrap());
+        let replanned = history.plan_to(second.to).unwrap().unwrap();
+        assert_eq!(replanned.destinations[0].1.id, "a");
+        assert!(history.commit(&replanned).unwrap());
+        assert_eq!(history.selected("root").unwrap().id, "a");
+        // back() then forward(): the forward step is the restored cursor.
+        let mut history = Timeline::default();
+        history.attach("root".into(), entry("a")).unwrap();
+        history.push("root", entry("b")).unwrap();
+        let back = history.plan(-1).unwrap().unwrap();
+        let receipt = history.begin_execution(&back).unwrap();
+        assert!(history.commit(&back).unwrap());
+        let forward = history.plan(1).unwrap().unwrap();
+        history.fail_execution(receipt.token(), JointTraversalFailure::Canceled);
+        assert!(history.plan_to(forward.to).unwrap().is_none());
+        assert_eq!(history.selected("root").unwrap().id, "b");
+        history.validate().unwrap();
     }
     #[test]
     fn pending_script_traversal_lease_survives_native_restore_without_ui_holder() {
