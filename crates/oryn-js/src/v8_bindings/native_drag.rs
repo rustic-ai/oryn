@@ -302,7 +302,7 @@ fn selection_contains_position(
             {
                 continue;
             }
-            let m = cluster.matrix;
+            let m = cluster.matrix.get();
             // Solve the two projective screen equations for the z=0 text plane.
             let a = m[0] - x * m[3];
             let b = m[4] - x * m[7];
@@ -426,7 +426,7 @@ fn selection_image_polygons(
                 rect.width *= last - first;
             }
             let mut polygon = [0.; 8];
-            let m = cluster.matrix;
+            let m = cluster.matrix.get();
             let mut valid = true;
             for (index, (x, y)) in [
                 (rect.x, rect.y),

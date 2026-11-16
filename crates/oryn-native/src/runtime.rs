@@ -18728,7 +18728,14 @@ impl PageState {
             .executable
             .as_ref()
             .and_then(|page| page.native_navigation_load_epoch());
-        let stopped = pending.load_epoch != load_epoch;
+        // Window.stop from the destination's own load listener advances the
+        // epoch after the document became complete. That document is settled,
+        // not cancelled: fall through to the readiness check below.
+        let stopped = pending.load_epoch != load_epoch
+            && !self
+                .executable
+                .as_ref()
+                .is_some_and(|page| page.document_load_stopped_after_complete());
         let error = if !owns_document || stopped {
             Some(RuntimeError::NavigationCancelled)
         } else if Instant::now() >= pending.deadline {
@@ -18777,7 +18784,7 @@ impl PageState {
         if !self
             .executable
             .as_ref()
-            .is_some_and(|page| page.document_load_complete())
+            .is_some_and(|page| page.navigation_document_load_complete())
             || !self.lifecycle.contains(&LifecycleState::Load)
         {
             return Some(pending);

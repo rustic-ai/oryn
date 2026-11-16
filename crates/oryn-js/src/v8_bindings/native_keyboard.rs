@@ -2871,7 +2871,7 @@ mod defaults_tests {
             1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
         ];
         state.set_layout(BindingLayout {
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(target),
                 (0..12)
                     .map(|offset| oryn_common::v4::TextClusterGeometry {
@@ -2884,7 +2884,7 @@ mod defaults_tests {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: offset / 4,
                         rtl: false,
                     })

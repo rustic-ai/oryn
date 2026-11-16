@@ -570,12 +570,14 @@ pub struct LayoutOutput {
     /// Untransformed border-box dimensions, including visibility-hidden boxes.
     #[serde(default)]
     pub offset_dimensions: BTreeMap<u64, (f64, f64)>,
+    /// Shared, copy-on-write: clones of one output share these records.
     #[serde(default)]
-    pub text_fragments: BTreeMap<u64, Vec<PaintTextFragment>>,
+    pub text_fragments: oryn_common::v4::SharedMap<u64, Vec<PaintTextFragment>>,
     #[serde(default)]
     pub paint_fonts: BTreeMap<String, oryn_common::v4::PaintFontResource>,
+    /// Shared, copy-on-write: clones of one output share these records.
     #[serde(default)]
-    pub text_clusters: BTreeMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>,
+    pub text_clusters: oryn_common::v4::SharedMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>,
     #[serde(default)]
     pub caret_stops: Vec<oryn_common::v4::CaretStopGeometry>,
     #[serde(default)]
@@ -4835,11 +4837,19 @@ fn compute_with_scrollbar_gutters(
         &mut paint_projections,
     )
     .map_err(LayoutError::StyleTraversal)?;
+    let mut cluster_matrix = oryn_common::v4::ClusterMatrix::IDENTITY;
     for clusters in text_engine.source_geometry.values_mut() {
         for cluster in clusters {
             layout_checkpoint(&cancelled)?;
             if let Some(projection) = paint_projections.get(&cluster.layout_node) {
-                cluster.matrix = projection.text_matrix.unwrap_or(projection.matrix);
+                // Clusters with the same projection share one stored matrix.
+                cluster.matrix = oryn_common::v4::ClusterMatrix::reusing(
+                    projection.text_matrix.unwrap_or(projection.matrix),
+                    &cluster_matrix,
+                );
+                if !cluster.matrix.is_identity() {
+                    cluster_matrix = cluster.matrix.clone();
+                }
             }
         }
     }
@@ -4974,9 +4984,9 @@ fn compute_with_scrollbar_gutters(
         author_whitespace: BTreeSet::new(),
         geometry,
         offset_dimensions,
-        text_fragments,
+        text_fragments: oryn_common::v4::SharedMap::from(text_fragments),
         paint_fonts: text_engine.paint_fonts,
-        text_clusters: text_engine.source_geometry,
+        text_clusters: oryn_common::v4::SharedMap::from(text_engine.source_geometry),
         paint_projections,
         scroll,
         diagnostics,

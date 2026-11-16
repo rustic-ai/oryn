@@ -13426,6 +13426,38 @@ impl RustExecutableDocument {
             .is_some_and(|metadata| metadata.ready_state == oryn_dom::DocumentReadyState::Complete)
     }
 
+    /// Author code stopped the root document after its load publication had
+    /// already made it "complete" (Window.stop from a load listener). No load
+    /// barrier is queued again for this stream, so `document_interactive` and
+    /// `document_load_complete` stay false for the rest of the document's
+    /// life. Navigation readiness must treat this as settled instead of
+    /// waiting for a completion that can no longer be published. The binding
+    /// flag is consulted as well: the page-level copy is only refreshed at the
+    /// next checkpoint.
+    pub fn document_load_stopped_after_complete(&self) -> bool {
+        if self.parser_pending()
+            || !(self.document_load_stopped
+                || self.agent.host.realm_document_load_stopped(self.top_realm))
+        {
+            return false;
+        }
+        let dom = self.agent.dom.borrow();
+        dom.arena()
+            .get(dom.document())
+            .ok()
+            .and_then(|node| node.document_metadata.as_ref())
+            .is_some_and(|metadata| metadata.ready_state == oryn_dom::DocumentReadyState::Complete)
+    }
+
+    /// Readiness predicates for navigation waiters (WebDriver, action replies).
+    pub fn navigation_document_interactive(&self) -> bool {
+        self.document_interactive() || self.document_load_stopped_after_complete()
+    }
+
+    pub fn navigation_document_load_complete(&self) -> bool {
+        self.document_load_complete() || self.document_load_stopped_after_complete()
+    }
+
     // The binding has already advanced cancellation ownership. Observing its
     // stop must not issue a second stop: author code may since have inserted
     // new resource work in the same callback. Scheduler currentness retires
@@ -14721,7 +14753,9 @@ impl RustExecutableDocument {
     fn install_layout_binding(
         &mut self,
         output: &oryn_layout::LayoutOutput,
-        text_clusters: Option<BTreeMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>>,
+        text_clusters: Option<
+            oryn_common::v4::SharedMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>,
+        >,
         viewport: oryn_common::v4::ViewportState,
         task_checkpoint: bool,
     ) -> Result<(), HostError> {
@@ -20736,9 +20770,9 @@ mod tests {
                 },
             )]),
             offset_dimensions: BTreeMap::from([(7, (180., 80.))]),
-            text_fragments: BTreeMap::new(),
+            text_fragments: Default::default(),
             paint_fonts: BTreeMap::new(),
-            text_clusters: BTreeMap::new(),
+            text_clusters: Default::default(),
             caret_stops: Vec::new(),
             paint_projections: BTreeMap::new(),
             scroll: Default::default(),
@@ -20769,7 +20803,8 @@ mod tests {
             rect: border,
             matrix: [
                 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 20., 30., 0., 1.,
-            ],
+            ]
+            .into(),
             line: 1,
             rtl: true,
         };
@@ -32712,6 +32747,24 @@ mod tests {
             .pending
             .insert(index, (realm, prepared));
         index
+    }
+
+    #[test]
+    fn root_stop_after_load_completion_settles_navigation_readiness() {
+        let mut page = RustExecutableDocument::load("<body></body>").unwrap();
+        assert!(page.document_load_complete());
+        assert!(!page.document_load_stopped_after_complete());
+        page.agent.host.execute("stop()").unwrap();
+        // The binding flag is visible before the page observes the stop.
+        assert!(page.document_load_stopped_after_complete());
+        page.checkpoint().unwrap();
+        assert!(page.document_load_stopped);
+        // The document predicates keep their existing meaning ...
+        assert!(!page.document_interactive());
+        assert!(!page.document_load_complete());
+        // ... while navigation waiters see a settled document.
+        assert!(page.navigation_document_interactive());
+        assert!(page.navigation_document_load_complete());
     }
 
     #[cfg(unix)]

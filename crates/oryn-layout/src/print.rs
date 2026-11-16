@@ -1159,7 +1159,7 @@ mod tests {
                 width: 10.,
                 height: 20.,
             },
-            matrix: transforms::Projection::IDENTITY.matrix(),
+            matrix: oryn_common::v4::ClusterMatrix::IDENTITY,
             rtl: false,
         };
         // The second line's CSS flow top is 32, but its selection top is 31.

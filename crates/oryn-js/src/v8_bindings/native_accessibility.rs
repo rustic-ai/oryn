@@ -83,7 +83,7 @@ pub fn text(
                 continue;
             }
             let r = cluster.rect;
-            let m = cluster.matrix;
+            let m = cluster.matrix.get();
             let mut points = Vec::new();
             for (x, y) in [
                 (r.x, r.y),
@@ -276,7 +276,7 @@ fn editing_text(
                 if start >= end {
                     continue;
                 }
-                let Some(rect) = project_rect(cluster.rect, cluster.matrix) else {
+                let Some(rect) = project_rect(cluster.rect, cluster.matrix.get()) else {
                     continue;
                 };
                 let next = line_ids.len();
@@ -548,8 +548,8 @@ mod tests {
         let matrix = [
             2., 0., 0., 0., 1., 3., 0., 0., 0., 0., 1., 0., 100., 10., 0., 1.,
         ];
-        let layout = |matrix| BindingLayout {
-            text_clusters: BTreeMap::from([(
+        let layout = |matrix: [f64; 16]| BindingLayout {
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(target),
                 vec![oryn_common::v4::TextClusterGeometry {
                     layout_node: node_key(target),
@@ -561,7 +561,7 @@ mod tests {
                         width: 20.,
                         height: 8.,
                     },
-                    matrix,
+                    matrix: matrix.into(),
                     line: 7,
                     rtl: false,
                 }],
@@ -623,7 +623,7 @@ mod tests {
         let matrix = [
             2., 0., 0., 0., 1., 3., 0., 0., 0., 0., 1., 0., 100., 10., 0., 1.,
         ];
-        let layout = |matrix| BindingLayout {
+        let layout = |matrix: [f64; 16]| BindingLayout {
             styles: BTreeMap::from([(
                 node_key(target),
                 std::sync::Arc::new(BTreeMap::from([(
@@ -631,7 +631,7 @@ mod tests {
                     "sideways-lr".into(),
                 )])),
             )]),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(source),
                 vec![oryn_common::v4::TextClusterGeometry {
                     layout_node: node_key(target),
@@ -643,7 +643,7 @@ mod tests {
                         width: 8.,
                         height: 20.,
                     },
-                    matrix,
+                    matrix: matrix.into(),
                     line: 7,
                     rtl: false,
                 }],
@@ -708,7 +708,7 @@ mod tests {
             1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
         ];
         state.set_layout(BindingLayout {
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(target),
                 (0..6)
                     .map(|offset| oryn_common::v4::TextClusterGeometry {
@@ -721,7 +721,7 @@ mod tests {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 0,
                         rtl: false,
                     })
@@ -749,7 +749,7 @@ mod tests {
         assert_eq!(caret.caret.x, 30.);
         eval(scope, "p.value='😀';p.setSelectionRange(1,1)");
         state.set_layout(BindingLayout {
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(target),
                 (0..2)
                     .map(|offset| oryn_common::v4::TextClusterGeometry {
@@ -762,7 +762,7 @@ mod tests {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 0,
                         rtl: false,
                     })

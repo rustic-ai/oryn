@@ -1818,7 +1818,8 @@ pub struct BindingLayout {
     pub geometry: BTreeMap<u64, BindingGeometry>,
     /// Ordered viewport-space border fragments; absence supports older providers.
     pub client_rects: BTreeMap<u64, Vec<BindingRect>>,
-    pub text_clusters: BTreeMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>,
+    /// Shared with the layout output it was projected from; copy-on-write.
+    pub text_clusters: oryn_common::v4::SharedMap<u64, Vec<oryn_common::v4::TextClusterGeometry>>,
     pub caret_stops: Vec<oryn_common::v4::CaretStopGeometry>,
     pub hit_projections: BTreeMap<u64, oryn_common::v4::PaintProjection>,
 }
@@ -69053,7 +69054,7 @@ opening.onsuccess = () => {
             author_whitespace: BTreeSet::new(),
             offset_dimensions: BTreeMap::new(),
             client_rects: BTreeMap::new(),
-            text_clusters: BTreeMap::new(),
+            text_clusters: Default::default(),
             caret_stops: Vec::new(),
             styles: BTreeMap::from([(
                 node_key(probe),
@@ -70016,7 +70017,7 @@ opening.onsuccess = () => {
                     author_whitespace: BTreeSet::new(),
                     offset_dimensions: BTreeMap::new(),
                     client_rects: BTreeMap::new(),
-                    text_clusters: BTreeMap::new(),
+                    text_clusters: Default::default(),
                     caret_stops: Vec::new(),
                     styles: BTreeMap::from([(
                         node_key(self.node),
@@ -72425,7 +72426,7 @@ opening.onsuccess = () => {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 0,
                         rtl: resolved_rtl,
                     }
@@ -72441,7 +72442,7 @@ opening.onsuccess = () => {
                 paint_parent_overrides: Default::default(),
                 generated_nodes: Vec::new(),
                 pseudo_styles: Default::default(),
-                text_clusters: BTreeMap::from([(node_key(node), clusters)]),
+                text_clusters: oryn_common::v4::SharedMap::from_iter([(node_key(node), clusters)]),
                 styles: BTreeMap::from([(
                     node_key(element),
                     Arc::new(BTreeMap::from([(
@@ -72545,7 +72546,7 @@ opening.onsuccess = () => {
                                 width: 20.,
                                 height: 16.,
                             },
-                            matrix,
+                            matrix: matrix.into(),
                             line: 0,
                             rtl: false,
                         }],
@@ -72629,7 +72630,7 @@ opening.onsuccess = () => {
             paint_parent_overrides: Default::default(),
             generated_nodes: Vec::new(),
             pseudo_styles: Default::default(),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(node),
                 (0..12)
                     .map(|offset| oryn_common::v4::TextClusterGeometry {
@@ -72642,7 +72643,7 @@ opening.onsuccess = () => {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: offset / 4,
                         rtl: false,
                     })
@@ -72691,7 +72692,7 @@ opening.onsuccess = () => {
             paint_parent_overrides: Default::default(),
             generated_nodes: Vec::new(),
             pseudo_styles: Default::default(),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(text),
                 vec![
                     oryn_common::v4::TextClusterGeometry {
@@ -72704,7 +72705,7 @@ opening.onsuccess = () => {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 0,
                         rtl: false,
                     },
@@ -72718,7 +72719,7 @@ opening.onsuccess = () => {
                             width: 0.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 1,
                         rtl: false,
                     },
@@ -72732,7 +72733,7 @@ opening.onsuccess = () => {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 2,
                         rtl: false,
                     },
@@ -72878,7 +72879,8 @@ opening.onsuccess = () => {
                             },
                             matrix: [
                                 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 7., 11., 0., 1.,
-                            ],
+                            ]
+                            .into(),
                             line,
                             rtl,
                         }
@@ -72962,7 +72964,8 @@ opening.onsuccess = () => {
                         },
                         matrix: [
                             1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-                        ],
+                        ]
+                        .into(),
                     })
                     .collect(),
             );
@@ -73055,7 +73058,7 @@ opening.onsuccess = () => {
             generated_nodes: Vec::new(),
             pseudo_styles: Default::default(),
             hit_projections: BTreeMap::new(),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 node_key(text),
                 (0..3)
                     .map(|index| oryn_common::v4::TextClusterGeometry {
@@ -73068,7 +73071,7 @@ opening.onsuccess = () => {
                             width: 10.,
                             height: 16.,
                         },
-                        matrix,
+                        matrix: matrix.into(),
                         line: 0,
                         rtl: false,
                     })
@@ -73308,7 +73311,7 @@ opening.onsuccess = () => {
             author_whitespace: BTreeSet::new(),
             offset_dimensions: BTreeMap::from([(node_key(visible), (3.4, 4.6))]),
             client_rects: BTreeMap::new(),
-            text_clusters: BTreeMap::new(),
+            text_clusters: Default::default(),
             caret_stops: Vec::new(),
             styles: BTreeMap::new(),
             geometry: BTreeMap::from([

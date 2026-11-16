@@ -182,9 +182,205 @@ pub struct TextClusterGeometry {
     pub start: usize,
     pub end: usize,
     pub rect: CssRect,
-    pub matrix: [f64; 16],
+    pub matrix: ClusterMatrix,
     pub line: usize,
     pub rtl: bool,
+}
+
+static IDENTITY_CLUSTER_MATRIX: [f64; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
+
+fn same_matrix_bits(left: &[f64; 16], right: &[f64; 16]) -> bool {
+    left.iter()
+        .zip(right)
+        .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+/// Per-cluster projection matrix. Almost every cluster is unprojected and
+/// clusters of one text node share one projection, so the sixteen values are
+/// stored once per distinct matrix instead of once per character. The exact
+/// identity matrix needs no storage. Values and the serialized form (sixteen
+/// numbers) are exactly those of the plain array this replaces.
+#[derive(Clone, Default)]
+pub struct ClusterMatrix(Option<std::sync::Arc<[f64; 16]>>);
+
+impl ClusterMatrix {
+    pub const IDENTITY: Self = Self(None);
+
+    /// True for the exact identity matrix, which needs no storage.
+    pub fn is_identity(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The sixteen matrix values, bit for bit as they were supplied.
+    pub fn get(&self) -> [f64; 16] {
+        match &self.0 {
+            Some(matrix) => **matrix,
+            None => IDENTITY_CLUSTER_MATRIX,
+        }
+    }
+
+    /// Like `From<[f64; 16]>`, but shares storage with `previous` when it
+    /// holds bit-identical values. Use it when assigning one projection to a
+    /// run of clusters.
+    pub fn reusing(matrix: [f64; 16], previous: &Self) -> Self {
+        match &previous.0 {
+            Some(shared) if same_matrix_bits(shared, &matrix) => previous.clone(),
+            _ => Self::from(matrix),
+        }
+    }
+}
+
+impl From<[f64; 16]> for ClusterMatrix {
+    fn from(matrix: [f64; 16]) -> Self {
+        if same_matrix_bits(&matrix, &IDENTITY_CLUSTER_MATRIX) {
+            Self(None)
+        } else {
+            Self(Some(std::sync::Arc::new(matrix)))
+        }
+    }
+}
+
+impl std::fmt::Debug for ClusterMatrix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.get(), formatter)
+    }
+}
+
+impl PartialEq for ClusterMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<[f64; 16]> for ClusterMatrix {
+    fn eq(&self, other: &[f64; 16]) -> bool {
+        self.get() == *other
+    }
+}
+
+impl std::ops::Index<usize> for ClusterMatrix {
+    type Output = f64;
+    fn index(&self, index: usize) -> &f64 {
+        match &self.0 {
+            Some(matrix) => &matrix[index],
+            None => &IDENTITY_CLUSTER_MATRIX[index],
+        }
+    }
+}
+
+impl Serialize for ClusterMatrix {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Serialize::serialize(&self.get(), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClusterMatrix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <[f64; 16] as Deserialize<'de>>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// Copy-on-write ordered map. Cloning shares the entries; the first mutation
+/// through a shared handle copies them. Layout outputs keep their
+/// per-character text records in these so the retained copies of one layout
+/// (style-engine reuse cache, page layout, binding projection) share storage.
+/// It reads, compares, prints and serializes exactly like the `BTreeMap` it
+/// wraps.
+pub struct SharedMap<K, V>(std::sync::Arc<BTreeMap<K, V>>);
+
+impl<K, V> Clone for SharedMap<K, V> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<K, V> Default for SharedMap<K, V> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(BTreeMap::new()))
+    }
+}
+
+impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for SharedMap<K, V> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl<K: PartialEq, V: PartialEq> PartialEq for SharedMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl<K, V> std::ops::Deref for SharedMap<K, V> {
+    type Target = BTreeMap<K, V>;
+    fn deref(&self) -> &BTreeMap<K, V> {
+        &self.0
+    }
+}
+
+impl<K: Clone, V: Clone> std::ops::DerefMut for SharedMap<K, V> {
+    fn deref_mut(&mut self) -> &mut BTreeMap<K, V> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<K, V> From<BTreeMap<K, V>> for SharedMap<K, V> {
+    fn from(map: BTreeMap<K, V>) -> Self {
+        Self(std::sync::Arc::new(map))
+    }
+}
+
+impl<K: Ord, V> FromIterator<(K, V)> for SharedMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
+        Self::from(entries.into_iter().collect::<BTreeMap<K, V>>())
+    }
+}
+
+impl<K: Clone, V: Clone> IntoIterator for SharedMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::collections::btree_map::IntoIter<K, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a SharedMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::collections::btree_map::Iter<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<K: Serialize, V: Serialize> Serialize for SharedMap<K, V> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Serialize::serialize(&*self.0, serializer)
+    }
+}
+
+impl<'de, K, V> Deserialize<'de> for SharedMap<K, V>
+where
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <BTreeMap<K, V> as Deserialize<'de>>::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// A native caret position at a DOM element child boundary. These offsets are

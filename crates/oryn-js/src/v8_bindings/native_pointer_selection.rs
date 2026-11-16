@@ -654,7 +654,7 @@ mod tests {
                     ("overflow-y".into(), "auto".into()),
                 ]),
             }),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 key,
                 vec![oryn_common::v4::TextClusterGeometry {
                     layout_node: key,
@@ -668,7 +668,8 @@ mod tests {
                     },
                     matrix: [
                         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-                    ],
+                    ]
+                    .into(),
                     line: 0,
                     rtl: false,
                 }],
@@ -725,7 +726,7 @@ mod tests {
         state.set_layout(BindingLayout {
             generated_nodes: Vec::new(),
             pseudo_styles: Default::default(),
-            text_clusters: BTreeMap::from([(
+            text_clusters: oryn_common::v4::SharedMap::from_iter([(
                 key,
                 vec![oryn_common::v4::TextClusterGeometry {
                     layout_node: key,
@@ -739,7 +740,8 @@ mod tests {
                     },
                     matrix: [
                         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-                    ],
+                    ]
+                    .into(),
                     line: 0,
                     rtl: false,
                 }],

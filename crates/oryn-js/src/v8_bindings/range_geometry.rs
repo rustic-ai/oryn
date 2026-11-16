@@ -83,7 +83,7 @@ fn text_rects(clusters: &[TextClusterGeometry], start: usize, end: usize) -> Vec
         }
         rect.x += if at_end != anchor.rtl { rect.width } else { 0. };
         rect.width = 0.;
-        return project(rect, anchor.matrix).into_iter().collect();
+        return project(rect, anchor.matrix.get()).into_iter().collect();
     }
     let mut groups: Vec<(CssRect, [f64; 16], usize, bool)> = Vec::new();
     for cluster in clusters {
@@ -92,7 +92,7 @@ fn text_rects(clusters: &[TextClusterGeometry], start: usize, end: usize) -> Vec
             continue;
         }
         if let Some((previous, matrix, line, rtl)) = groups.last_mut()
-            && *matrix == cluster.matrix
+            && *matrix == cluster.matrix.get()
             && *line == cluster.line
             && *rtl == cluster.rtl
             && (previous.y - rect.y).abs() < 1e-6
@@ -105,7 +105,7 @@ fn text_rects(clusters: &[TextClusterGeometry], start: usize, end: usize) -> Vec
             previous.width = right - previous.x;
             continue;
         }
-        groups.push((rect, cluster.matrix, cluster.line, cluster.rtl));
+        groups.push((rect, cluster.matrix.get(), cluster.line, cluster.rtl));
     }
     groups
         .into_iter()
@@ -293,7 +293,8 @@ mod tests {
             },
             matrix: [
                 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-            ],
+            ]
+            .into(),
             line,
             rtl,
         };
@@ -355,7 +356,7 @@ mod tests {
                 width: 10.,
                 height: 16.,
             },
-            matrix,
+            matrix: matrix.into(),
             line,
             rtl,
         };

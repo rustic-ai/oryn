@@ -391,7 +391,7 @@ fn assess_native(
             }
             let polygon = region::projected(
                 cluster.rect,
-                cluster.matrix,
+                cluster.matrix.get(),
                 Some(&owner_projection),
                 viewport,
             )
@@ -642,7 +642,7 @@ mod tests {
                     width: 8.,
                     height: 10.,
                 },
-                matrix: IDENTITY,
+                matrix: IDENTITY.into(),
                 line: 0,
                 rtl: false,
             }],

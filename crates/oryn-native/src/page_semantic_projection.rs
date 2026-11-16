@@ -33,8 +33,8 @@ impl PageState {
         // observations keep their full fallible projection/admission contract.
         let unchanged = self.presentation.building && self.executable.as_ref().zip(self.document.as_ref()).is_some_and(|(executable, document)| {
             let lifecycle_pending = self.pending_navigation_response.is_none()
-                && ((!self.lifecycle.contains(&LifecycleState::DomContentLoaded) && executable.document_interactive())
-                    || (!self.lifecycle.contains(&LifecycleState::Load) && executable.document_load_complete()));
+                && ((!self.lifecycle.contains(&LifecycleState::DomContentLoaded) && executable.navigation_document_interactive())
+                    || (!self.lifecycle.contains(&LifecycleState::Load) && executable.navigation_document_load_complete()));
             !lifecycle_pending
                 && (self.frame_scope.is_some() || executable.peek_navigation_history_update().is_none())
                 && executable.semantic_projection_current(&self.semantic_graph, document, self.document_generation)
@@ -156,8 +156,8 @@ impl PageState {
             document,
             next: batch.next,
             history,
-            interactive: executable.document_interactive(),
-            complete: executable.document_load_complete(),
+            interactive: executable.navigation_document_interactive(),
+            complete: executable.navigation_document_load_complete(),
         }))
     }
 

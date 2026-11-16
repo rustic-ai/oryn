@@ -204,11 +204,11 @@ fn carets(state: &V8BindingState, root: NodeId) -> Result<Vec<Caret>, V8BindingE
                     )
                 };
                 let origin = (x, y);
-                let Some((x, y)) = projected(x, y, cluster.matrix) else {
+                let Some((x, y)) = projected(x, y, cluster.matrix.get()) else {
                     continue;
                 };
                 let Some((inline_basis, block_basis)) =
-                    projected_axes(origin, axes, cluster.matrix)
+                    projected_axes(origin, axes, cluster.matrix.get())
                 else {
                     continue;
                 };
@@ -841,10 +841,11 @@ fn control_carets(state: &V8BindingState, node: NodeId, value: &str) -> Vec<Care
                     cluster.rect.y + cluster.rect.height / 2.,
                 )
             };
-            let Some(position) = projected(origin.0, origin.1, cluster.matrix) else {
+            let Some(position) = projected(origin.0, origin.1, cluster.matrix.get()) else {
                 continue;
             };
-            let Some((inline_basis, block_basis)) = projected_axes(origin, axis, cluster.matrix)
+            let Some((inline_basis, block_basis)) =
+                projected_axes(origin, axis, cluster.matrix.get())
             else {
                 continue;
             };
@@ -2488,8 +2489,8 @@ pub(super) fn accessibility_control_caret_at(
             )
         };
         let (Some(a), Some(b)) = (
-            projected(a.0, a.1, cluster.matrix),
-            projected(b.0, b.1, cluster.matrix),
+            projected(a.0, a.1, cluster.matrix.get()),
+            projected(b.0, b.1, cluster.matrix.get()),
         ) else {
             continue;
         };
@@ -2500,7 +2501,7 @@ pub(super) fn accessibility_control_caret_at(
             height: (a.1 - b.1).abs(),
         };
         let origin = (r.x + r.width / 2., r.y + r.height / 2.);
-        let Some(_) = projected_axes(origin, axis, cluster.matrix) else {
+        let Some(_) = projected_axes(origin, axis, cluster.matrix.get()) else {
             continue;
         };
         return Ok(Some(AccessibilityCaret {
@@ -2569,8 +2570,8 @@ pub(super) fn accessibility_carets(
                             (r.x + r.width * fraction, r.bottom()),
                         )
                     };
-                    let a = projected(a.0, a.1, cluster.matrix)?;
-                    let b = projected(b.0, b.1, cluster.matrix)?;
+                    let a = projected(a.0, a.1, cluster.matrix.get())?;
+                    let b = projected(b.0, b.1, cluster.matrix.get())?;
                     Some(oryn_common::v4::CssRect {
                         x: a.0.min(b.0),
                         y: a.1.min(b.1),
@@ -3067,8 +3068,8 @@ pub(super) fn accessibility_document_carets(
                         )
                     };
                     let (Some(a), Some(b)) = (
-                        projected(a.0, a.1, cluster.matrix),
-                        projected(b.0, b.1, cluster.matrix),
+                        projected(a.0, a.1, cluster.matrix.get()),
+                        projected(b.0, b.1, cluster.matrix.get()),
                     ) else {
                         continue;
                     };
