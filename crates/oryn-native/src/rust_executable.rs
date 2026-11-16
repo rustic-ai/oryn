@@ -860,6 +860,10 @@ struct LayoutPassDiagnostic {
     input_stylesheet_bytes: usize,
     slot_before_admission: Option<bool>,
     slot_at_compute: Option<bool>,
+    slot_difference: Option<&'static str>,
+    retained_cascade_current: bool,
+    reuse_allowed: bool,
+    reuse_at_compute: bool,
 }
 
 const LAYOUT_PASS_DIAGNOSTIC_SLOW_NS: u64 = 20_000_000;
@@ -932,11 +936,15 @@ impl LayoutPassDiagnostic {
             input_stylesheet_bytes: input.stylesheets.iter().map(String::len).sum::<usize>(),
             slot_before_admission: None,
             slot_at_compute: None,
+            slot_difference: None,
+            retained_cascade_current: true,
+            reuse_allowed: true,
+            reuse_at_compute: false,
         })
     }
 
     fn identity(&self, moment: &'static str) -> serde_json::Value {
-        let outcome = if self.slot_at_compute == Some(true) {
+        let outcome = if self.reuse_at_compute {
             "hit"
         } else {
             "miss"
@@ -952,6 +960,9 @@ impl LayoutPassDiagnostic {
             "static_layout_before_admission": layout_slot_label(self.slot_before_admission),
             "static_layout_at_compute": layout_slot_label(self.slot_at_compute),
             "static_layout_outcome": outcome,
+            "static_layout_first_difference": self.slot_difference.unwrap_or(""),
+            "static_layout_retained_cascade_current": self.retained_cascade_current,
+            "static_layout_reuse_allowed": self.reuse_allowed,
         })
     }
 
@@ -1013,6 +1024,43 @@ impl LayoutPassDiagnostic {
 }
 
 impl LiveLayoutProvider {
+    /// Whether a retained static layout may answer a request on this provider.
+    ///
+    /// Native CSSOM edits change retained rule storage in place: neither the
+    /// `LayoutInput` nor the cascade published to the engine changes until the
+    /// next synchronous flush republishes it. A full computation reads the
+    /// edited rules, so a retained result is offered only when the engine
+    /// either cascades from the input's own source text, or holds the cascade
+    /// published for the current graph revision with every retained record at
+    /// the mutation revision that revision was taken from. The record check is
+    /// the one `layout_revision` makes before it lets a flush be skipped; it
+    /// allocates nothing and conflicts fail closed.
+    fn retained_cascade_current_for_static_reuse(
+        &self,
+        engine: &oryn_layout::StyleEngine,
+    ) -> bool {
+        let Some(published) = engine.retained_stylesheet_revision() else {
+            return true;
+        };
+        if published != self.stylesheet_graph_revision.get() {
+            return false;
+        }
+        let Ok(records) = self.retained_stylesheets.try_borrow() else {
+            return false;
+        };
+        let Ok(key) = self.retained_revision_key.try_borrow() else {
+            return false;
+        };
+        let Some(current) = key.as_ref() else {
+            return false;
+        };
+        current.len() == records.records.len()
+            && current.iter().zip(&records.records).all(|(old, record)| {
+                old.publication == Rc::as_ptr(record) as usize
+                    && old.mutation == record.mutation_revision.get()
+            })
+    }
+
     fn sample_layout_with_style(
         &self,
         input: &oryn_layout::LayoutInput,
@@ -1025,14 +1073,20 @@ impl LiveLayoutProvider {
         oryn_layout::LayoutError,
     > {
         let _label = crate::native_timing::label("deep.forced_layout_flush");
-        self.sample_layout_with_style_controlled(input, limits, None)
+        // A synchronous flush always computes. Only the page computation that
+        // follows it may be answered from the result it retains.
+        self.sample_layout_with_style_controlled(input, limits, None, false)
     }
 
+    /// `reuse_retained` false drops the engine's retained static layout before
+    /// computing, so the request is always computed in full (and its result
+    /// retained for the next request).
     fn sample_layout_with_style_controlled(
         &self,
         input: &oryn_layout::LayoutInput,
         limits: &oryn_layout::LayoutLimits,
         cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        reuse_retained: bool,
     ) -> Result<
         (
             oryn_layout::LayoutOutput,
@@ -1090,11 +1144,30 @@ impl LiveLayoutProvider {
         if let Some(diagnostic) = pass_diagnostic.as_mut() {
             diagnostic.slot_before_admission =
                 engine.static_layout_reuse_diagnostic(input, limits);
+            diagnostic.slot_difference =
+                engine.static_layout_difference_diagnostic(input, limits);
+        }
+        // A retained static layout answers this request only while nothing it
+        // was computed from has changed outside `LayoutInput`: the engine
+        // keeps it across rebinding the same slot projection receipt, and it
+        // is dropped here when native CSSOM storage was edited in place.
+        let retained_cascade_current = self.retained_cascade_current_for_static_reuse(&engine);
+        if !reuse_retained || !retained_cascade_current {
+            engine.discard_static_layout();
+        }
+        if let Some(diagnostic) = pass_diagnostic.as_mut() {
+            diagnostic.retained_cascade_current = retained_cascade_current;
+            diagnostic.reuse_allowed = reuse_retained;
         }
         engine.set_slot_projection_admission(slot_admission);
         let active = engine.has_active_animations();
         if let Some(diagnostic) = pass_diagnostic.as_mut() {
             diagnostic.slot_at_compute = engine.static_layout_reuse_diagnostic(input, limits);
+            diagnostic.reuse_at_compute = engine.static_layout_reusable_diagnostic(
+                input,
+                limits,
+                self.animation_time.get() / 1000.,
+            );
             diagnostic.before_compute();
         }
         let computed = engine.compute_at_controlled(
@@ -14881,6 +14954,13 @@ impl RustExecutableDocument {
         ),
         oryn_layout::LayoutError,
     > {
+        // A frame document load completes on another thread and commands are
+        // not held for it, so which command first observes the new document
+        // depends on how long this page pass takes. While one is in flight the
+        // pass computes exactly as it always has; the result retained by the
+        // preceding synchronous flush is offered only on a page with no frame
+        // load outstanding.
+        let reuse_retained = !self.frame_resources_pending(None);
         // Refresh the original realm's admission after the preceding script
         // scope expired. Keep it live for the entire native Stylo computation.
         let realm = self.automation_realm();
@@ -14909,7 +14989,7 @@ impl RustExecutableDocument {
         let cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>> = owner
             .map(|owner| Arc::new(move || owner.retired()) as Arc<dyn Fn() -> bool + Send + Sync>);
         let _label = crate::native_timing::label("deep.compute_native_layout");
-        backend.sample_layout_with_style_controlled(input, limits, cancelled)
+        backend.sample_layout_with_style_controlled(input, limits, cancelled, reuse_retained)
     }
     pub fn install_layout(
         &mut self,

@@ -251,6 +251,7 @@ mod resource_timing;
 mod text_tracks;
 mod video_poster;
 pub use native_platform::poll as poll_native_platform;
+pub use native_platform::poll_paced as poll_native_platform_paced;
 mod command;
 mod dialog;
 mod editing_algorithms;

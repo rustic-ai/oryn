@@ -2522,6 +2522,18 @@ impl WorkerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .env_clear();
+        // macOS libmalloc keeps up to 64 freed blocks larger than 2 MiB mapped,
+        // dirty and resident, reuses one only for a request between about half
+        // and all of its size, and never for a block grown in place. Layout
+        // and scene vectors of long text are grown and freed on every pass, so
+        // the worker's resident size grew by the freed blocks of each pass.
+        // The setting makes the allocator unmap such blocks when they are
+        // freed. It is read by libmalloc before `main`; the worker clears its
+        // environment at entry. No effect on other platforms.
+        #[cfg(target_os = "macos")]
+        {
+            command.env("MallocLargeCache", "0");
+        }
         if let Some(binary_sha256) = verification
             .as_ref()
             .map(|item| item.binary_sha256.as_str())

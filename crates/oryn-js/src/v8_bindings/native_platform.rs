@@ -92,6 +92,9 @@ pub(super) struct State {
     aborts: std::collections::VecDeque<abort_publication::Batch>,
     abort_retry: Option<std::time::Instant>,
     abort_depth: usize,
+    // Completion time of the last platform poll that delivered nothing. A
+    // scheduling stamp only: never a parent answer, grant or event cursor.
+    idle_poll_at: Option<std::time::Instant>,
 }
 pub(super) fn abort_dispatch_active(state: &V8BindingState) -> bool {
     state.native_platform.borrow().abort_depth > 0
@@ -165,6 +168,8 @@ pub(super) fn reset_event_cursors(state: &V8BindingState) {
     let mut platform = state.native_platform.borrow_mut();
     platform.csp_cursor = 0;
     platform.storage_cursor = 0;
+    // The replacement document's first parent synchronization is never paced.
+    platform.idle_poll_at = None;
 }
 pub(super) fn initialize_prerender_hidden(state: &V8BindingState) {
     state.native_platform.borrow_mut().hidden = true;
@@ -2234,6 +2239,56 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
     }
     Ok(count)
 }
+
+// Pure pacing rule for `poll_paced`. A pass is deferred only when the previous
+// pass delivered nothing less than `interval` ago, no local platform work is
+// ready and no retry or timer of this module is due. It decides whether to ask
+// the parent again now or slightly later; it never substitutes an old answer.
+fn idle_poll_deferred(
+    last_idle: Option<std::time::Instant>,
+    now: std::time::Instant,
+    interval: std::time::Duration,
+    ready: bool,
+    due: Option<std::time::Duration>,
+) -> bool {
+    !ready
+        && due.is_none_or(|delay| !delay.is_zero())
+        && last_idle.is_some_and(|last| now.saturating_duration_since(last) < interval)
+}
+
+/// Scheduler entry for the per-realm platform pass. A realm whose previous
+/// pass delivered nothing repeats its blocking parent round trips (WindowState,
+/// CspEvents, StorageEvents, WindowPosition) at most once per `idle_interval`
+/// instead of once per scheduler pass. Every pass that does run is the complete
+/// `poll`, with each of its fresh authority checks; a deferred pass admits no
+/// task and reuses no parent answer. Locally ready work, a due retry and a zero
+/// interval all run the pass immediately. Standalone realms are never paced.
+pub fn poll_paced(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    idle_interval: std::time::Duration,
+) -> Result<usize, V8BindingError> {
+    let now = std::time::Instant::now();
+    let last_idle = {
+        let platform = state.native_platform.borrow();
+        platform.backend.as_ref().and(platform.idle_poll_at)
+    };
+    if last_idle.is_some_and(|last| now.saturating_duration_since(last) < idle_interval)
+        && idle_poll_deferred(
+            last_idle,
+            now,
+            idle_interval,
+            state.native_platform_ready(),
+            state.native_platform_delay(),
+        )
+    {
+        return Ok(0);
+    }
+    let result = poll(scope, state);
+    state.native_platform.borrow_mut().idle_poll_at =
+        matches!(result, Ok(0)).then(std::time::Instant::now);
+    result
+}
 impl V8BindingState {
     pub fn set_native_container_policy_refresh(&self, refresh: ContainerRefresh) {
         self.native_platform.borrow_mut().container_refresh = Some(refresh);
@@ -2273,6 +2328,7 @@ impl V8BindingState {
         let mut platform = self.native_platform.borrow_mut();
         platform.root_registration = None;
         platform.backend = Some(backend);
+        platform.idle_poll_at = None;
         platform.task_retry_at = None;
         platform.task_retry_attempt = 0;
         platform.publication_retry_at = None;
@@ -2385,6 +2441,7 @@ impl V8BindingState {
             notification.cancel(self);
         }
         platform.cached = None;
+        platform.idle_poll_at = None;
         platform.task_retry_at = None;
         platform.task_retry_attempt = 0;
         platform.publication_retry_at = None;
@@ -2858,6 +2915,83 @@ mod tests {
                 .retired
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(poll(scope, state).unwrap(), 0);
+            assert_eq!(*backend.calls.lock().unwrap(), vec!["window"]);
+        });
+    }
+    #[test]
+    fn paced_poll_rule_defers_only_a_recent_idle_pass_without_ready_or_due_work() {
+        let interval = std::time::Duration::from_millis(50);
+        let last = std::time::Instant::now();
+        let soon = last + std::time::Duration::from_millis(10);
+        let later = last + interval;
+        let future = Some(std::time::Duration::from_millis(5));
+        assert!(idle_poll_deferred(Some(last), soon, interval, false, None));
+        assert!(idle_poll_deferred(
+            Some(last),
+            soon,
+            interval,
+            false,
+            future
+        ));
+        assert!(!idle_poll_deferred(None, soon, interval, false, None));
+        assert!(!idle_poll_deferred(
+            Some(last),
+            later,
+            interval,
+            false,
+            None
+        ));
+        assert!(!idle_poll_deferred(Some(last), soon, interval, true, None));
+        assert!(!idle_poll_deferred(
+            Some(last),
+            soon,
+            interval,
+            false,
+            Some(std::time::Duration::ZERO)
+        ));
+        assert!(!idle_poll_deferred(
+            Some(last),
+            soon,
+            std::time::Duration::ZERO,
+            false,
+            None
+        ));
+        // A stamp taken after `now` (clock read order) counts as elapsed zero.
+        assert!(idle_poll_deferred(Some(soon), last, interval, false, None));
+    }
+    #[test]
+    fn paced_poll_with_zero_interval_is_the_full_poll_and_backend_change_clears_stamp() {
+        group_fixture(|scope, state, backend| {
+            for _ in 0..2 {
+                backend.calls.lock().unwrap().clear();
+                poll_paced(scope, state, std::time::Duration::ZERO).unwrap();
+                let calls = backend.calls.lock().unwrap().clone();
+                assert!(
+                    calls.contains(&"window")
+                        && calls.contains(&"csp")
+                        && calls.contains(&"storage")
+                );
+            }
+            // A missing stamp always runs the pass, whatever the interval.
+            state.native_platform.borrow_mut().idle_poll_at = None;
+            backend.calls.lock().unwrap().clear();
+            poll_paced(scope, state, std::time::Duration::from_secs(3600)).unwrap();
+            assert!(backend.calls.lock().unwrap().contains(&"window"));
+            state.native_platform.borrow_mut().idle_poll_at = Some(std::time::Instant::now());
+            state.set_native_platform_backend(backend.clone());
+            assert!(state.native_platform.borrow().idle_poll_at.is_none());
+            state.native_platform.borrow_mut().idle_poll_at = Some(std::time::Instant::now());
+            reset_event_cursors(state);
+            assert!(state.native_platform.borrow().idle_poll_at.is_none());
+            // Retirement is observed by the pass itself; the paced entry adds no cache.
+            backend
+                .retired
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            backend.calls.lock().unwrap().clear();
+            assert_eq!(
+                poll_paced(scope, state, std::time::Duration::ZERO).unwrap(),
+                0
+            );
             assert_eq!(*backend.calls.lock().unwrap(), vec!["window"]);
         });
     }

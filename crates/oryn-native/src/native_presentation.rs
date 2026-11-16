@@ -115,16 +115,19 @@ impl PageState {
         let Some(page) = self.executable.as_ref() else {
             return Ok(());
         };
-        if !page.native_rendering_allowed() {
-            return Ok(());
-        }
         let Some(identity) = page.capture_document_identity() else {
             return Ok(());
         };
         let now = Instant::now();
+        // The local 16 ms throttle is decided before the parent visibility
+        // query. All three early returns are effect-free, so their order only
+        // decides whether a throttled opportunity costs a blocking round trip.
         if self.presentation.identity == Some(identity)
             && self.presentation.next.is_some_and(|next| now < next)
         {
+            return Ok(());
+        }
+        if !page.native_rendering_allowed() {
             return Ok(());
         }
         // A failed scene is retried at a rendering opportunity, not in a tight

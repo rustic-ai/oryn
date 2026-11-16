@@ -39,3 +39,30 @@ fn has_slotted_projection_admission_failure_is_explicit_and_retry_keeps_truth() 
     let output = engine.compute_at(&input, &LayoutLimits::default(), 0.).unwrap();
     assert_eq!(style_value(&output.computed_styles[&6], "color", ""), "rgb(0, 128, 0)");
 }
+
+#[test]
+fn has_slotted_projection_reserves_again_for_an_unchanged_shadow_input() {
+    struct Admission(std::sync::atomic::AtomicUsize);
+    impl cssom::native_import_graph::ImportAdmission for Admission {
+        fn checkpoint(&self) -> Result<(), String> { Ok(()) }
+        fn reserve(&self, _: usize) -> Result<Arc<dyn Send + Sync>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(Arc::new(()))
+        }
+    }
+    let mut input = fixture();
+    input.stylesheets[1] = "slot { color:red } slot:has-slotted(span){color:green}".into();
+    let admission = Arc::new(Admission(std::sync::atomic::AtomicUsize::new(0)));
+    let mut engine = StyleEngine::default();
+    engine.set_slot_projection_admission(Some(admission.clone()));
+    let first = engine.compute_at(&input, &LayoutLimits::default(), 0.).unwrap();
+    let reserved = admission.0.load(std::sync::atomic::Ordering::Acquire);
+    assert!(reserved > 0);
+    // Rebinding the same receipt keeps no shortcut for a shadow input: the
+    // repeated request is computed in full and charged to the receipt again.
+    engine.set_slot_projection_admission(Some(admission.clone()));
+    let second = engine.compute_at(&input, &LayoutLimits::default(), 0.).unwrap();
+    assert!(admission.0.load(std::sync::atomic::Ordering::Acquire) > reserved);
+    assert_eq!(style_value(&first.computed_styles[&6], "color", ""), "rgb(0, 128, 0)");
+    assert_eq!(style_value(&second.computed_styles[&6], "color", ""), "rgb(0, 128, 0)");
+}

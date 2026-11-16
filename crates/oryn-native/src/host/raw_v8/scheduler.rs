@@ -529,6 +529,12 @@ impl RawV8Host {
             .filter(|(realm, state)| !self.realm_is_parked(**realm) && !state.is_unloading())
             .map(|(realm, state)| (*realm, state.clone()))
             .collect::<Vec<_>>();
+        // Unit tests of this crate keep one complete platform pass per drain.
+        let idle_platform_interval = if cfg!(test) {
+            Duration::ZERO
+        } else {
+            idle_platform_poll_interval(selection_realms.len())
+        };
         for (realm, state) in selection_realms {
             let _phase = crate::ipc_progress::close_admission::phase("timer_platform_defaults");
             if retired() {
@@ -557,8 +563,12 @@ impl RawV8Host {
             };
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.platform");
-                oryn_js::v8_bindings::poll_native_platform(scope, &state)
-                    .map_err(|error| crate::host::host_execution_error(&error))?
+                oryn_js::v8_bindings::poll_native_platform_paced(
+                    scope,
+                    &state,
+                    idle_platform_interval,
+                )
+                .map_err(|error| crate::host::host_execution_error(&error))?
             };
         }
         while delivered < 1024 {
@@ -1342,11 +1352,43 @@ impl RawV8Host {
     }
 }
 
+/// Minimum spacing of one idle realm's parent synchronization in the platform
+/// pass (see `oryn_js::v8_bindings::poll_native_platform_paced`). Every polled
+/// realm costs a fixed number of blocking round trips, so the spacing grows
+/// with the realm count and the idle synchronization rate of a frame-heavy
+/// page stays bounded. The bound is also the longest extra delay before a
+/// parent-originated CSP, storage, visibility, window-move or permission
+/// notification is observed by an otherwise idle realm.
+fn idle_platform_poll_interval(realms: usize) -> Duration {
+    Duration::from_millis(25)
+        .saturating_mul(u32::try_from(realms).unwrap_or(u32::MAX))
+        .clamp(Duration::from_millis(50), Duration::from_millis(250))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::JavaScriptHost;
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn idle_platform_poll_interval_scales_with_realms_within_fixed_bounds() {
+        for (realms, millis) in [
+            (0, 50),
+            (1, 50),
+            (2, 50),
+            (3, 75),
+            (4, 100),
+            (10, 250),
+            (31, 250),
+            (usize::MAX, 250),
+        ] {
+            assert_eq!(
+                idle_platform_poll_interval(realms),
+                Duration::from_millis(millis)
+            );
+        }
+    }
 
     fn document_host() -> RawV8Host {
         let mut host = RawV8Host::new();

@@ -642,6 +642,109 @@ pub fn animation_pseudo(name: &str) -> Option<style::selector_parser::PseudoElem
 
 include!("retained_cascade_sheets.rs");
 
+/// Names the first field in which two layout inputs differ for the purpose of
+/// reusing a retained static layout, or `None` when a computation over either
+/// input produces the same output.
+///
+/// Every field takes part except `scroll.content_width` and
+/// `scroll.content_height`. Those two are results: no computation reads them
+/// from its input (only `scroll.x` and `scroll.y` are read), and every output
+/// recomputes them from geometry. The page projection feeds the previous
+/// output's extent back into its next input while a synchronous flush supplies
+/// the default extent, so the same document state otherwise never compares
+/// equal across the two callers.
+///
+/// Both structs are destructured without `..` so that adding a field stops
+/// compiling here instead of being silently left out of the comparison.
+fn static_layout_input_difference(
+    previous: &LayoutInput,
+    input: &LayoutInput,
+) -> Option<&'static str> {
+    let LayoutInput {
+        svg_clip_resources,
+        legacy_background_urls,
+        registered_custom_properties,
+        document_language,
+        selector_states,
+        shadow_trees,
+        document_base_url,
+        image_intrinsics,
+        control_states,
+        temporal_pickers,
+        permission_prompts,
+        top_layer,
+        scrollbar_width,
+        element_scrolls,
+        rendered_tree,
+        anchor_parents,
+        nodes,
+        stylesheets,
+        stylesheet_media,
+        stylesheet_scope_roots,
+        stylesheet_base_urls,
+        stylesheet_owner_ids,
+        custom_states,
+        focused_node,
+        focus_visible,
+        viewport,
+        scroll,
+        color_scheme,
+        reduced_motion,
+        web_fonts,
+    } = previous;
+    let ScrollState {
+        x,
+        y,
+        content_width: _,
+        content_height: _,
+    } = scroll;
+    if *x != input.scroll.x || *y != input.scroll.y {
+        return Some("scroll");
+    }
+    macro_rules! compare {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if *$field != input.$field {
+                    return Some(stringify!($field));
+                }
+            )*
+        };
+    }
+    // Scalars first; the node list and rendered tree carry the text.
+    compare!(
+        viewport,
+        scrollbar_width,
+        color_scheme,
+        reduced_motion,
+        focused_node,
+        focus_visible,
+        document_language,
+        document_base_url,
+        element_scrolls,
+        custom_states,
+        top_layer,
+        selector_states,
+        control_states,
+        temporal_pickers,
+        permission_prompts,
+        image_intrinsics,
+        legacy_background_urls,
+        registered_custom_properties,
+        svg_clip_resources,
+        shadow_trees,
+        anchor_parents,
+        stylesheet_media,
+        stylesheet_scope_roots,
+        stylesheet_base_urls,
+        stylesheet_owner_ids,
+        stylesheets,
+        web_fonts,
+        nodes,
+        rendered_tree,
+    );
+    None
+}
+
 #[derive(Debug, Default)]
 pub struct StyleEngine {
     effects: Vec<blitz_dom::NativeAnimationEffect>,
@@ -695,6 +798,9 @@ impl StyleEngine {
         layout_checkpoint(&cancelled)?;
         admission.checkpoint().map_err(LayoutError::StyleTraversal)?;
         validate(input, limits)?;
+        // This traversal advances the shared style continuity for an input the
+        // retained static layout was not computed from.
+        self.static_layout = None;
         let mut result = None;
         stylo_computed_values_with_instances_controlled(input, false, now,
             Some(&mut self.continuity), &self.effects, Some(&mut self.samples),
@@ -707,8 +813,25 @@ impl StyleEngine {
         result.ok_or_else(|| LayoutError::StyleTraversal("missing native canvas font resolution".into()))
     }
     /// Bind known slot projection allocations to the native owning receipt.
+    ///
+    /// Binding the receipt that is already bound changes nothing, so a retained
+    /// static layout is kept; `compute_at_controlled` decides whether it may be
+    /// returned under that receipt. Any other transition (first binding,
+    /// replacement, removal) discards it.
     pub fn set_slot_projection_admission(&mut self, admission: Option<Arc<dyn cssom::native_import_graph::ImportAdmission + Send + Sync>>) {
+        let unchanged = match (self.slot_projection_admission.as_ref(), admission.as_ref()) {
+            (None, None) => true,
+            (Some(current), Some(next)) => Arc::ptr_eq(&current.0, next),
+            _ => false,
+        };
         self.slot_projection_admission = admission.map(flattened_slot_projection::Admission);
+        if !unchanged {
+            self.static_layout = None;
+        }
+    }
+    /// Drop the retained static layout. For owners whose style sources can
+    /// change without changing `LayoutInput` or republishing the cascade.
+    pub fn discard_static_layout(&mut self) {
         self.static_layout = None;
     }
 pub fn resolve_legacy_font_at_controlled(
@@ -716,6 +839,9 @@ pub fn resolve_legacy_font_at_controlled(
     demand:LegacyFontDemand,cancelled:Option<Arc<dyn Fn()->bool+Send+Sync>>,
 )->Result<LegacyFontResolution,LayoutError>{
     layout_checkpoint(&cancelled)?;validate(input,limits)?;
+    // Same reason as canvas font resolution: the traversal below advances the
+    // shared style continuity.
+    self.static_layout=None;
     let mut result=None;
     stylo_computed_values_with_instances_controlled(input,false,now,
         Some(&mut self.continuity),&self.effects,Some(&mut self.samples),
@@ -770,8 +896,9 @@ pub fn resolve_legacy_font_at_controlled(
     }
     /// Diagnostic only, read-only: the state of the single reusable static
     /// layout for this request. `None` means the slot is empty; `Some(true)`
-    /// means `compute_at_controlled` would return the retained result for this
-    /// exact input and limits; `Some(false)` means it holds another layout.
+    /// means the retained result matches this input and limits under the reuse
+    /// key of `compute_at_controlled`; `Some(false)` means it holds another
+    /// layout.
     pub fn static_layout_reuse_diagnostic(
         &self,
         input: &LayoutInput,
@@ -779,7 +906,49 @@ pub fn resolve_legacy_font_at_controlled(
     ) -> Option<bool> {
         self.static_layout
             .as_ref()
-            .map(|(previous, previous_limits, _)| previous == input && previous_limits == limits)
+            .map(|(previous, previous_limits, _)| {
+                previous_limits == limits
+                    && static_layout_input_difference(previous, input).is_none()
+            })
+    }
+    /// Whether `compute_at_controlled` answers this request from the retained
+    /// static layout instead of computing. Read-only.
+    fn static_layout_reusable(&self, input: &LayoutInput, limits: &LayoutLimits, now: f64) -> bool {
+        self.static_layout
+            .as_ref()
+            .is_some_and(|(previous, previous_limits, _)| {
+                previous_limits == limits
+                    && static_layout_input_difference(previous, input).is_none()
+            })
+            && !self.continuity.active
+            && self.effects.is_empty()
+            && self.continuity.css_animations(now).is_empty()
+            && (self.slot_projection_admission.is_none()
+                || input.shadow_trees.node_scopes.is_empty())
+    }
+    /// Diagnostic only, read-only: whether `compute_at_controlled` would return
+    /// the retained static layout for this request at this time.
+    pub fn static_layout_reusable_diagnostic(
+        &self,
+        input: &LayoutInput,
+        limits: &LayoutLimits,
+        now: f64,
+    ) -> bool {
+        self.static_layout_reusable(input, limits, now)
+    }
+    /// Diagnostic only, read-only: why the retained static layout does not
+    /// match this request. `None` when the slot is empty or matches; otherwise
+    /// `"limits"` or the name of the first differing `LayoutInput` field.
+    pub fn static_layout_difference_diagnostic(
+        &self,
+        input: &LayoutInput,
+        limits: &LayoutLimits,
+    ) -> Option<&'static str> {
+        let (previous, previous_limits, _) = self.static_layout.as_ref()?;
+        if previous_limits != limits {
+            return Some("limits");
+        }
+        static_layout_input_difference(previous, input)
     }
     /// Sample against the embedding document's monotonic timeline, in seconds.
     pub fn compute_at(
@@ -804,9 +973,19 @@ pub fn resolve_legacy_font_at_controlled(
         // Forced getters and actor rendering can request the same static scene
         // several times in one turn. Reuse only a complete successful result;
         // animated sessions retain their native timeline sampling below.
-        if let Some((previous, previous_limits, output)) = &self.static_layout
-            && previous == input
-            && previous_limits == limits
+        //
+        // The key is the complete input except the scroll extent, which no
+        // computation reads (see `static_layout_input_difference`). The engine
+        // must also still be in the state a static result is stored in.
+        //
+        // A bound slot projection receipt is never bypassed: the retained
+        // result is returned under a receipt only for an input with no shadow
+        // tree member. Slot projection charges the receipt only for `slot`
+        // elements inside a shadow tree, so a full computation of such an
+        // input does not consult the receipt either. Every other input is
+        // computed in full and reserves against the receipt as before.
+        if self.static_layout_reusable(input, limits, now)
+            && let Some((_, _, output)) = &self.static_layout
         {
             let output = output.clone();
             layout_checkpoint(&cancelled)?;
@@ -21546,6 +21725,113 @@ mod tests {
         assert!(engine.static_layout.is_none());
         let animated = engine.compute_at(&input, &limits, 15.).unwrap();
         assert_eq!(animated.computed_styles[&2]["width"], "60px");
+        assert!(engine.static_layout.is_none());
+    }
+
+    #[test]
+    fn static_layout_reuse_ignores_scroll_extent_and_keeps_same_slot_admission() {
+        struct Admission(std::sync::atomic::AtomicBool);
+        impl cssom::native_import_graph::ImportAdmission for Admission {
+            fn checkpoint(&self) -> Result<(), String> {
+                if self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("retired".into());
+                }
+                Ok(())
+            }
+            fn reserve(&self, _: usize) -> Result<Arc<dyn Send + Sync>, String> {
+                self.checkpoint()?;
+                Ok(Arc::new(()))
+            }
+        }
+        let input = column_fixture(
+            "div>div{width:30px;height:10px}",
+            vec![node(2, Some(1), "div", "")],
+        );
+        let limits = LayoutLimits::default();
+        let admission = Arc::new(Admission(std::sync::atomic::AtomicBool::new(false)));
+        let mut engine = StyleEngine::default();
+        engine.set_slot_projection_admission(Some(admission.clone()));
+        let first = engine.compute_at(&input, &limits, 0.).unwrap();
+        assert_eq!(engine.static_layout_reuse_diagnostic(&input, &limits), Some(true));
+
+        // The scroll extent is an output: it is not part of the reuse key and
+        // a fresh computation does not read it either.
+        let mut fed_back = input.clone();
+        fed_back.scroll.content_width = 4321.;
+        fed_back.scroll.content_height = 98765.;
+        let fresh = StyleEngine::default()
+            .compute_at(&fed_back, &limits, 0.)
+            .unwrap();
+        assert_eq!(fresh, first);
+        assert_eq!(
+            engine.static_layout_reuse_diagnostic(&fed_back, &limits),
+            Some(true)
+        );
+        assert_eq!(
+            engine.static_layout_difference_diagnostic(&fed_back, &limits),
+            None
+        );
+
+        // Rebinding the same receipt keeps the retained layout.
+        engine.set_slot_projection_admission(Some(admission.clone()));
+        assert!(engine.static_layout.is_some());
+        assert!(engine.static_layout_reusable_diagnostic(&fed_back, &limits, 3.));
+        assert_eq!(engine.compute_at(&fed_back, &limits, 3.).unwrap(), first);
+        assert_eq!(engine.instance_style_sample().unwrap().now, 3.);
+
+        // The scroll offset is an input.
+        let mut scrolled = input.clone();
+        scrolled.scroll.y = 3.;
+        assert_eq!(
+            engine.static_layout_reuse_diagnostic(&scrolled, &limits),
+            Some(false)
+        );
+        assert_eq!(
+            engine.static_layout_difference_diagnostic(&scrolled, &limits),
+            Some("scroll")
+        );
+        let mut resized = input.clone();
+        resized.viewport.width += 1.;
+        assert_eq!(
+            engine.static_layout_difference_diagnostic(&resized, &limits),
+            Some("viewport")
+        );
+        assert_eq!(
+            engine.static_layout_difference_diagnostic(
+                &input,
+                &LayoutLimits {
+                    max_nodes: 7,
+                    ..limits.clone()
+                }
+            ),
+            Some("limits")
+        );
+
+        // This input has no shadow tree member, so neither a retained result
+        // nor a full computation consults the receipt, whatever its state.
+        admission.0.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(engine.compute_at(&input, &limits, 4.).unwrap(), first);
+        assert_eq!(
+            StyleEngine::default()
+                .compute_at(&input, &limits, 4.)
+                .unwrap(),
+            first
+        );
+        admission.0.store(false, std::sync::atomic::Ordering::Release);
+
+        // Any other receipt transition discards the retained layout.
+        assert!(engine.static_layout.is_some());
+        let other = Arc::new(Admission(std::sync::atomic::AtomicBool::new(false)));
+        engine.set_slot_projection_admission(Some(other));
+        assert!(engine.static_layout.is_none());
+        assert_eq!(engine.compute_at(&input, &limits, 5.).unwrap(), first);
+        assert!(engine.static_layout.is_some());
+        engine.set_slot_projection_admission(None);
+        assert!(engine.static_layout.is_none());
+        assert_eq!(engine.compute_at(&input, &limits, 6.).unwrap(), first);
+        engine.set_slot_projection_admission(None);
+        assert!(engine.static_layout.is_some());
+        engine.discard_static_layout();
         assert!(engine.static_layout.is_none());
     }
 
