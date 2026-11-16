@@ -16,6 +16,75 @@ pub(super) struct State {
     display_list: Option<oryn_render_core::DisplayList>,
     pending_paint: Option<(crate::executable::CaptureDocumentIdentity, bool)>,
 }
+/// Diagnostic only: [nodes, text fragments, text bytes, clusters, glyphs,
+/// frames] of a scene including its nested frame scenes.
+fn scene_diagnostic_sizes(scene: &PaintSnapshot, totals: &mut [usize; 6]) {
+    totals[0] += scene.nodes.len();
+    for node in &scene.nodes {
+        for fragment in &node.text {
+            totals[1] += 1;
+            totals[2] += fragment.text.len();
+            totals[3] += fragment.clusters.len();
+            totals[4] += fragment
+                .glyph_runs
+                .iter()
+                .map(|run| run.glyphs.len())
+                .sum::<usize>();
+        }
+    }
+    totals[5] += scene.frames.len();
+    for frame in &scene.frames {
+        scene_diagnostic_sizes(&frame.snapshot, totals);
+    }
+}
+
+/// Diagnostic only: one written-through memory point describing a presented
+/// scene with enough text to matter. `sampled` occurrences repeat at every
+/// rendering opportunity, so only the first eight and then every 32nd are
+/// reported. Nothing reads these values back.
+pub(super) fn presentation_memory_point(
+    moment: &'static str,
+    scene: &PaintSnapshot,
+    display_commands: Option<usize>,
+    stamp_unchanged: Option<bool>,
+    sampled: bool,
+) {
+    static SAMPLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !crate::native_timing::enabled() {
+        return;
+    }
+    let mut totals = [0usize; 6];
+    scene_diagnostic_sizes(scene, &mut totals);
+    if totals[2] < crate::executable::LAYOUT_DIAGNOSTIC_TEXT_BYTES {
+        return;
+    }
+    let occurrence = if sampled {
+        let occurrence = SAMPLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if occurrence >= 8 && occurrence % 32 != 0 {
+            return;
+        }
+        Some(occurrence)
+    } else {
+        None
+    };
+    crate::native_timing::memory_point(
+        "presentation_memory",
+        serde_json::json!({
+            "moment": moment,
+            "scene_nodes": totals[0],
+            "scene_text_fragments": totals[1],
+            "scene_text_bytes": totals[2],
+            "scene_text_clusters": totals[3],
+            "scene_glyphs": totals[4],
+            "scene_frames": totals[5],
+            "scene_images": scene.images.len(),
+            "display_list_commands": display_commands,
+            "stamp_unchanged": stamp_unchanged,
+            "sampled_occurrence": occurrence,
+        }),
+    );
+}
+
 impl PageState {
     pub(super) fn publish_native_rendering_opportunity(&mut self) -> Result<(), RuntimeError> {
         if self.presentation.building || self.terminal_close_requested() {
@@ -187,6 +256,13 @@ impl PageState {
             return Ok(());
         }
         if self.presentation.scene.as_ref() == Some(&plan.snapshot) {
+            presentation_memory_point(
+                "scene_unchanged",
+                &plan.snapshot,
+                None,
+                Some(self.presentation.stamp == Some(stamp)),
+                true,
+            );
             return self.commit_presented_paints();
         }
         // Compile the native scene through the shared renderer before it is
@@ -218,6 +294,13 @@ impl PageState {
             },
         )
         .map_err(|error| RuntimeError::PaintUnavailable(error.to_string()))?;
+        presentation_memory_point(
+            "scene_stored",
+            &plan.snapshot,
+            Some(display_list.commands.len()),
+            Some(self.presentation.stamp == Some(stamp)),
+            false,
+        );
         self.presentation.stamp = Some(stamp);
         self.presentation.scene = Some(plan.snapshot);
         self.presentation.display_list = Some(display_list);

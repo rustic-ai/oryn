@@ -4380,9 +4380,7 @@ mod raw_v8 {
             return;
         }
         let heap = isolate.get_heap_statistics();
-        crate::native_timing::point(
-            phase,
-            serde_json::json!({
+        let mut identity = serde_json::json!({
                 "realm_id": realm.0,
                 "v8_used_heap_bytes": heap.used_heap_size(),
                 "v8_total_heap_bytes": heap.total_heap_size(),
@@ -4391,8 +4389,11 @@ mod raw_v8 {
                 "v8_native_contexts": heap.number_of_native_contexts(),
                 "v8_detached_contexts": heap.number_of_detached_contexts(),
                 "process_peak_resident_bytes": process_peak_resident_bytes(),
-            }),
-        );
+            });
+        // Diagnostic only: current resident size, footprint and allocator
+        // counters next to the peak, so retention can be told from a peak.
+        crate::native_timing::add_process_memory(&mut identity);
+        crate::native_timing::point(phase, identity);
     }
 
     /// The shared realm factory works inside a running native callback. No
@@ -4727,6 +4728,7 @@ mod raw_v8 {
                 |mut snapshot| {
                     snapshot["process_peak_resident_bytes"] =
                         serde_json::json!(process_peak_resident_bytes());
+                    crate::native_timing::add_process_memory(&mut snapshot);
                     crate::native_timing::point("native_memory_snapshot", snapshot)
                 },
             )));

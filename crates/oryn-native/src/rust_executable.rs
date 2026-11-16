@@ -846,6 +846,172 @@ pub(crate) fn initial_layout_provider(
     })
 }
 
+/// Diagnostic-only description of one style computation. It exists only while
+/// native timing is enabled, reads the input and output through shared
+/// references, and never influences the computation it describes.
+struct LayoutPassDiagnostic {
+    pass: u64,
+    started: std::time::Instant,
+    large: bool,
+    input_nodes: usize,
+    input_node_text_bytes: usize,
+    input_content_text_bytes: usize,
+    input_rendered_tree_text_bytes: usize,
+    input_stylesheet_bytes: usize,
+    slot_before_admission: Option<bool>,
+    slot_at_compute: Option<bool>,
+}
+
+const LAYOUT_PASS_DIAGNOSTIC_SLOW_NS: u64 = 20_000_000;
+static LAYOUT_PASS_DIAGNOSTIC_PASSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAYOUT_PASS_DIAGNOSTIC_UNREPORTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn layout_content_text_bytes(content: &[oryn_layout::LayoutContent]) -> usize {
+    content
+        .iter()
+        .map(|entry| match entry {
+            oryn_layout::LayoutContent::Text { text, .. }
+            | oryn_layout::LayoutContent::StyledText { text, .. } => text.len(),
+            oryn_layout::LayoutContent::Element(_) => 0,
+        })
+        .sum()
+}
+
+/// Diagnostic only: UTF-8 text bytes of a layout input as (node text, ordered
+/// node content, rendered tree). The three views can describe the same text.
+pub(crate) fn layout_input_text_bytes(input: &oryn_layout::LayoutInput) -> (usize, usize, usize) {
+    let node_text = input.nodes.iter().map(|node| node.text.len()).sum::<usize>();
+    let content = input
+        .nodes
+        .iter()
+        .filter_map(|node| node.content.as_deref())
+        .map(layout_content_text_bytes)
+        .sum::<usize>();
+    let rendered_tree = input
+        .rendered_tree
+        .iter()
+        .flat_map(|tree| tree.values())
+        .map(|content| layout_content_text_bytes(content))
+        .sum::<usize>();
+    (node_text, content, rendered_tree)
+}
+
+/// Passes below this much input text are reported only when they are slow.
+pub(crate) const LAYOUT_DIAGNOSTIC_TEXT_BYTES: usize = 16 * 1024;
+
+fn layout_slot_label(slot: Option<bool>) -> &'static str {
+    match slot {
+        None => "empty",
+        Some(true) => "equal",
+        Some(false) => "different",
+    }
+}
+
+impl LayoutPassDiagnostic {
+    fn begin(input: &oryn_layout::LayoutInput) -> Option<Self> {
+        if !crate::native_timing::enabled() {
+            return None;
+        }
+        let (input_node_text_bytes, input_content_text_bytes, input_rendered_tree_text_bytes) =
+            layout_input_text_bytes(input);
+        let large = input_node_text_bytes
+            .max(input_content_text_bytes)
+            .max(input_rendered_tree_text_bytes)
+            >= LAYOUT_DIAGNOSTIC_TEXT_BYTES;
+        Some(Self {
+            pass: LAYOUT_PASS_DIAGNOSTIC_PASSES
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started: std::time::Instant::now(),
+            large,
+            input_nodes: input.nodes.len(),
+            input_node_text_bytes,
+            input_content_text_bytes,
+            input_rendered_tree_text_bytes,
+            input_stylesheet_bytes: input.stylesheets.iter().map(String::len).sum::<usize>(),
+            slot_before_admission: None,
+            slot_at_compute: None,
+        })
+    }
+
+    fn identity(&self, moment: &'static str) -> serde_json::Value {
+        let outcome = if self.slot_at_compute == Some(true) {
+            "hit"
+        } else {
+            "miss"
+        };
+        serde_json::json!({
+            "moment": moment,
+            "layout_pass": self.pass,
+            "input_nodes": self.input_nodes,
+            "input_node_text_bytes": self.input_node_text_bytes,
+            "input_content_text_bytes": self.input_content_text_bytes,
+            "input_rendered_tree_text_bytes": self.input_rendered_tree_text_bytes,
+            "input_stylesheet_bytes": self.input_stylesheet_bytes,
+            "static_layout_before_admission": layout_slot_label(self.slot_before_admission),
+            "static_layout_at_compute": layout_slot_label(self.slot_at_compute),
+            "static_layout_outcome": outcome,
+        })
+    }
+
+    fn before_compute(&mut self) {
+        self.started = std::time::Instant::now();
+        if self.large {
+            crate::native_timing::memory_point(
+                "layout_pass_memory",
+                self.identity("before_compute"),
+            );
+        }
+    }
+
+    fn after_compute(&self, output: Option<&oryn_layout::LayoutOutput>) {
+        let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if !self.large && elapsed_ns < LAYOUT_PASS_DIAGNOSTIC_SLOW_NS {
+            LAYOUT_PASS_DIAGNOSTIC_UNREPORTED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let mut identity = self.identity("after_compute");
+        identity["compute_elapsed_ns"] = serde_json::json!(elapsed_ns);
+        identity["compute_succeeded"] = serde_json::json!(output.is_some());
+        identity["unreported_small_passes"] = serde_json::json!(
+            LAYOUT_PASS_DIAGNOSTIC_UNREPORTED.swap(0, std::sync::atomic::Ordering::Relaxed)
+        );
+        if let Some(output) = output {
+            let fragments = || output.text_fragments.values().flatten();
+            identity["output_text_cluster_nodes"] = serde_json::json!(output.text_clusters.len());
+            identity["output_text_clusters"] =
+                serde_json::json!(output.text_clusters.values().map(Vec::len).sum::<usize>());
+            identity["output_text_fragment_nodes"] =
+                serde_json::json!(output.text_fragments.len());
+            identity["output_text_fragments"] = serde_json::json!(fragments().count());
+            identity["output_text_fragment_text_bytes"] =
+                serde_json::json!(fragments().map(|fragment| fragment.text.len()).sum::<usize>());
+            identity["output_text_fragment_clusters"] = serde_json::json!(
+                fragments().map(|fragment| fragment.clusters.len()).sum::<usize>()
+            );
+            identity["output_glyph_runs"] = serde_json::json!(
+                fragments().map(|fragment| fragment.glyph_runs.len()).sum::<usize>()
+            );
+            identity["output_glyphs"] = serde_json::json!(
+                fragments()
+                    .flat_map(|fragment| fragment.glyph_runs.iter())
+                    .map(|run| run.glyphs.len())
+                    .sum::<usize>()
+            );
+            identity["output_resolved_text_bytes"] = serde_json::json!(
+                output.resolved_text.iter().map(|run| run.text.len()).sum::<usize>()
+            );
+            identity["output_caret_stops"] = serde_json::json!(output.caret_stops.len());
+            identity["output_geometry_nodes"] = serde_json::json!(output.geometry.len());
+            identity["output_computed_style_nodes"] =
+                serde_json::json!(output.computed_styles.len());
+        }
+        crate::native_timing::memory_point("layout_pass_memory", identity);
+    }
+}
+
 impl LiveLayoutProvider {
     fn sample_layout_with_style(
         &self,
@@ -858,6 +1024,7 @@ impl LiveLayoutProvider {
         ),
         oryn_layout::LayoutError,
     > {
+        let _label = crate::native_timing::label("deep.forced_layout_flush");
         self.sample_layout_with_style_controlled(input, limits, None)
     }
 
@@ -912,6 +1079,7 @@ impl LiveLayoutProvider {
             }
         }
         let _profile = crate::native_timing::stage("deep.live_style_compute");
+        let mut pass_diagnostic = LayoutPassDiagnostic::begin(input);
         let mut engine = self.style_engine.borrow_mut();
         // Known iterative slot projection storage uses the same freshly
         // entered owning receipt as native retained allocations. Opaque Stylo
@@ -919,14 +1087,26 @@ impl LiveLayoutProvider {
         let slot_admission = self.shared_retained_admission.try_borrow()
             .map_err(|_| oryn_layout::LayoutError::StyleTraversal("slot admission borrow conflict".into()))?
             .clone();
+        if let Some(diagnostic) = pass_diagnostic.as_mut() {
+            diagnostic.slot_before_admission =
+                engine.static_layout_reuse_diagnostic(input, limits);
+        }
         engine.set_slot_projection_admission(slot_admission);
         let active = engine.has_active_animations();
-        let mut output = engine.compute_at_controlled(
+        if let Some(diagnostic) = pass_diagnostic.as_mut() {
+            diagnostic.slot_at_compute = engine.static_layout_reuse_diagnostic(input, limits);
+            diagnostic.before_compute();
+        }
+        let computed = engine.compute_at_controlled(
             input,
             limits,
             self.animation_time.get() / 1000.,
             cancelled.clone(),
-        )?;
+        );
+        if let Some(diagnostic) = pass_diagnostic.as_ref() {
+            diagnostic.after_compute(computed.as_ref().ok());
+        }
+        let mut output = computed?;
         let sample = engine.instance_style_sample().ok_or_else(|| {
             oryn_layout::LayoutError::StyleTraversal(
                 "successful layout lacks native style sample".into(),
@@ -14728,6 +14908,7 @@ impl RustExecutableDocument {
         let owner = self.page_terminal_control.clone();
         let cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>> = owner
             .map(|owner| Arc::new(move || owner.retired()) as Arc<dyn Fn() -> bool + Send + Sync>);
+        let _label = crate::native_timing::label("deep.compute_native_layout");
         backend.sample_layout_with_style_controlled(input, limits, cancelled)
     }
     pub fn install_layout(

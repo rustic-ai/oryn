@@ -10,6 +10,29 @@ pub struct NativeStyleObservation {
     pub(crate) styles: BTreeMap<SemanticRef, BTreeMap<String, String>>,
 }
 
+/// Diagnostic only: one written-through memory point at a page layout pass
+/// boundary, for documents with enough text to matter. Never read back.
+#[cfg(feature = "v8-host")]
+fn page_layout_memory_point(moment: &'static str, input: &oryn_layout::LayoutInput) {
+    if !crate::native_timing::enabled() {
+        return;
+    }
+    let (node_text, content, rendered_tree) = crate::executable::layout_input_text_bytes(input);
+    if node_text.max(content).max(rendered_tree) < crate::executable::LAYOUT_DIAGNOSTIC_TEXT_BYTES {
+        return;
+    }
+    crate::native_timing::memory_point(
+        "page_layout_memory",
+        serde_json::json!({
+            "moment": moment,
+            "input_nodes": input.nodes.len(),
+            "input_node_text_bytes": node_text,
+            "input_content_text_bytes": content,
+            "input_rendered_tree_text_bytes": rendered_tree,
+        }),
+    );
+}
+
 impl PageState {
     pub(super) fn observation_with_styles(
         &mut self,
@@ -102,6 +125,7 @@ impl PageState {
             .as_ref()
             .map(|executable| {
                 let _timing = crate::native_timing::stage("page.semantic_snapshot");
+                let _label = crate::native_timing::label("page.input.semantic_snapshot");
                 let document = executable.semantic_snapshot();
                 if document.is_ok() {
                     crate::native_timing::count("page.semantic_snapshot", 1);
@@ -117,6 +141,7 @@ impl PageState {
             .ok_or_else(|| RuntimeError::LayoutUnavailable("page has no document".into()))?;
         let mut sampled_scroll = self.scroll_state;
         if let Some(executable) = self.executable.as_ref() {
+            let _label = crate::native_timing::label("page.input.document_scroll_offset");
             let offset = executable
                 .document_scroll_offset()
                 .map_err(map_host_error)?;
@@ -133,6 +158,7 @@ impl PageState {
         );
         input.scrollbar_width = self.config.native_scrollbar_width;
         if let Some(executable) = self.executable.as_mut() {
+            let _label = crate::native_timing::label("page.input.element_scroll_offsets");
             input.element_scrolls = executable
                 .element_scroll_offsets()
                 .map_err(map_host_error)?
@@ -145,6 +171,7 @@ impl PageState {
                 })
                 .collect();
         }
+        let focus_label = crate::native_timing::label("page.input.focus_state");
         input.focused_node = self
             .executable
             .as_ref()
@@ -153,7 +180,9 @@ impl PageState {
             .executable
             .as_ref()
             .is_some_and(|executable| executable.focus_visible());
+        drop(focus_label);
         if let Some(executable) = self.executable.as_ref() {
+            let _label = crate::native_timing::label("page.input.validation_states");
             executable
                 .populate_validation_states(&mut input)
                 .map_err(map_host_error)?;
@@ -193,8 +222,12 @@ impl PageState {
             self.layout_terminal_checkpoint()?;
             return Ok(());
         }
+        // Diagnostic only: process memory at the page pass boundaries. Passes
+        // answered by the retained input above are deliberately not reported.
+        page_layout_memory_point("after_layout_input", &input);
         let computation = checked_layout_computation(|| {
             let _timing = crate::native_timing::stage("page.layout_compute");
+            let _label = crate::native_timing::label("page.layout_compute");
             if let Some(executable) = self.executable.as_mut() {
                 executable.compute_native_layout(&input, &limits)
             } else {
@@ -210,6 +243,7 @@ impl PageState {
         self.layout_terminal_checkpoint()?;
         let (mut output, style_sample) = computation?;
         crate::native_timing::count("page.layout_compute", 1);
+        page_layout_memory_point("after_layout_compute", &input);
         let sampled_animation_revision = self
             .executable
             .as_ref()
@@ -217,6 +251,7 @@ impl PageState {
         if let Some(executable) = self.executable.as_mut() {
             {
                 let _profile = crate::native_timing::stage("deep.install_layout_media");
+                let _label = crate::native_timing::label("page.install_layout_media");
                 executable
                     .install_layout_with_task_checkpoint(&mut output, self.viewport, false)
                     .map_err(map_host_error)?;
@@ -234,6 +269,7 @@ impl PageState {
                     .map_err(map_host_error)?;
             }
         }
+        page_layout_memory_point("after_install_layout_media", &input);
         let mut prepared = self.prepare_executable_semantics()?;
         let owner = self.page_task_terminal_control.clone();
         let mut check = || {

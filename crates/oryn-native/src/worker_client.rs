@@ -2098,6 +2098,65 @@ struct RssMonitor {
     stop: AtomicBool,
 }
 
+/// Diagnostic-only companion of one monitor thread. About once per second,
+/// and only after the worker's or this process's resident size moved by a
+/// step, it writes one memory point. It never touches the monitored value,
+/// the limit, or the sampling cadence.
+struct WorkerRssDiagnostic {
+    worker_pid: u32,
+    samples: u32,
+    interval_max: usize,
+    reported_worker: usize,
+    reported_parent: u64,
+}
+
+impl WorkerRssDiagnostic {
+    const SAMPLES_PER_REPORT: u32 = 100;
+    const STEP_BYTES: usize = 16 * 1024 * 1024;
+
+    fn new(worker_pid: u32, resident: usize) -> Self {
+        Self {
+            worker_pid,
+            samples: 0,
+            interval_max: resident,
+            reported_worker: resident,
+            reported_parent: 0,
+        }
+    }
+
+    fn observe(&mut self, bytes: usize) {
+        if !crate::native_timing::enabled() {
+            return;
+        }
+        self.interval_max = self.interval_max.max(bytes);
+        self.samples += 1;
+        if self.samples < Self::SAMPLES_PER_REPORT {
+            return;
+        }
+        self.samples = 0;
+        let interval_max = self.interval_max;
+        self.interval_max = bytes;
+        let parent = crate::native_timing::process_resident_bytes().unwrap_or(0);
+        if interval_max.abs_diff(self.reported_worker) < Self::STEP_BYTES
+            && bytes.abs_diff(self.reported_worker) < Self::STEP_BYTES
+            && parent.abs_diff(self.reported_parent) < Self::STEP_BYTES as u64
+        {
+            return;
+        }
+        self.reported_worker = bytes;
+        self.reported_parent = parent;
+        crate::native_timing::memory_point(
+            "worker_rss_sample",
+            serde_json::json!({
+                "worker_pid": self.worker_pid,
+                "worker_resident_bytes": bytes,
+                "worker_interval_max_resident_bytes": interval_max,
+                "samples_per_report": Self::SAMPLES_PER_REPORT,
+            }),
+        );
+    }
+}
+
 impl RssMonitor {
     fn start(pid: u32) -> Result<Arc<Self>, RuntimeError> {
         let resident = resident_bytes(pid)?;
@@ -2110,9 +2169,13 @@ impl RssMonitor {
         std::thread::Builder::new()
             .name("oryn-worker-rss-monitor".into())
             .spawn(move || {
+                let mut diagnostic = WorkerRssDiagnostic::new(pid, resident);
                 while !sampler.stop.load(Ordering::Acquire) {
                     match resident_bytes(pid) {
-                        Ok(bytes) => sampler.resident_bytes.store(bytes, Ordering::Release),
+                        Ok(bytes) => {
+                            sampler.resident_bytes.store(bytes, Ordering::Release);
+                            diagnostic.observe(bytes);
+                        }
                         Err(_) => {
                             sampler.failed.store(true, Ordering::Release);
                             break;
@@ -3553,7 +3616,21 @@ impl WorkerProcessSession {
                 "worker RSS measurement failed".into(),
             ));
         }
-        if self.rss_monitor.resident_bytes.load(Ordering::Acquire) > self.limits.worker_rss_bytes {
+        let sampled = self.rss_monitor.resident_bytes.load(Ordering::Acquire);
+        if sampled > self.limits.worker_rss_bytes {
+            if crate::native_timing::enabled() {
+                // Diagnostic only: what the limit saw, before the worker is
+                // gone. `process_*` counters describe this parent process.
+                let worker_pid = self.child.id();
+                let mut identity = serde_json::json!({
+                    "worker_pid": worker_pid,
+                    "sampled_resident_bytes": sampled,
+                    "limit_bytes": self.limits.worker_rss_bytes,
+                    "resampled_resident_bytes": resident_bytes(worker_pid).ok(),
+                });
+                crate::native_timing::add_process_memory(&mut identity);
+                crate::native_timing::point("worker_rss_limit_kill", identity);
+            }
             self.kill();
             return Err(RuntimeError::WorkerLimitExceeded {
                 resource: "RSS".into(),

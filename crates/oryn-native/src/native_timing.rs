@@ -665,6 +665,191 @@ pub fn point(phase: &'static str, identity: Value) {
     }
 }
 
+/// Per-process budget of `memory_point` records inside the global record cap.
+const MAX_MEMORY_POINTS: u64 = 768;
+static MEMORY_POINTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct ProcessMemory {
+    peak_resident: Option<u64>,
+    resident: Option<u64>,
+    virtual_size: Option<u64>,
+    page_faults: Option<u64>,
+    phys_footprint: Option<u64>,
+    lifetime_max_phys_footprint: Option<u64>,
+    malloc_in_use: Option<u64>,
+    malloc_allocated: Option<u64>,
+    malloc_blocks_in_use: Option<u64>,
+}
+
+fn sample_process_memory() -> ProcessMemory {
+    #[allow(unused_mut)]
+    let mut sample = ProcessMemory::default();
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` is a valid, writable rusage for the call.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            // SAFETY: getrusage succeeded and initialized the structure.
+            let peak = unsafe { usage.assume_init() }.ru_maxrss;
+            sample.peak_resident = u64::try_from(peak).ok().map(|peak| {
+                if cfg!(target_os = "macos") {
+                    peak
+                } else {
+                    peak.saturating_mul(1024)
+                }
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getpid has no preconditions.
+        let pid = unsafe { libc::getpid() };
+        let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+        // SAFETY: proc_pidinfo writes at most `size` bytes into this buffer.
+        // This is the calling process and the same flavor family `birth` uses.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                task.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written == size {
+            // SAFETY: the kernel reported the complete structure as written.
+            let task = unsafe { task.assume_init() };
+            sample.resident = Some(task.pti_resident_size);
+            sample.virtual_size = Some(task.pti_virtual_size);
+            sample.page_faults = u64::try_from(task.pti_faults).ok();
+        }
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the buffer is a complete rusage_info_v4 for the V4 flavor.
+        if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) }
+            == 0
+        {
+            // SAFETY: proc_pid_rusage succeeded and initialized the structure.
+            let usage = unsafe { usage.assume_init() };
+            sample.phys_footprint = Some(usage.ri_phys_footprint);
+            sample.lifetime_max_phys_footprint = Some(usage.ri_lifetime_max_phys_footprint);
+        }
+        let mut zones = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
+        // SAFETY: a null zone sums every registered zone into this buffer; the
+        // call only reads allocator bookkeeping of this process (no syscall).
+        unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), zones.as_mut_ptr()) };
+        // SAFETY: zero-initialized above, so every field is a valid integer.
+        let zones = unsafe { zones.assume_init() };
+        sample.malloc_in_use = Some(zones.size_in_use as u64);
+        sample.malloc_allocated = Some(zones.size_allocated as u64);
+        sample.malloc_blocks_in_use = Some(u64::from(zones.blocks_in_use));
+    }
+    sample
+}
+
+/// Add the calling process's memory counters to a diagnostic identity object.
+/// Numbers only; a counter the platform cannot provide is simply absent.
+/// `process_resident_bytes` is the current resident size, the quantity the
+/// parent's worker limit samples; `process_peak_resident_bytes` is the peak.
+/// Diagnostic only: nothing reads these values back.
+pub fn add_process_memory(identity: &mut Value) {
+    let Some(object) = identity.as_object_mut() else {
+        return;
+    };
+    let sample = sample_process_memory();
+    for (name, value) in [
+        ("process_peak_resident_bytes", sample.peak_resident),
+        ("process_resident_bytes", sample.resident),
+        ("process_virtual_bytes", sample.virtual_size),
+        ("process_page_faults", sample.page_faults),
+        ("process_phys_footprint_bytes", sample.phys_footprint),
+        (
+            "process_lifetime_max_phys_footprint_bytes",
+            sample.lifetime_max_phys_footprint,
+        ),
+        ("process_malloc_in_use_bytes", sample.malloc_in_use),
+        ("process_malloc_allocated_bytes", sample.malloc_allocated),
+        ("process_malloc_blocks_in_use", sample.malloc_blocks_in_use),
+    ] {
+        if let Some(value) = value {
+            object.insert(name.into(), json!(value));
+        }
+    }
+}
+
+/// Current resident size of the calling process, when the platform reports it.
+pub fn process_resident_bytes() -> Option<u64> {
+    sample_process_memory().resident
+}
+
+/// One immediately written point carrying the process memory counters, the
+/// active request labels and a per-process index. Like every point it is a
+/// single bounded append at the call, so it survives a later kill of this
+/// process. At most `MAX_MEMORY_POINTS` are attempted per process.
+pub fn memory_point(phase: &'static str, mut identity: Value) {
+    if !enabled() {
+        return;
+    }
+    let index = MEMORY_POINTS.fetch_add(1, Ordering::Relaxed);
+    if index >= MAX_MEMORY_POINTS {
+        return;
+    }
+    let (label, parent_label) = current_labels();
+    if let Some(object) = identity.as_object_mut() {
+        object.insert("memory_point_index".into(), json!(index));
+        object.insert("request_label".into(), json!(label));
+        object.insert("request_parent_label".into(), json!(parent_label));
+    }
+    add_process_memory(&mut identity);
+    emit(encode(phase, "point", None, None, None, identity));
+}
+
+thread_local! {
+    static LABELS: std::cell::Cell<(&'static str, &'static str)> =
+        const { std::cell::Cell::new(("", "")) };
+}
+
+/// A synchronous, thread-bound diagnostic label naming who requested the work
+/// in progress. Only `memory_point` reads it, and only to describe a record:
+/// it uses no operation row and never selects execution.
+#[must_use = "bind the label guard for the labelled call's lifetime"]
+pub struct Label {
+    previous: Option<(&'static str, &'static str)>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Names must be short static labels, never URLs, scripts, or other payloads.
+pub fn label(name: &'static str) -> Label {
+    let previous = if enabled() {
+        LABELS
+            .try_with(|cell| {
+                let previous = cell.get();
+                cell.set((name, previous.0));
+                previous
+            })
+            .ok()
+    } else {
+        None
+    };
+    Label {
+        previous,
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+impl Drop for Label {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = LABELS.try_with(|cell| cell.set(previous));
+        }
+    }
+}
+
+fn current_labels() -> (&'static str, &'static str) {
+    LABELS.try_with(|cell| cell.get()).unwrap_or(("", ""))
+}
+
 /// A diagnostic classification of an already-rendered rejection, not an
 /// inspection of author objects and not evidence of the exception's authority.
 /// Only fixed labels leave this function; messages, stack text and URLs do not.

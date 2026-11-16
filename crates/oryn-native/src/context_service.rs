@@ -4672,6 +4672,12 @@ pub struct ParentContextService {
     socket_owners: Arc<Mutex<BTreeMap<u64, oryn_js::worker_wire::Creator>>>,
     socket_audits: Arc<Mutex<BTreeMap<u64, crate::resource_audit::WebSocketObservation>>>,
     network: Option<SharedNetworkBroker>,
+    /// Sibling of `network` on the same transport, never a child of it.
+    /// Worker agents and service registry work admitted through this page
+    /// are cancelled by the agent registry and the service registry, which
+    /// can outlive this route, so their operations must not be held by the
+    /// scope that `drain_http_cleanup` waits for.
+    agent_network: Option<SharedNetworkBroker>,
     next_http_stream_id: AtomicU64,
     ordinary_keepalive: Arc<ordinary_keepalive::Registry>,
     script_loads: crate::script_load_lease::ScriptLoadRegistry,
@@ -5089,7 +5095,8 @@ impl ParentContextService {
             socket_owners,
             socket_audits,
             socket_lifecycle: socket_lifecycle.clone(),
-            network: network.map(SharedNetworkBroker::new_request_scope),
+            network: network.clone().map(SharedNetworkBroker::new_request_scope),
+            agent_network: network.map(SharedNetworkBroker::new_request_scope),
             next_http_stream_id: AtomicU64::new(1),
             ordinary_keepalive: Default::default(),
             script_loads: Default::default(),
@@ -6256,12 +6263,19 @@ impl ParentContextService {
                 let network = self.network.clone().ok_or_else(|| {
                     RuntimeError::ContextService("worker network broker unavailable".into())
                 })?;
+                let agent_network = self.agent_network.clone().ok_or_else(|| {
+                    RuntimeError::ContextService("worker network broker unavailable".into())
+                })?;
+                // The entry script load is synchronous, observes
+                // `shutting_down` and stays in this page's drained scope.
+                // Everything that survives this request uses the sibling.
                 Ok(ContextServiceResponse::WorkerService {
-                    result: crate::agent_service::window_request(
+                    result: crate::agent_service::window_request_scoped(
                         &context_owner,
                         source_page_id,
                         request,
                         network,
+                        agent_network,
                         &self.shutting_down,
                     ),
                 })

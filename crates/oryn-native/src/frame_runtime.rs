@@ -98,6 +98,16 @@ impl PageState {
                 |frame| {
                     let response = if native_scene {
                         frame.publish_native_rendering_opportunity()?;
+                        // Diagnostic only: size of the child scene copied below.
+                        if let Some(scene) = frame.presentation.scene.as_ref() {
+                            native_presentation::presentation_memory_point(
+                                "child_scene_clone",
+                                scene,
+                                None,
+                                None,
+                                true,
+                            );
+                        }
                         WorkerResponse::PaintSnapshot {
                             snapshot: Box::new(frame.presentation.scene.clone().ok_or_else(
                                 || {

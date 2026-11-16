@@ -985,6 +985,52 @@ mod tests {
             .unwrap();
     }
     #[test]
+    fn sibling_agent_scope_is_not_held_by_the_page_scope_drain() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let transport = SharedNetworkBroker::new(Recording(state.clone()));
+        // A page service keeps two scopes on one transport: the one its route
+        // drain waits for, and the one worker agents derive their scopes from.
+        let page = transport.clone().new_request_scope();
+        let agents = transport.clone().new_request_scope();
+        let agent = agents.clone().new_request_scope();
+        let mut pending = agent.start_operation(request(5)).unwrap();
+        assert!(matches!(
+            next(&mut pending),
+            Some(NetworkEvent::Headers { request_id: 5, .. })
+        ));
+        // Only the agent can cancel this operation, so the page must not wait.
+        page.drain_owned_operations(Duration::ZERO).unwrap();
+        assert_eq!(page.owned_operation_activity().0, 0);
+        assert!(agent.drain_owned_operations(Duration::ZERO).is_err());
+        assert!(agents.drain_owned_operations(Duration::ZERO).is_err());
+        // A child of the page scope is held by the page until its owner cancels.
+        let child = page.clone().new_request_scope();
+        let mut held = child.start_operation(request(5)).unwrap();
+        assert!(matches!(
+            next(&mut held),
+            Some(NetworkEvent::Headers { request_id: 5, .. })
+        ));
+        assert!(page.drain_owned_operations(Duration::ZERO).is_err());
+        child.cancel_operation(5).unwrap();
+        assert!(next(&mut held).is_none());
+        page.drain_owned_operations(Duration::from_secs(2)).unwrap();
+        // Draining the page neither cancelled nor released the agent operation.
+        assert!(agent.drain_owned_operations(Duration::ZERO).is_err());
+        agent.cancel_operation(5).unwrap();
+        assert!(next(&mut pending).is_none());
+        agents
+            .drain_owned_operations(Duration::from_secs(2))
+            .unwrap();
+        transport
+            .drain_owned_operations(Duration::from_secs(2))
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.started.len(), 2);
+        for id in &state.started {
+            assert!(state.cancelled.contains(id));
+        }
+    }
+    #[test]
     fn failed_cancel_preserves_native_identity_for_acknowledged_retry() {
         let state = Arc::new(Mutex::new(State {
             fail_cancel: true,

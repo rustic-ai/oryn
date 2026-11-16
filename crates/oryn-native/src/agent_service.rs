@@ -32,6 +32,11 @@ pub(crate) struct NativeAgentBackend {
     context: WeakBrowserContext,
     bootstrap: AgentBootstrap,
     network: SharedNetworkBroker,
+    /// The broker this agent's own scope was derived from. Agents created by
+    /// this agent, and service registry work it requests, derive from it too,
+    /// so they are siblings of `network` and never operations this agent's
+    /// retirement drain has to wait for without being able to cancel them.
+    agent_base: SharedNetworkBroker,
     retired: AtomicBool,
     platform: AgentPlatformService,
     worklet_credentials: std::sync::Mutex<std::collections::BTreeMap<String, WorkerCredentials>>,
@@ -42,6 +47,7 @@ impl NativeAgentBackend {
         bootstrap: AgentBootstrap,
         network: SharedNetworkBroker,
     ) -> Self {
+        let agent_base = network.clone();
         let network = network.new_request_scope();
         let driver = Arc::new(crate::agent_io::AgentIo::new(
             context.downgrade(),
@@ -56,6 +62,7 @@ impl NativeAgentBackend {
             context: context.downgrade(),
             bootstrap,
             network,
+            agent_base,
             retired: AtomicBool::new(false),
             platform: AgentPlatformService::new(driver),
         }
@@ -158,7 +165,7 @@ impl WorkerTransport for NativeAgentBackend {
                 &context,
                 AgentOwner::Agent(self.bootstrap.id),
                 request,
-                self.network.clone(),
+                self.agent_base.clone(),
             )
             .map(AgentServiceResponse::Service),
             request @ (AgentServiceRequest::BlobRegister { .. }
@@ -175,6 +182,7 @@ impl WorkerTransport for NativeAgentBackend {
                     AgentOwner::Agent(self.bootstrap.id),
                     creation,
                     self.network.clone(),
+                    self.agent_base.clone(),
                     &self.retired,
                 )
                 .map(AgentServiceResponse::Connected)
@@ -492,11 +500,32 @@ impl WorkerTransport for NativeAgentBackend {
     }
 }
 
+/// Single-scope form: agents derive from `network` itself. Production Window
+/// routes use `window_request_scoped` so that agents are not children of the
+/// page scope.
+#[cfg(all(test, feature = "v8-host"))]
 pub(crate) fn window_request(
     context: &BrowserContext,
     page: PageId,
     request: AgentServiceRequest,
     network: SharedNetworkBroker,
+    cancel: &AtomicBool,
+) -> Result<AgentServiceResponse, WorkerError> {
+    window_request_scoped(context, page, request, network.clone(), network, cancel)
+}
+
+/// `network` is the page scope: it only carries the synchronous entry script
+/// load, which observes `cancel` and ends before this call returns.
+/// `agent_network` is the broker every agent created here, and every service
+/// registry job started here, derives its own scope from. It must not be a
+/// descendant of `network`: those operations are cancelled by the agent
+/// registry or the service registry, not by the page route.
+pub(crate) fn window_request_scoped(
+    context: &BrowserContext,
+    page: PageId,
+    request: AgentServiceRequest,
+    network: SharedNetworkBroker,
+    agent_network: SharedNetworkBroker,
     cancel: &AtomicBool,
 ) -> Result<AgentServiceResponse, WorkerError> {
     match request {
@@ -520,7 +549,7 @@ pub(crate) fn window_request(
                 epoch: 0,
             },
             request,
-            network,
+            agent_network,
         )
         .map(AgentServiceResponse::Service),
         request @ (AgentServiceRequest::BlobRegister { .. }
@@ -550,7 +579,8 @@ pub(crate) fn window_request(
             let (owner, _, _) = context
                 .window_worker_creator(page, target, *document_generation, *stream_epoch)
                 .map_err(error)?;
-            create(context, owner, creation, network, cancel).map(AgentServiceResponse::Connected)
+            create(context, owner, creation, network, agent_network, cancel)
+                .map(AgentServiceResponse::Connected)
         }
         AgentServiceRequest::Message(request) => {
             if request.requires_window_document_scope() {
@@ -868,11 +898,14 @@ fn client_request(
         _ => Err(error("invalid worker client operation")),
     })
 }
+/// `network` carries only the synchronous entry script load, which observes
+/// `cancel`. The created agent derives its scope from `agent_network`.
 fn create(
     context: &BrowserContext,
     owner: AgentOwner,
     creation: AgentCreation,
     network: SharedNetworkBroker,
+    agent_network: SharedNetworkBroker,
     cancel: &AtomicBool,
 ) -> Result<AgentConnection, WorkerError> {
     if creation.kind == AgentKind::Service {
@@ -1134,7 +1167,7 @@ fn create(
             let backend: Arc<dyn WorkerTransport> = Arc::new(NativeAgentBackend::new(
                 &factory_context,
                 bootstrap.clone(),
-                network,
+                agent_network,
             ));
             let result =
                 (|| -> Result<Box<dyn crate::agent_registry::AgentProcess>, WorkerError> {

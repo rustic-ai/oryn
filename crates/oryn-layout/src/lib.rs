@@ -768,6 +768,19 @@ pub fn resolve_legacy_font_at_controlled(
     pub fn has_active_animations(&self) -> bool {
         self.continuity.active
     }
+    /// Diagnostic only, read-only: the state of the single reusable static
+    /// layout for this request. `None` means the slot is empty; `Some(true)`
+    /// means `compute_at_controlled` would return the retained result for this
+    /// exact input and limits; `Some(false)` means it holds another layout.
+    pub fn static_layout_reuse_diagnostic(
+        &self,
+        input: &LayoutInput,
+        limits: &LayoutLimits,
+    ) -> Option<bool> {
+        self.static_layout
+            .as_ref()
+            .map(|(previous, previous_limits, _)| previous == input && previous_limits == limits)
+    }
     /// Sample against the embedding document's monotonic timeline, in seconds.
     pub fn compute_at(
         &mut self,
