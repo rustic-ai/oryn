@@ -319,6 +319,263 @@ pub(super) fn set_handler_value(
         throw_binding_error(scope, &error);
     }
 }
+
+/// Own string keys an initial about:blank Window had when its creation
+/// finished. Own data properties added afterwards are author expandos.
+struct InitialWindowBaseline(BTreeSet<String>);
+
+struct CarriedListener {
+    event_type: String,
+    global_handler: bool,
+    callback: v8::Global<v8::Value>,
+    capture: bool,
+    once: bool,
+    passive: bool,
+    signal: Option<ForeignSignalLink>,
+}
+
+/// Author-visible state of an initial about:blank Window which HTML keeps when
+/// the first same-origin Document reuses that Window: its event listeners,
+/// event handler attributes and expando data properties. The top-level
+/// navigation path installs a new global behind the same WindowProxy, so the
+/// host carries this state across instead. Callbacks are held strongly only
+/// between capture and adoption.
+pub struct InitialWindowState {
+    listeners: Vec<CarriedListener>,
+    properties: Vec<(
+        v8::Global<v8::Name>,
+        v8::Global<v8::Value>,
+        v8::PropertyAttribute,
+    )>,
+}
+
+impl InitialWindowState {
+    pub fn listener_count(&self) -> usize {
+        self.listeners.len()
+    }
+    pub fn property_count(&self) -> usize {
+        self.properties.len()
+    }
+}
+
+const INITIAL_WINDOW_PROPERTY_LIMIT: usize = 4096;
+
+fn own_string_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+) -> Vec<v8::Local<'s, v8::Name>> {
+    let Some(names) = global.get_own_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::SkipIndices,
+            key_conversion: v8::KeyConversionMode::KeepNumbers,
+        },
+    ) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for index in 0..names.length() {
+        if let Some(name) = names.get_index(scope, index)
+            && let Ok(name) = v8::Local::<v8::Name>::try_from(name)
+        {
+            keys.push(name);
+        }
+    }
+    keys
+}
+
+impl V8BindingState {
+    /// Record the own keys of a freshly created initial about:blank Window.
+    /// The caller has entered this Window's context. Without this record no
+    /// expando is ever carried to a successor.
+    pub fn mark_initial_window_baseline(&self, scope: &mut v8::PinScope) {
+        let Some(global) = self.global_object.to_local(scope) else {
+            return;
+        };
+        let mut keys = BTreeSet::new();
+        for name in own_string_keys(scope, global) {
+            keys.insert(name.to_rust_string_lossy(scope));
+        }
+        scope
+            .get_current_context()
+            .set_slot(Rc::new(InitialWindowBaseline(keys)));
+    }
+
+    /// Snapshot what a same-origin first Document keeps from this initial
+    /// about:blank Window. The caller has verified the HTML reuse condition,
+    /// has entered this Window's context, and has not yet detached its
+    /// WindowProxy. This Window keeps its own registrations, so a failed
+    /// commit can restore it unchanged. No author code runs here.
+    pub fn capture_initial_window_state(&self, scope: &mut v8::PinScope) -> InitialWindowState {
+        let mut carried = InitialWindowState {
+            listeners: Vec::new(),
+            properties: Vec::new(),
+        };
+        if self.execution_retired() || self.binding_global == BindingGlobal::Worker {
+            return carried;
+        }
+        let mut entries = Vec::new();
+        {
+            let sources = self.global_handler_sources.borrow();
+            let listeners = self.platform_listeners.borrow();
+            for ((target, event_type), list) in listeners.iter() {
+                if *target != GLOBAL_TARGET {
+                    continue;
+                }
+                for entry in list {
+                    // An uncompiled content attribute handler belongs to the
+                    // old Document's body element; its placeholder is not a
+                    // callback.
+                    if entry.global_handler && sources.contains_key(event_type) {
+                        continue;
+                    }
+                    entries.push((event_type.clone(), entry.clone()));
+                }
+            }
+        }
+        entries.sort_by_key(|(_, entry)| entry.registration_id);
+        for (event_type, entry) in entries {
+            let Some(callback) = entry.callback.local(scope) else {
+                continue;
+            };
+            carried.listeners.push(CarriedListener {
+                event_type,
+                global_handler: entry.global_handler,
+                callback: v8::Global::new(scope, callback),
+                capture: entry.capture,
+                once: entry.once,
+                passive: entry.passive,
+                signal: entry.signal,
+            });
+        }
+        let Some(baseline) = scope
+            .get_current_context()
+            .get_slot::<InitialWindowBaseline>()
+        else {
+            return carried;
+        };
+        let Some(global) = self.global_object.to_local(scope) else {
+            return carried;
+        };
+        let names = own_string_keys(scope, global);
+        v8::tc_scope!(let tc, scope);
+        let Some(value_key) = v8::String::new(tc, "value") else {
+            return carried;
+        };
+        for name in names {
+            if carried.properties.len() >= INITIAL_WINDOW_PROPERTY_LIMIT {
+                break;
+            }
+            let text = name.to_rust_string_lossy(tc);
+            if text.starts_with("__oryn") || baseline.0.contains(&text) {
+                continue;
+            }
+            // Accessors, including every WebIDL attribute and event handler
+            // attribute, are reinstalled by the successor's own bindings.
+            let Some(descriptor) = global
+                .get_own_property_descriptor(tc, name)
+                .and_then(|descriptor| v8::Local::<v8::Object>::try_from(descriptor).ok())
+            else {
+                continue;
+            };
+            if descriptor.has_own_property(tc, value_key.into()) != Some(true) {
+                continue;
+            }
+            let Some(value) = descriptor.get(tc, value_key.into()) else {
+                continue;
+            };
+            let Some(attributes) = global.get_property_attributes(tc, name.into()) else {
+                continue;
+            };
+            carried.properties.push((
+                v8::Global::new(tc, name),
+                v8::Global::new(tc, value),
+                attributes,
+            ));
+        }
+        if tc.has_caught() && !tc.is_execution_terminating() {
+            tc.reset();
+        }
+        carried
+    }
+
+    /// Install captured initial Window state on this successor Window before
+    /// any of its author code runs. The caller has entered this Window's
+    /// context. Carried listeners precede registrations the successor already
+    /// has; a property the successor already owns is never replaced. Returns
+    /// the numbers of listeners and properties installed.
+    pub fn adopt_initial_window_state(
+        &self,
+        scope: &mut v8::PinScope,
+        carried: InitialWindowState,
+    ) -> Result<(usize, usize), V8BindingError> {
+        if self.execution_retired() || self.binding_global == BindingGlobal::Worker {
+            return Ok((0, 0));
+        }
+        let InitialWindowState {
+            listeners,
+            properties,
+        } = carried;
+        let mut adopted: BTreeMap<String, Vec<PlatformEventListener>> = BTreeMap::new();
+        for listener in listeners {
+            let callback = v8::Local::new(scope, &listener.callback);
+            let registration_id = self.next_event_listener_id.get();
+            self.next_event_listener_id.set(
+                registration_id
+                    .checked_add(1)
+                    .ok_or(V8BindingError::Allocation("listener identity"))?,
+            );
+            adopted
+                .entry(listener.event_type)
+                .or_default()
+                .push(PlatformEventListener {
+                    registration_id,
+                    global_handler: listener.global_handler,
+                    callback: platform_listener_graph::Callback::new(scope, callback),
+                    capture: listener.capture,
+                    once: listener.once,
+                    passive: listener.passive,
+                    signal: listener.signal,
+                });
+        }
+        let mut listener_count = 0;
+        {
+            let mut registered = self.platform_listeners.borrow_mut();
+            for (event_type, mut entries) in adopted {
+                let list = registered.entry((GLOBAL_TARGET, event_type)).or_default();
+                if list.iter().any(|entry| entry.global_handler) {
+                    entries.retain(|entry| !entry.global_handler);
+                }
+                listener_count += entries.len();
+                entries.append(list);
+                *list = entries;
+            }
+        }
+        // The successor global now traces the carried callbacks.
+        platform_listener_graph::refresh(scope, self, GLOBAL_TARGET)?;
+        let mut property_count = 0;
+        if let Some(global) = self.global_object.to_local(scope) {
+            v8::tc_scope!(let tc, scope);
+            for (name, value, attributes) in properties {
+                let name = v8::Local::new(tc, &name);
+                if global.has_own_property(tc, name) != Some(false) {
+                    continue;
+                }
+                let value = v8::Local::new(tc, &value);
+                if global.define_own_property(tc, name, value, attributes) == Some(true) {
+                    property_count += 1;
+                }
+            }
+            if tc.has_caught() && !tc.is_execution_terminating() {
+                tc.reset();
+            }
+        }
+        Ok((listener_count, property_count))
+    }
+}
+
 pub(super) fn dispatch<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &Rc<V8BindingState>,
@@ -879,6 +1136,96 @@ mod listener_termination_tests {
             assert!(!scope.is_execution_terminating());
         }
         assert!(super::super::test_eval::eval(scope, "errors===3&&calls===3").is_true());
+    }
+
+    #[test]
+    fn initial_window_state_carries_listeners_handlers_and_expandos_to_a_successor() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let carried = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ));
+            let state = install_generated_bindings(scope, first, dom, RealmId(0), 1).unwrap();
+            super::super::test_eval::eval(scope, "globalThis.createdWithWindow=1");
+            state.mark_initial_window_baseline(scope);
+            super::super::test_eval::eval(
+                scope,
+                "globalThis.trace=[];onload=()=>trace.push('handler');\
+                 addEventListener('load',()=>trace.push('listener'));\
+                 addEventListener('load',()=>trace.push('once'),{once:true});\
+                 globalThis.expando={kept:true};globalThis.shared='initial';\
+                 globalThis.__oryn_private=1",
+            );
+            let carried = state.capture_initial_window_state(scope);
+            // The initial Window keeps its registrations for a failed commit.
+            super::super::test_eval::eval(scope, "dispatchEvent(new Event('load'))");
+            assert!(
+                super::super::test_eval::eval(scope, "trace.join()==='handler,listener,once'")
+                    .is_true()
+            );
+            carried
+        };
+        assert_eq!(carried.listener_count(), 3);
+        // trace, expando and shared; not the baseline or private keys.
+        assert_eq!(carried.property_count(), 3);
+        let scope = &mut v8::ContextScope::new(scope, second);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, second, dom, RealmId(1), 1).unwrap();
+        super::super::test_eval::eval(
+            scope,
+            "globalThis.shared='successor';addEventListener('load',()=>trace.push('own'))",
+        );
+        assert_eq!(
+            state.adopt_initial_window_state(scope, carried).unwrap(),
+            (3, 2)
+        );
+        super::super::test_eval::eval(
+            scope,
+            "trace.length=0;dispatchEvent(new Event('load'));dispatchEvent(new Event('load'))",
+        );
+        assert!(
+            super::super::test_eval::eval(
+                scope,
+                "trace.join()==='handler,listener,once,own,handler,listener,own'\
+                 &&expando.kept===true&&shared==='successor'\
+                 &&typeof createdWithWindow==='undefined'\
+                 &&typeof __oryn_private==='undefined'&&typeof onload==='function'"
+            )
+            .is_true()
+        );
+    }
+
+    #[test]
+    fn initial_window_state_without_a_baseline_carries_listeners_only() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        super::super::test_eval::eval(
+            scope,
+            "globalThis.expando=1;addEventListener('load',()=>{})",
+        );
+        let carried = state.capture_initial_window_state(scope);
+        assert_eq!(carried.listener_count(), 1);
+        assert_eq!(carried.property_count(), 0);
     }
 
     #[test]

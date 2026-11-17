@@ -799,6 +799,9 @@ pub fn build_display_list(
                                 node.style.get("image-rendering"),
                             ),
                         }),
+                        // The element is in the broken state and paints
+                        // nothing; that is its complete rendering.
+                        Err(_) if response_is_not_an_image(image) => {}
                         Err(error) => diagnostics.push(error.to_string()),
                     },
                     None => diagnostics.push(format!(
@@ -836,7 +839,14 @@ pub fn build_display_list(
             .map(|p| &p.text)
             .unwrap_or(&node.text)
         {
+            // A fragment of only spaces, tabs and line terminators (an empty
+            // line, collapsed white space between boxes) puts no ink on the
+            // page with any font, so no font is substituted for it.
             if fragment.glyph_runs.is_empty()
+                && fragment
+                    .text
+                    .chars()
+                    .any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r'))
                 && !fragment
                     .font_family
                     .to_ascii_lowercase()
@@ -1158,6 +1168,14 @@ fn composite_layer(pixels: &mut [u8], layer: &[u8], opacity: f64) {
             with_opacity([rgba[0], rgba[1], rgba[2], rgba[3]], opacity),
         );
     }
+}
+
+/// A response whose supplied type is not an image type and whose bytes carry no
+/// image signature is not an image for any decoder (image sniffing never
+/// promotes it). Unknown `image/*` types and undecodable images of a known
+/// format stay diagnostics: those may be formats this renderer lacks.
+fn response_is_not_an_image(image: &oryn_common::v4::PaintImageResource) -> bool {
+    !image.media_type.starts_with("image/") && image::guess_format(&image.bytes).is_err()
 }
 
 fn decode_image(image: &oryn_common::v4::PaintImageResource) -> Result<DynamicImage, RenderError> {
@@ -2656,6 +2674,103 @@ mod tests {
                 .any(|command| matches!(command, PaintCommand::Text { .. }))
         );
         assert!(render_png(&snapshot, RenderOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn a_response_that_is_not_an_image_paints_nothing_without_a_diagnostic() {
+        let rect = CssRect {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        for (media_type, bytes, diagnostic) in [
+            ("application/dash+xml", &b"<svg/>"[..], false),
+            (
+                "application/octet-stream",
+                &b"<!DOCTYPE html><svg/>"[..],
+                false,
+            ),
+            // A known image type that cannot be decoded may be a renderer gap.
+            ("image/png", &b"not a png"[..], true),
+            ("image/x-future-format", &b"unknown signature"[..], true),
+        ] {
+            let mut snapshot = empty_snapshot();
+            snapshot.images.push(PaintImageResource {
+                svg_document_snapshot: false,
+                svg_instances: Vec::new(),
+                content_type: None,
+                url_aliases: Vec::new(),
+                url: "fixture://resource".into(),
+                media_type: media_type.into(),
+                bytes: bytes.to_vec(),
+            });
+            let mut node = paint_node(1, None, "img", rect);
+            node.image_resource = Some(0);
+            snapshot.nodes.push(node);
+            let scene = build_display_list(&snapshot, RenderOptions::default()).unwrap();
+            assert_eq!(
+                scene
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.contains("could not be decoded")),
+                diagnostic,
+                "{media_type}: {:?}",
+                scene.diagnostics
+            );
+            assert!(
+                !scene
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, PaintCommand::Image { .. })),
+                "{media_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fragment_without_ink_reports_no_font_fallback() {
+        let rect = CssRect {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        for (text, diagnostic) in [
+            ("", false),
+            ("\n", false),
+            ("\r\n", false),
+            (" ", false),
+            (" \t ", false),
+            ("x", true),
+            (" x", true),
+            ("\u{3000}", true),
+        ] {
+            let mut snapshot = empty_snapshot();
+            let mut node = paint_node(1, None, "pre", rect);
+            node.projection.as_mut().unwrap().text = vec![oryn_common::v4::PaintTextFragment {
+                flow_rect: None,
+                flow_line: None,
+                clusters: Vec::new(),
+                text: text.into(),
+                rect,
+                glyph_runs: Vec::new(),
+                font_family: "monospace".into(),
+                font_size: 16.,
+                color: "rgb(0, 0, 0)".into(),
+            }];
+            snapshot.nodes.push(node);
+            let scene = build_display_list(&snapshot, RenderOptions::default()).unwrap();
+            assert_eq!(
+                scene
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.contains("fallback")),
+                diagnostic,
+                "{text:?}: {:?}",
+                scene.diagnostics
+            );
+        }
     }
 
     #[test]

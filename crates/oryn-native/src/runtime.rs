@@ -15087,6 +15087,8 @@ struct PageState {
     #[cfg(feature = "v8-host")]
     layout_animation_revision: u64,
     #[cfg(feature = "v8-host")]
+    semantic_sync_pacing: page_semantic_projection::SemanticSyncPacing,
+    #[cfg(feature = "v8-host")]
     style_engine: oryn_layout::StyleEngine,
     #[cfg(feature = "v8-host")]
     color_scheme: PreferredColorScheme,
@@ -16380,6 +16382,8 @@ impl PageState {
             presentation: Default::default(),
             #[cfg(feature = "v8-host")]
             layout_animation_revision: 0,
+            #[cfg(feature = "v8-host")]
+            semantic_sync_pacing: Default::default(),
             #[cfg(feature = "v8-host")]
             style_engine: oryn_layout::StyleEngine::default(),
             #[cfg(feature = "v8-host")]
@@ -17875,6 +17879,10 @@ impl PageState {
                 resources.insert(
                     "oryn:csp-allow-eval".into(),
                     self.csp.allows_eval(false).allowed.to_string(),
+                );
+                resources.insert(
+                    "oryn:csp-allow-wasm-eval".into(),
+                    self.csp.allows_eval(true).allowed.to_string(),
                 );
                 resources.insert(
                     "oryn:response-policy-headers".into(),
@@ -23637,8 +23645,8 @@ impl PageState {
         })?;
         if !(200..300).contains(&response.status) {
             return Err(RuntimeError::PaintUnavailable(format!(
-                "image request returned HTTP {}",
-                response.status
+                "{}{}",
+                PAINT_IMAGE_HTTP_STATUS_PREFIX, response.status
             )));
         }
         let media_type = oryn_common::mime_type::MimeType::from_headers(&response.headers)
@@ -25804,6 +25812,10 @@ pub(crate) fn layout_input_from_dom(
     }
 }
 
+/// Final response status outside 2xx for a paint image request.
+#[cfg(any(feature = "v8-host", test))]
+const PAINT_IMAGE_HTTP_STATUS_PREFIX: &str = "image request returned HTTP ";
+
 #[cfg(feature = "v8-host")]
 fn complete_paint_snapshot(plan: PaintSnapshotPlan) -> Result<PaintSnapshot, RuntimeError> {
     complete_paint_snapshot_cancellable(plan, &std::sync::atomic::AtomicBool::new(false))
@@ -25862,6 +25874,11 @@ fn complete_paint_snapshot_cancellable(
                 Ok(_) => plan.snapshot.diagnostics.push(format!(
                     "image {url} omitted: paint snapshot image budget exceeded"
                 )),
+                // The server answered and the answer is not an image: the
+                // element is broken and paints nothing. Transport, policy,
+                // budget and scheme failures stay diagnostics.
+                Err(RuntimeError::PaintUnavailable(ref detail))
+                    if detail.starts_with(PAINT_IMAGE_HTTP_STATUS_PREFIX) => {}
                 Err(error) => plan
                     .snapshot
                     .diagnostics
@@ -46086,6 +46103,45 @@ mod semantic_sync_faults {
         assert!(page.sync_executable_semantics().is_err());
         drop(fault);
         page.sync_executable_semantics().unwrap();
+    }
+
+    #[test]
+    fn scheduler_step_reuses_only_a_current_publication() {
+        let mut page = page();
+        page.sync_executable_semantics().unwrap();
+        let revision = page.semantic_graph.semantic_revision();
+        let fault = Fault::at(Stage::Snapshot);
+        // Nothing changed: the scheduler step takes no snapshot and no draft.
+        page.with_page_task_projection(|page| page.sync_executable_semantics())
+            .unwrap();
+        assert_eq!(page.semantic_graph.semantic_revision(), revision);
+        // Outside a scheduler step the full projection contract is unchanged.
+        assert!(page.sync_executable_semantics().is_err());
+        drop(fault);
+        page.executable
+            .as_mut()
+            .unwrap()
+            .execute("document.getElementById('i').value='changed'")
+            .unwrap();
+        // A changed small document is projected at once, never deferred.
+        let fault = Fault::at(Stage::Controls);
+        assert!(
+            page.with_page_task_projection(|page| page.sync_executable_semantics())
+                .is_err()
+        );
+        drop(fault);
+        page.with_page_task_projection(|page| page.sync_executable_semantics())
+            .unwrap();
+        assert!(
+            page.executable
+                .as_ref()
+                .unwrap()
+                .semantic_projection_current(
+                    &page.semantic_graph,
+                    page.document.as_ref().unwrap(),
+                    page.document_generation,
+                )
+        );
     }
 
     #[test]

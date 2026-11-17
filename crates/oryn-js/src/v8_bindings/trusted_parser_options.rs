@@ -314,7 +314,8 @@ mod native_policy_tests {
             observed.borrow_mut().push(check.clone());
             Ok(match check {
                 crate::trusted_types::PolicyCheck::SinkRequired
-                | crate::trusted_types::PolicyCheck::Policy { .. } => true,
+                | crate::trusted_types::PolicyCheck::Policy { .. }
+                | crate::trusted_types::PolicyCheck::CodeGeneration { .. } => true,
                 crate::trusted_types::PolicyCheck::Sink { .. } => !enforcing.get(),
             })
         }));

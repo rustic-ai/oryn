@@ -118,6 +118,25 @@ fn remote_window_post_message(scope:&mut v8::PinScope,args:&v8::FunctionCallback
         oryn_js::v8_bindings::window_messages::throw_external_message_error(scope,"QuotaExceededError");
     }
 }
+/// Per-window pacing of the parent message-queue poll: when the current run of
+/// empty answers began and when the last empty answer arrived. It holds times
+/// only; no parent answer is kept.
+#[derive(Default)]
+struct WindowMessagePollPace{quiet_since:std::cell::Cell<Option<Instant>>,polled_at:std::cell::Cell<Option<Instant>>}
+/// A window that received a message keeps the page-poll cadence until its
+/// parent queue has been empty for this long, so exchanges are never paced.
+const WINDOW_MESSAGE_QUIET_PERIOD:Duration=Duration::from_millis(250);
+/// Spacing of the parent queue poll of a quiet window, and so the longest
+/// extra delay before the first message after a quiet period is delivered.
+/// Unit tests poll on every pass.
+fn window_message_idle_poll_interval()->Duration{if cfg!(test){Duration::ZERO}else{Duration::from_millis(25)}}
+/// Pure rule: defer only a poll that follows an empty answer by less than
+/// `interval`, and only once the queue has been empty for the quiet period.
+fn window_message_poll_deferred(quiet_since:Option<Instant>,polled_at:Option<Instant>,now:Instant,interval:Duration)->bool{
+    !interval.is_zero()
+        &&quiet_since.is_some_and(|since|now.saturating_duration_since(since)>=WINDOW_MESSAGE_QUIET_PERIOD)
+        &&polled_at.is_some_and(|at|now.saturating_duration_since(at)<interval)
+}
 impl RawV8Host {
     fn poll_remote_message_tasks(&mut self)->Result<usize,HostError>{
         let contexts=self.contexts.iter().filter(|(realm,_)| !self.realm_is_parked(**realm)).map(|(_,context)|context.clone()).collect::<Vec<_>>();let mut delivered=0;
@@ -140,9 +159,18 @@ impl RawV8Host {
             let target=if let Some(frame)=context.get_slot::<FrameLifetime>(){
                 if frame.closed.get(){continue}publish_native_message_frame(scope,context,&frame).map_err(|e|HostError::Execution(e.message))?;WindowTarget::Frame(frame.message_token.clone())
             }else if context.get_slot::<RealmDescriptor>().is_some_and(|realm|realm.frame_id.is_none())&&state.binding_global()==BindingGlobal::Window{WindowTarget::Root}else{continue};
-            if !state.has_pending_window_message(){
+            // A window whose parent queue stayed empty for a quiet period asks again
+            // at a bounded cadence instead of at every page poll. A skipped poll
+            // admits no task and uses no earlier answer; the next poll is complete.
+            let pace=match context.get_slot::<WindowMessagePollPace>(){Some(pace)=>pace,None=>{let pace=Rc::new(WindowMessagePollPace::default());context.set_slot(pace.clone());pace}};
+            let now=Instant::now();
+            if !state.has_pending_window_message()&&!window_message_poll_deferred(pace.quiet_since.get(),pace.polled_at.get(),now,window_message_idle_poll_interval()){
                 let response=native_message_request(scope,state.scoped_message_receive(MessageRequest::PollWindow{target,max:1}).map_err(|error|crate::host::host_execution_error(&error))?).map_err(|e|HostError::Execution(e.message))?;
                 let MessageResponse::WindowMessages(messages)=response else{return Err(HostError::Execution("native message poll response mismatch".into()))};
+                if messages.is_empty(){
+                    if pace.quiet_since.get().is_none(){pace.quiet_since.set(Some(now));}
+                    pace.polled_at.set(Some(now));
+                }else{pace.quiet_since.set(None);pace.polled_at.set(None);}
                 for message in messages {
                     let source_page=PageId(message.source_page);let source_target=message.source;
                     let source=Rc::new(move|scope:&mut v8::PinScope|{
@@ -499,6 +527,23 @@ mod realm_endpoint_poll_tests {
     fn client(transport: Arc<PollTransport>) -> SharedContextClient {
         let route = transport.route.clone();
         SharedContextClient::for_test_transport(transport, route)
+    }
+    #[test]
+    fn quiet_window_poll_is_deferred_only_after_the_quiet_period_and_inside_the_interval() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(25);
+        let quiet = start + WINDOW_MESSAGE_QUIET_PERIOD;
+        let deferred = window_message_poll_deferred;
+        // Never polled, or a message arrived: poll.
+        assert!(!deferred(None, None, quiet, interval));
+        // Still inside the quiet period: every page poll asks the parent.
+        assert!(!deferred(Some(start), Some(start), start + Duration::from_millis(249), interval));
+        // Quiet for the whole period: ask at most once per interval.
+        assert!(deferred(Some(start), Some(quiet), quiet + Duration::from_millis(24), interval));
+        assert!(!deferred(Some(start), Some(quiet), quiet + interval, interval));
+        // Unit tests keep one parent poll per pass.
+        assert!(!deferred(Some(start), Some(quiet), quiet, Duration::ZERO));
+        assert_eq!(window_message_idle_poll_interval(), Duration::ZERO);
     }
     #[test]
     fn endpoint_poll_fixture_rejects_missing_and_foreign_route_grants() {

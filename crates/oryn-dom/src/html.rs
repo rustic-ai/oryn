@@ -131,6 +131,11 @@ pub enum ParserEvent {
     MetaReferrer {
         content: String,
     },
+    /// A connected `<meta http-equiv=refresh>` with a non-empty `content`;
+    /// the host runs the shared declarative refresh steps for its Document.
+    MetaRefresh {
+        content: String,
+    },
     InlineStyleReady {
         node: NodeId,
     },
@@ -277,6 +282,22 @@ mod resource_boundary_tests {
         assert!(
             matches!(parsed.events.as_slice(), [ParserEvent::StylesheetDiscovered { href, .. }] if href == "active.css")
         );
+    }
+
+    #[test]
+    fn connected_meta_refresh_emits_one_declarative_refresh_event() {
+        let parsed = parse(
+            "<template><meta http-equiv=refresh content='0;url=/inert'></template><meta http-equiv=refresh><meta http-equiv=refresh content=''><meta http-equiv=REFRESH content='1; url=foo'>",
+        );
+        let refreshes = parsed
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ParserEvent::MetaRefresh { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(refreshes, ["1; url=foo"]);
     }
 
     #[test]
@@ -2456,11 +2477,21 @@ impl OrynTreeSink {
                         .attributes
                         .get_null("name")
                         .is_some_and(|value| value.eq_ignore_ascii_case("referrer"))
-                        && let Some(content) = content
+                        && let Some(content) = content.clone()
                     {
                         self.events
                             .borrow_mut()
                             .push(ParserEvent::MetaReferrer { content });
+                    }
+                    if node
+                        .attributes
+                        .get_null("http-equiv")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+                        && let Some(content) = content.filter(|content| !content.is_empty())
+                    {
+                        self.events
+                            .borrow_mut()
+                            .push(ParserEvent::MetaRefresh { content });
                     }
                 }
                 _ => {}

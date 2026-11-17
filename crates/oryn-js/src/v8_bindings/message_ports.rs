@@ -625,11 +625,13 @@ pub(super) fn poll_external(
                 state.scoped_message_receive(crate::message_wire::MessageRequest::PortPending {
                     port: remote.token.clone(),
                 })?;
-            match remote
-                .transport
-                .request(request)
-                .map_err(|_| V8BindingError::Allocation("MessagePort readiness"))?
-            {
+            // Nothing is allocated here: the message service refused the
+            // readiness question. Keep its reason instead of an allocation label.
+            match remote.transport.request(request).map_err(|error| {
+                V8BindingError::Message(format!(
+                    "MessagePort readiness refused by the message service: {error}"
+                ))
+            })? {
                 crate::message_wire::MessageResponse::PortPending(false) => continue,
                 crate::message_wire::MessageResponse::PortPending(true) => {}
                 _ => return Err(V8BindingError::Allocation("MessagePort readiness response")),

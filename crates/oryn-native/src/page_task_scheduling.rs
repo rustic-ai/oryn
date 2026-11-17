@@ -445,7 +445,10 @@ impl PageState {
             if self.terminal_close_requested() {
                 return Ok(false);
             }
-            self.sync_executable_semantics()?;
+            // The scheduler needs lifecycle and history publication here, not
+            // a fresh graph: an unchanged projection is reused and, on a large
+            // document, an unrequested one is paced. Consumers project again.
+            self.with_page_task_projection(|page| page.sync_executable_semantics())?;
             if self.terminal_close_requested() {
                 return Ok(false);
             }
@@ -459,7 +462,7 @@ impl PageState {
             // Only an absent response proves this intervening step did no work.
             // Deferred/obsolete/completed responses retain their existing sync.
             if response != page_lifecycle_checkpoints::NavigationResponseProgress::NoWork {
-                self.sync_executable_semantics()?;
+                self.with_page_task_projection(|page| page.sync_executable_semantics())?;
             }
             Ok(!self.terminal_close_requested())
         })();
@@ -515,7 +518,7 @@ impl PageState {
                     || executable.native_animation_revision() != self.layout_animation_revision
             })
         {
-            if !self.refresh_page_task_layout()? {
+            if !self.with_page_task_projection(|page| page.refresh_page_task_layout())? {
                 return Ok(());
             }
             self.revision += 1;
@@ -573,6 +576,12 @@ impl PageState {
             | WaitPredicate::SelectorCount { selector, .. } => Some(selector),
             _ => None,
         };
+        // A selector wait reads projected and layout state between pumps, so
+        // the scheduler's next projection step is not deferred.
+        #[cfg(feature = "v8-host")]
+        if selector.is_some() {
+            self.semantic_sync_pacing.demand();
+        }
         let nodes = if let Some(selector) = selector {
             let matches = self.native_target_selectors(&oryn_common::agent::Target::Css {
                 selector: selector.clone(),

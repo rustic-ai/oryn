@@ -3712,6 +3712,110 @@ impl RawV8Host {
         }
     }
 
+    /// Journaled scene inputs of exactly one live, unparked realm, as
+    /// (document generation, stream epoch, authority epoch), the document's
+    /// scene environment without the DOM journal cursor
+    /// (`V8BindingState::native_scene_environment`), the identity of the DOM
+    /// runtime the realm shares, and that runtime's current journal cursor.
+    /// `None` when the realm is retired or parked, or when it holds a scene
+    /// input the journal does not cover; callers then rebuild the scene.
+    /// Reads native state only: no layout, no V8 entry, no parent request.
+    pub(crate) fn native_realm_scene_stamp(
+        &self,
+        realm: RealmId,
+    ) -> Option<((u64, u64, u64), Vec<u8>, usize, u64)> {
+        let state = self.binding_states.get(&realm)?;
+        if state.execution_retired()
+            || !self.realm_execution_live(realm)
+            || self.realm_is_parked(realm)
+        {
+            return None;
+        }
+        let environment = state.native_scene_environment()?;
+        let dom = state.dom();
+        let cursor = dom.borrow().mutation_cursor().0;
+        Some((
+            (
+                state.document_generation(),
+                state.document_stream_epoch(),
+                state.document_authority_epoch(),
+            ),
+            environment,
+            Rc::as_ptr(&dom) as usize,
+            cursor,
+        ))
+    }
+
+    /// The documents named by the entries of `realm`'s DOM journal after
+    /// `cursor`, with the cursor the answer is complete up to. Several
+    /// documents share one DOM runtime and one journal, so a frame whose
+    /// document is not named was not mutated. `None` means "unknown, treat
+    /// every document as touched": the journal no longer holds every entry
+    /// after `cursor`, or an entry names a node whose document cannot be
+    /// resolved any more.
+    pub(crate) fn native_documents_touched_since(
+        &self,
+        realm: RealmId,
+        cursor: u64,
+    ) -> Option<(u64, BTreeSet<NodeId>)> {
+        use oryn_dom::Mutation;
+        let state = self.binding_states.get(&realm)?;
+        let dom = state.dom();
+        let dom = dom.borrow();
+        let batch = dom.mutations_since(oryn_dom::MutationCursor(cursor));
+        if batch.truncated {
+            return None;
+        }
+        let mut touched = BTreeSet::new();
+        for mutation in &batch.mutations {
+            // A removed or moved node is attributed through the parent it
+            // left or joined; every other entry must resolve all its nodes.
+            let nodes: [Option<NodeId>; 2] = match mutation {
+                Mutation::Inserted { node, parent, .. } => [Some(parent.unwrap_or(*node)), None],
+                Mutation::Removed {
+                    node,
+                    former_parent,
+                    ..
+                } => [Some(former_parent.unwrap_or(*node)), None],
+                Mutation::ChildrenReplaced { node, .. }
+                | Mutation::Attribute { node, .. }
+                | Mutation::CharacterData { node, .. }
+                | Mutation::StyleSheets { node }
+                | Mutation::FormState { node }
+                | Mutation::ImageResource { node }
+                | Mutation::EventListener { node, .. } => [Some(*node), None],
+                Mutation::HostedDocument { frame } => [Some(*frame), None],
+                Mutation::DocumentOwnership {
+                    node,
+                    previous_document,
+                } => [Some(*node), *previous_document],
+                Mutation::Focus { previous, current } => [*previous, *current],
+                Mutation::ShadowAttached { host, root, .. } => [Some(*host), Some(*root)],
+                #[allow(unreachable_patterns)]
+                _ => return None,
+            };
+            for node in nodes.into_iter().flatten() {
+                match dom.node_document(node) {
+                    Ok(Some(document)) => {
+                        touched.insert(document);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some((batch.next.0, touched))
+    }
+
+    /// Whether every live realm of this host keeps all of its scene inputs in
+    /// the journal sampled by `native_paint_revision`.
+    pub(crate) fn native_scene_inputs_journaled(&self) -> bool {
+        self.binding_states.iter().all(|(id, state)| {
+            state.execution_retired()
+                || !self.realm_execution_live(*id)
+                || state.native_scene_inputs_journaled()
+        })
+    }
+
     pub(crate) fn native_paint_revision(&self, realm: RealmId) -> Option<u64> {
         let mut environments = Vec::new();
         for (id, state) in &self.binding_states {

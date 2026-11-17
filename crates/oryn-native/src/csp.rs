@@ -890,6 +890,12 @@ impl CspPolicySet {
                     violations: Vec::new(),
                 };
             }
+            // String and WebAssembly compilation are script-src decisions. The
+            // same native check channel carries them so that the realm that
+            // attempted the compilation receives the violation.
+            oryn_js::trusted_types::PolicyCheck::CodeGeneration { wasm } => {
+                return self.allows_eval(*wasm);
+            }
             oryn_js::trusted_types::PolicyCheck::Policy {
                 name,
                 already_created,
@@ -3531,6 +3537,48 @@ mod effective_directive_matrix_tests {
                 .allows_eval(false)
                 .allowed
         );
+    }
+    #[test]
+    fn code_generation_check_reports_script_src_for_the_compiling_realm() {
+        use oryn_js::trusted_types::PolicyCheck;
+        let policy = CspPolicySet::from_headers(
+            "https://eval.test/",
+            &[
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src 'self' 'unsafe-inline'".into(),
+                ),
+                (
+                    "Content-Security-Policy-Report-Only".into(),
+                    "script-src 'wasm-unsafe-eval'".into(),
+                ),
+            ],
+        );
+        let wasm = policy.check_trusted_types(&PolicyCheck::CodeGeneration { wasm: true });
+        assert!(!wasm.allowed);
+        assert_eq!(wasm.violations.len(), 1);
+        assert_eq!(wasm.violations[0].effective_directive, "script-src");
+        assert_eq!(wasm.violations[0].blocked_uri, "wasm-eval");
+        assert_eq!(
+            wasm.violations[0].original_policy,
+            "default-src 'self' 'unsafe-inline'"
+        );
+        assert_eq!(wasm.violations[0].disposition, CspDisposition::Enforce);
+        let eval = policy.check_trusted_types(&PolicyCheck::CodeGeneration { wasm: false });
+        assert!(!eval.allowed);
+        assert_eq!(eval.violations.len(), 2);
+        assert!(
+            eval.violations
+                .iter()
+                .all(|violation| violation.blocked_uri == "eval"
+                    && violation.effective_directive == "script-src")
+        );
+        assert_eq!(eval.violations[1].disposition, CspDisposition::Report);
+        let unrestricted = CspPolicySet::new("https://eval.test/");
+        for wasm in [false, true] {
+            let decision = unrestricted.check_trusted_types(&PolicyCheck::CodeGeneration { wasm });
+            assert!(decision.allowed && decision.violations.is_empty());
+        }
     }
 }
 

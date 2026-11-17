@@ -570,6 +570,33 @@ pub(super) fn reclaim(state: &V8BindingState) {
     }
 }
 
+/// A fetch whose response body is never read keeps its host stream until the
+/// Response is collected. When every stream lease of this realm is held that
+/// way and another request is waiting for one, nothing else would run a
+/// collection, so the waiting fetch would never settle. Collect here; the
+/// finalizers queue the releases that `reclaim` turns into stream aborts.
+/// Bodies that are still reachable keep their leases and the request waits.
+pub(super) fn collect_under_lease_pressure(scope: &mut v8::PinScope, state: &V8BindingState) {
+    let due = state
+        .platform_host
+        .borrow()
+        .as_ref()
+        .is_some_and(|host| host.take_stream_lease_pressure());
+    if !due || !algorithms_available(state) {
+        return;
+    }
+    {
+        // Records published since the last stream operation have no anchor
+        // yet. The anchors must not stay on the handle stack during collection.
+        v8::scope!(let inner, scope);
+        if refresh(inner, state).is_err() {
+            return;
+        }
+    }
+    scope.low_memory_notification();
+    reclaim(state);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

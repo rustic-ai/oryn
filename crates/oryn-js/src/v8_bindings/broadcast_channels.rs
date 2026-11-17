@@ -119,6 +119,14 @@ impl Drop for PostGuard {
         }
     }
 }
+/// HTML "eligible for messaging" for a sender: a Window whose Document is
+/// fully active, or a worker whose closing flag is unset. A Document that is
+/// dispatching beforeunload, pagehide or unload is still fully active, so its
+/// unload counter must not silently drop the message; receiving stays gated
+/// by `execution_tasks_stopped` in `poll`.
+fn eligible_for_posting(state: &V8BindingState) -> bool {
+    !state.execution_retired() && !state.worker_tasks_closed.get()
+}
 pub(super) fn post(
     scope: &mut v8::PinScope,
     state: &V8BindingState,
@@ -128,7 +136,7 @@ pub(super) fn post(
     let channel = channel(state, id)?;
     // Eligibility precedes the closed flag and serialization. A retained
     // constructor can still create an inert object in a detached realm.
-    if state.execution_tasks_stopped() {
+    if !eligible_for_posting(state) {
         return Ok(());
     }
     // Exception allocation materializes a platform object and reconciles the
@@ -154,7 +162,7 @@ pub(super) fn post(
         return Ok(());
     };
     let _shared_send_guard = structured_clone::shared_send_guard(scope, &payload);
-    if state.execution_tasks_stopped() {
+    if !eligible_for_posting(state) {
         return Ok(());
     }
     publish_native_window_tree(scope)?;

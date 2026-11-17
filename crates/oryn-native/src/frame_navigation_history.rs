@@ -1417,6 +1417,7 @@ impl RustExecutableDocument {
                 initiator_url: None,
                 referrer_policy: None,
                 post,
+                before_unload_checked: false,
             },
         );
         self.agent.host.reschedule_dynamic_frame(owner.frame)?;

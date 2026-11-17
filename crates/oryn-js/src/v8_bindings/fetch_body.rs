@@ -115,6 +115,18 @@ pub(super) fn start<'s>(
         dispatch(scope, state, request, signal, resolver)?;
         return Ok(promise);
     };
+    // Scheme fetch never transmits a request body to a data: URL, so its
+    // admission must not wait for a body stream that may never close (the
+    // streaming-upload feature detect passes `new ReadableStream()`). The
+    // parent still applies its own method and policy checks to the request.
+    if request
+        .url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+    {
+        dispatch(scope, state, request, signal, resolver)?;
+        return Ok(promise);
+    }
     let owner = body_owner(state, &foreign)?;
     let (disturbed, locked) = response_stream_state(&owner, Some(stream))?;
     let used = matches!(&*platform_object(state,request_id)?,PlatformObjectRecord::Request(request) if request.body_used);
@@ -449,6 +461,31 @@ mod tests {
         assert_eq!(host.requests.borrow()[0].body, vec![0, 255, 65, 66, 0]);
         scope.perform_microtask_checkpoint();
         assert_eq!(host.requests.borrow().len(), 1);
+        assert!(state.fetch_bodies.borrow().pending.is_empty());
+    }
+    #[test]
+    fn data_url_fetch_is_admitted_without_draining_an_open_body() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let host = Rc::new(Host::default());
+        state.set_platform_host(host.clone());
+        eval(
+            scope,
+            "fetch('data:a/a;charset=utf-8,test',{method:'POST',body:new ReadableStream(),duplex:'half'}).catch(()=>{});",
+        );
+        scope.perform_microtask_checkpoint();
+        assert_eq!(host.requests.borrow().len(), 1);
+        assert_eq!(host.requests.borrow()[0].method, "POST");
+        assert!(host.requests.borrow()[0].body.is_empty());
         assert!(state.fetch_bodies.borrow().pending.is_empty());
     }
     #[test]

@@ -610,6 +610,14 @@ pub trait PlatformHost {
     /// Native resource custody remains with the producer until the binding
     /// consumes a queued completion. Rejection must release only that result.
     fn acknowledge_completion(&self, _id: HostOperationId, _accepted: bool) {}
+    /// Whether a queued request that opens a stream is waiting only for one
+    /// of this realm's open streams to be released, and a collection attempt
+    /// is due. Streams of unreachable bodies are released by wrapper
+    /// finalizers, so the binding answers `true` with a garbage collection.
+    /// Calls are rate limited by the endpoint; the stream limit is unchanged.
+    fn take_stream_lease_pressure(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -51,6 +51,10 @@ pub(super) struct Departure {
     disclose: bool,
     context: Option<FrameNavigationContext>,
     response: Option<frame_resource_preparation::FrameResourceCompletion>,
+    // Prompt-to-unload for the departing Document and its descendants. `None`
+    // with `before_done == false` means the receipt has not been prepared yet.
+    before: Option<crate::host::NativeBeforeUnloadTree>,
+    before_done: bool,
     swap: Option<NativePageSwap>,
     hide: Option<crate::host::NativePageTransition>,
     unload: Option<crate::host::NativePageTransition>,
@@ -62,6 +66,8 @@ pub(super) struct Departure {
 impl Departure {
     pub(super) fn cancel(&mut self, host: &RawV8Host) {
         self.canceled = true;
+        // Dropping an unfinished receipt cancels its callbacks and unload guards.
+        self.before.take();
         if let Some(swap) = &mut self.swap {
             swap.cancel();
         }
@@ -87,6 +93,33 @@ impl Departure {
             return Ok(true);
         }
         host.activate_realm(self.guard.previous)?;
+        if !self.before_done {
+            // HTML checks whether unloading is canceled before the departing
+            // Document is swapped or hidden. This is the same native receipt
+            // script-close and root navigation use: it raises the unload
+            // counter of every recipient, applies the existing prompt policy,
+            // and a veto aborts this navigation without touching the Document.
+            if self.before.is_none() {
+                self.before = Some(host.prepare_before_unload_tree(self.guard.previous)?);
+            }
+            match host.poll_before_unload_tree(self.before.as_mut().unwrap())? {
+                Some(true) => {
+                    self.before = None;
+                    self.before_done = true;
+                }
+                Some(false) => {
+                    self.cancel(host);
+                    return Ok(true);
+                }
+                None => return Ok(false),
+            }
+            // A listener may have removed the frame or stopped its parent.
+            if !self.guard.current(host) {
+                self.cancel(host);
+                return Ok(true);
+            }
+            host.activate_realm(self.guard.previous)?;
+        }
         if self.swap.is_none() {
             if let Some(destination) = self
                 .context
@@ -311,6 +344,10 @@ impl RustExecutableDocument {
                 url,
                 kind: kind.into(),
                 disclose,
+                before: None,
+                before_done: context
+                    .as_ref()
+                    .is_some_and(|context| context.before_unload_checked),
                 context: context.take(),
                 response: response.take(),
                 swap: None,

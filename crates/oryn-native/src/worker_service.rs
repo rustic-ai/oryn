@@ -3965,7 +3965,38 @@ impl BrowserContext {
                     error.to_string(),
                 )
             })?;
-        self.native_worker_authority(owner)?;
+        let (_, client_origin, client_policy) = self.native_worker_authority(owner)?;
+        // Cache.match()/matchAll() expose a stored opaque response only after
+        // the cross-origin resource policy check against the calling global's
+        // committed embedder policy. This can only reject; it never rewrites
+        // or admits a response. Request credentials are not retained in the
+        // cache record, so `credentialless` adds no block beyond explicit CORP.
+        if let crate::storage::cache::CacheResult::Responses(responses) = &result {
+            let isolation = crate::agent_isolation::DocumentIsolationPolicy::from_headers(
+                &client_policy.headers,
+            );
+            for response in responses {
+                if response.response_type != "opaque" {
+                    continue;
+                }
+                let Some(internal) = &response.internal_response else {
+                    continue;
+                };
+                let target = url::Url::parse(&internal.url).map_err(|_| {
+                    WorkerError::new("TypeError", "cached opaque response has no valid URL")
+                })?;
+                isolation
+                    .authorize_response(
+                        &client_origin.serialized,
+                        client_origin.opaque,
+                        &target,
+                        false,
+                        false,
+                        &internal.headers,
+                    )
+                    .map_err(|message| WorkerError::new("TypeError", message))?;
+            }
+        }
         Ok(result)
     }
     pub(crate) fn service_storage_authority(

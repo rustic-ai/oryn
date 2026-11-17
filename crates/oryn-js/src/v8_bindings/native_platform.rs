@@ -58,9 +58,17 @@ struct RootRegistrationReceipt {
     transport: std::sync::Weak<dyn crate::message_wire::MessageTransport>,
     backend: std::sync::Weak<dyn Backend>,
 }
+// The same kind of receipt for message receive polls, which have no platform
+// backend. It records that this exact creator completed its root lifetime
+// registration on this exact transport; it is never a parent answer.
+struct MessageRootRegistrationReceipt {
+    creator: crate::worker_wire::Creator,
+    transport: std::sync::Weak<dyn crate::message_wire::MessageTransport>,
+}
 #[derive(Default)]
 pub(super) struct State {
     root_registration: Option<RootRegistrationReceipt>,
+    message_root_registration: Option<MessageRootRegistrationReceipt>,
     task_retry_at: Option<std::time::Instant>,
     task_retry_attempt: u8,
     unavailable_control_locales: BTreeSet<String>,
@@ -436,6 +444,69 @@ fn platform_creator(
             transport: std::sync::Arc::downgrade(&transport),
             backend: std::sync::Arc::downgrade(backend),
         });
+    }
+    Ok(registered)
+}
+/// Creator for a scoped message receive poll (`PollWindow`, `PollPort`,
+/// `PortPending`, `BroadcastPoll`).
+///
+/// A root document registers its lifetime with the parent before its creator
+/// is used. Re-registering an already registered lifetime is a no-op in the
+/// parent, and every receive poll travels inside `InDocument`, where the
+/// parent compares the same lifetime with its current registration before it
+/// answers. A retired, parked or replaced root is therefore still refused, by
+/// the poll itself. Nothing the parent answered is retained here: the receipt
+/// only names the creator and transport whose registration completed, and any
+/// change of creator identity, transport or prerender state registers again.
+pub(super) fn message_receive_creator(
+    state: &V8BindingState,
+) -> Result<crate::worker_wire::Creator, V8BindingError> {
+    let local = state.native_local_creator_identity()?;
+    if state.document_prerendering()
+        || !matches!(
+            &local,
+            crate::worker_wire::Creator::Window {
+                target: crate::message_wire::WindowTarget::Root,
+                ..
+            }
+        )
+    {
+        state.native_platform.borrow_mut().message_root_registration = None;
+        return state.native_worker_creator();
+    }
+    let transport = state.message_transport.borrow().clone();
+    if let Some(transport) = &transport {
+        let platform = state.native_platform.borrow();
+        if platform
+            .message_root_registration
+            .as_ref()
+            .is_some_and(|receipt| {
+                receipt.creator == local
+                    && receipt
+                        .transport
+                        .ptr_eq(&std::sync::Arc::downgrade(transport))
+            })
+        {
+            return Ok(local);
+        }
+    }
+    state.native_platform.borrow_mut().message_root_registration = None;
+    let registered = state.native_worker_creator()?;
+    if let Some(transport) = transport
+        && registered == local
+        && matches!(state.native_local_creator_identity(), Ok(current) if current == local)
+        && !state.document_prerendering()
+        && state
+            .message_transport
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &transport))
+    {
+        state.native_platform.borrow_mut().message_root_registration =
+            Some(MessageRootRegistrationReceipt {
+                creator: registered.clone(),
+                transport: std::sync::Arc::downgrade(&transport),
+            });
     }
     Ok(registered)
 }
@@ -4967,6 +5038,54 @@ mod root_registration_receipt_tests {
                         }
                     ))
             );
+        });
+    }
+    #[test]
+    fn receive_polls_reuse_registration_and_the_parent_still_refuses_a_retired_root() {
+        fixture(|state, authority| {
+            let poll = || {
+                state.scoped_message_receive(MessageRequest::PollWindow {
+                    target: WindowTarget::Root,
+                    max: 1,
+                })
+            };
+            for _ in 0..8 {
+                let request = poll().unwrap();
+                assert!(matches!(request, MessageRequest::InDocument { .. }));
+                // The poll itself is what the parent validates and answers.
+                let _ = MessageTransport::request(&**authority, request);
+            }
+            assert_eq!(authority.registrations.load(Ordering::SeqCst), 1);
+            // A send keeps its own unconditional registration.
+            state
+                .scoped_message_request(MessageRequest::CreateChannel)
+                .unwrap();
+            assert_eq!(authority.registrations.load(Ordering::SeqCst), 2);
+            // Another document lifetime never reuses the receipt.
+            state
+                .document_generation
+                .set(state.document_generation() + 1);
+            poll().unwrap();
+            poll().unwrap();
+            assert_eq!(authority.registrations.load(Ordering::SeqCst), 3);
+            // The receipt is not an authorization: the parent refuses the poll
+            // of a root it retired, with no further registration attempt.
+            MessageTransport::request(
+                &**authority,
+                MessageRequest::RetireRootDocument {
+                    document_generation: state.document_generation(),
+                    stream_epoch: state.document_authority_epoch(),
+                },
+            )
+            .unwrap();
+            let request = poll().unwrap();
+            assert_eq!(authority.registrations.load(Ordering::SeqCst), 3);
+            assert!(MessageTransport::request(&**authority, request).is_err());
+            // A replaced transport registers again.
+            let replacement = Arc::new(Authority::default());
+            state.set_message_transport(replacement.clone());
+            poll().unwrap();
+            assert_eq!(replacement.registrations.load(Ordering::SeqCst), 1);
         });
     }
 }

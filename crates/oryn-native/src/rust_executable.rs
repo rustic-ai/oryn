@@ -2281,6 +2281,25 @@ impl BindingLayoutProvider for LiveLayoutProvider {
         Some(self.layout_generation.get())
     }
 
+    fn layout_environment_without_journal(&self) -> Option<Vec<u64>> {
+        // The same refusals as `layout_revision`: active animations and an
+        // unpublished CSSOM edit have no stable environment.
+        self.layout_revision()?;
+        let viewport = self.viewport.get();
+        let (dark, reduced) = self.native_media.get();
+        Some(vec![
+            self.animation_revision.get(),
+            self.font_revision.get(),
+            viewport.width.to_bits(),
+            viewport.height.to_bits(),
+            viewport.device_pixel_ratio.to_bits(),
+            self.scrollbar_width.get().to_bits(),
+            u64::from(dark),
+            u64::from(reduced),
+            self.stylesheet_graph_revision.get(),
+        ])
+    }
+
     fn compute_layout(
         &self,
         custom_states: &BTreeMap<NodeId, BTreeSet<String>>,
@@ -6845,6 +6864,7 @@ fn publish_buffered_navigation_document_ref(
             | html::ParserEvent::InlineStyleReady { node } => Some(node),
             html::ParserEvent::MetaSecurity { .. }
             | html::ParserEvent::MetaReferrer { .. }
+            | html::ParserEvent::MetaRefresh { .. }
             | html::ParserEvent::EncodingIndicator { .. }
             | html::ParserEvent::EncodingCommitted => None,
         };
@@ -6925,6 +6945,7 @@ fn publish_buffered_navigation_document_ref(
             | html::ParserEvent::InlineStyleReady { node } => Some(node),
             html::ParserEvent::MetaSecurity { .. }
             | html::ParserEvent::MetaReferrer { .. }
+            | html::ParserEvent::MetaRefresh { .. }
             | html::ParserEvent::EncodingIndicator { .. }
             | html::ParserEvent::EncodingCommitted => None,
         };
@@ -7613,8 +7634,8 @@ globalThis.__oryn_media={color_scheme:'light',reduced_motion:'no_preference'};
 
 globalThis.__oryn_page_id=null;
 globalThis.__oryn_referrer_policy='';
-globalThis.setTimeout=(callback,delay=0,...args)=>{if(typeof callback!=='function')callback=Function(String(callback));return __oryn_timer_schedule(callback,delay,false,args)};
-globalThis.setInterval=(callback,delay=0,...args)=>{if(typeof callback!=='function')callback=Function(String(callback));return __oryn_timer_schedule(callback,delay,true,args)};
+globalThis.setTimeout=(callback,delay=0,...args)=>{if(typeof callback!=='function'){try{callback=Function(String(callback))}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,false,args)};
+globalThis.setInterval=(callback,delay=0,...args)=>{if(typeof callback!=='function'){try{callback=Function(String(callback))}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,true,args)};
 globalThis.clearTimeout=id=>{__oryn_timer_cancel(Number(id))};
 globalThis.clearInterval=globalThis.clearTimeout;
 globalThis.__oryn_drain=()=>{if(typeof __oryn_poll_context==='function')__oryn_poll_context()};
@@ -7948,6 +7969,9 @@ struct FrameNavigationContext {
     initiator_url: Option<String>,
     referrer_policy: Option<String>,
     post: Option<oryn_js::navigation::PostResource>,
+    /// The producer already ran the prompt-to-unload steps for the departing
+    /// frame Document, so its departure must not dispatch beforeunload again.
+    before_unload_checked: bool,
 }
 
 impl FrameNavigationContext {
@@ -9892,7 +9916,13 @@ impl RustExecutableDocument {
                 let allow_eval = resources
                     .get("oryn:csp-allow-eval")
                     .is_none_or(|value| value == "true");
+                // An older snapshot without the WebAssembly decision keeps the
+                // stricter string-code-generation answer.
+                let allow_wasm = resources
+                    .get("oryn:csp-allow-wasm-eval")
+                    .map_or(allow_eval, |value| value == "true");
                 host.configure_trusted_types(config, allow_eval)?;
+                host.configure_wasm_code_generation(allow_wasm)?;
             }
             if let Some(serialized) = resources.get("oryn:csp-policy") {
                 let policy: crate::csp::CspPolicySet =
@@ -9911,6 +9941,11 @@ impl RustExecutableDocument {
                     policy.sandbox().is_none_or(|sandbox| sandbox.allow_scripts),
                 )?;
                 host.set_document_nonce_hiding(policy.has_header_policy())?;
+                // A report-only policy leaves WebAssembly compilation allowed
+                // but still owes a violation for each compilation.
+                host.configure_wasm_code_generation_report(
+                    !policy.allows_eval(true).violations.is_empty(),
+                )?;
             }
             if let Some(serialized) = resources.get("oryn:script-isolation") {
                 let policy = serde_json::from_str(serialized).map_err(|error| {
@@ -11474,6 +11509,7 @@ impl RustExecutableDocument {
                 initiator_url,
                 referrer_policy,
                 post,
+                before_unload_checked: true,
             },
         );
         self.agent.host.reschedule_dynamic_frame(frame)?;
@@ -15843,6 +15879,7 @@ impl RustExecutableDocument {
                     initiator_url,
                     referrer_policy,
                     post,
+                    before_unload_checked: false,
                 },
             );
             self.agent.host.reschedule_dynamic_frame(owner.frame)?;
@@ -40177,6 +40214,31 @@ impl RustExecutableDocument {
 impl RustExecutableDocument {
     pub(crate) fn native_realm_rendering_allowed(&self, realm: RealmId) -> bool {
         self.agent.host.native_rendering_allowed(realm)
+    }
+    /// See `RawV8Host::native_realm_scene_stamp`.
+    pub(crate) fn native_realm_scene_stamp(
+        &self,
+        realm: RealmId,
+    ) -> Option<((u64, u64, u64), Vec<u8>, usize, u64)> {
+        self.agent.host.native_realm_scene_stamp(realm)
+    }
+    /// See `RawV8Host::native_documents_touched_since`.
+    pub(crate) fn native_documents_touched_since(
+        &self,
+        realm: RealmId,
+        cursor: u64,
+    ) -> Option<(u64, BTreeSet<NodeId>)> {
+        self.agent
+            .host
+            .native_documents_touched_since(realm, cursor)
+    }
+    /// Page-wide stamp of the journaled scene inputs of every live realm, or
+    /// `None` while any realm holds a scene input the journal does not cover.
+    pub(crate) fn native_page_scene_stamp(&self) -> Option<(u64, u64, u64)> {
+        if !self.agent.host.native_scene_inputs_journaled() {
+            return None;
+        }
+        self.root_paint_inventory_stamp()
     }
     pub(crate) fn native_rendering_allowed(&self) -> bool {
         self.capture_document_identity()

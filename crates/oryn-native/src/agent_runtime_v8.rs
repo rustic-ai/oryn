@@ -337,6 +337,10 @@ impl NativeAgentRuntime {
             policy.allows_eval(false).allowed,
         )
         .map_err(agent_error)?;
+        host.configure_wasm_code_generation(policy.allows_eval(true).allowed)
+            .map_err(agent_error)?;
+        host.configure_wasm_code_generation_report(!policy.allows_eval(true).violations.is_empty())
+            .map_err(agent_error)?;
         Ok(Self {
             service_startup_failure: None,
             worklet_failure: None,

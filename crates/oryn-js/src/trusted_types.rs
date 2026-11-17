@@ -123,6 +123,13 @@ pub enum PolicyCheck {
         #[serde(default)]
         location: SourceLocation,
     },
+    /// String (`eval`, `Function`) or WebAssembly compilation reached the
+    /// engine's code-generation gate. The host answers from `script-src` and
+    /// reports every policy that does not grant it; no Trusted Types state is
+    /// consulted.
+    CodeGeneration {
+        wasm: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,7 +142,7 @@ pub struct SourceLocation {
 impl PolicyCheck {
     pub fn payload_bytes(&self) -> usize {
         match self {
-            Self::SinkRequired => 0,
+            Self::SinkRequired | Self::CodeGeneration { .. } => 0,
             Self::Policy { name, location, .. } => {
                 name.len().saturating_add(location.source_file.len())
             }
@@ -267,6 +274,15 @@ mod tests {
         let roundtrip: PolicyCheck =
             serde_json::from_str(&serde_json::to_string(&located).unwrap()).unwrap();
         assert_eq!(roundtrip, located);
+        let generation = PolicyCheck::CodeGeneration { wasm: true };
+        assert_eq!(generation.payload_bytes(), 0);
+        assert_eq!(
+            serde_json::to_string(&generation).unwrap(),
+            r#"{"kind":"code_generation","wasm":true}"#
+        );
+        let roundtrip: PolicyCheck =
+            serde_json::from_str(r#"{"kind":"code_generation","wasm":false}"#).unwrap();
+        assert_eq!(roundtrip, PolicyCheck::CodeGeneration { wasm: false });
     }
 
     #[test]

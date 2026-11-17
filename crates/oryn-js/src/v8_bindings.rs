@@ -531,7 +531,7 @@ pub mod prompts;
 pub mod window_proxy;
 mod xhr_responses;
 mod xhr_sync;
-pub use global_events::{report_exception, report_script_exception};
+pub use global_events::{InitialWindowState, report_exception, report_script_exception};
 
 static NEXT_OBSERVER_REGISTRATION_ORDER: AtomicU64 = AtomicU64::new(1);
 
@@ -2531,6 +2531,14 @@ pub trait BindingLayoutProvider {
         None
     }
 
+    /// The provider-owned layout inputs behind `layout_revision`, without the
+    /// DOM journal cursor, for callers that examine the journal themselves.
+    /// `None` exactly when `layout_revision` is `None`, and for providers that
+    /// do not opt in.
+    fn layout_environment_without_journal(&self) -> Option<Vec<u64>> {
+        None
+    }
+
     fn compute_layout(
         &self,
         custom_states: &BTreeMap<NodeId, BTreeSet<String>>,
@@ -3704,17 +3712,35 @@ impl V8BindingState {
             }
         }))
     }
+    /// Receive polls (window, port, pending and broadcast) repeat on every
+    /// page poll. Each one is sent inside `InDocument`, where the parent checks
+    /// the exact root lifetime again, so a root that already completed its
+    /// lifetime registration on this transport does not register a second time
+    /// (see `native_platform::message_receive_creator`). Sends keep the
+    /// unconditional registration of `scoped_message_request`.
     pub fn scoped_message_receive(
         &self,
         request: crate::message_wire::MessageRequest,
     ) -> Result<crate::message_wire::MessageRequest, V8BindingError> {
-        self.scoped_message_request(request)
+        Ok(Self::message_request_in_document(
+            native_platform::message_receive_creator(self)?,
+            request,
+        ))
     }
     pub fn scoped_message_request(
         &self,
         request: crate::message_wire::MessageRequest,
     ) -> Result<crate::message_wire::MessageRequest, V8BindingError> {
-        Ok(match self.native_worker_creator()? {
+        Ok(Self::message_request_in_document(
+            self.native_worker_creator()?,
+            request,
+        ))
+    }
+    fn message_request_in_document(
+        creator: crate::worker_wire::Creator,
+        request: crate::message_wire::MessageRequest,
+    ) -> crate::message_wire::MessageRequest {
+        match creator {
             crate::worker_wire::Creator::Window {
                 target,
                 document_generation,
@@ -3726,7 +3752,7 @@ impl V8BindingState {
                 request: Box::new(request),
             },
             crate::worker_wire::Creator::Agent(_) => request,
-        })
+        }
     }
     pub fn native_shared_wait_delay(&self) -> Option<std::time::Duration> {
         #[cfg(unix)]
@@ -4115,6 +4141,7 @@ impl V8BindingState {
         if idb_delivery::running(self) {
             return Ok(0);
         }
+        stream_graph::collect_under_lease_pressure(scope, self);
         html_stream::resume(scope, self)?;
         flush_owned_idb(scope, self)?;
         apply_idb_payload_memory(scope, self)?;
@@ -4785,6 +4812,83 @@ impl V8BindingState {
     pub fn captured_css_images(&self) -> Vec<oryn_common::v4::PaintImageResource> {
         css_images::resources(self)
     }
+    /// Whether every input of this document's presented scene is covered by
+    /// `native_paint_revision`. Decoded image, canvas, bitmap-renderer and CSS
+    /// image pixels can change without a DOM journal entry, and a running CSS
+    /// animation or an unpublished CSSOM edit leaves the provider without a
+    /// layout revision. A document in any of those states is never answered
+    /// from a retained scene. Reads native state only; never enters V8.
+    pub fn native_scene_inputs_journaled(&self) -> bool {
+        self.layout_provider
+            .borrow()
+            .as_ref()
+            .is_none_or(|provider| provider.layout_revision().is_some())
+            && self.decoded_images.borrow().is_empty()
+            && self.canvas_images.borrow().is_empty()
+            && self.decoded_svg_images.borrow().is_empty()
+            && self
+                .bitmap_renderer_surfaces
+                .borrow()
+                .images()
+                .next()
+                .is_none()
+            && !css_images::pending(self)
+            && css_images::resources(self).is_empty()
+    }
+    /// Every journaled scene input of this document except the DOM journal
+    /// cursor: the fields `native_paint_revision` compares, with the provider
+    /// environment taken without its cursor. Two equal values mean that only
+    /// DOM journal entries can have changed the document's scene in between.
+    /// `None` when retired, when the provider does not report its inputs, or
+    /// when an input is not journaled (`native_scene_inputs_journaled`).
+    /// Reads native state only; never computes layout or enters V8.
+    pub fn native_scene_environment(&self) -> Option<Vec<u8>> {
+        if self.execution_retired() || !self.native_scene_inputs_journaled() {
+            return None;
+        }
+        let provider = self.layout_provider.borrow().clone()?;
+        let provider_environment = (
+            provider.layout_environment_without_journal()?,
+            provider.native_device_pixel_ratio().to_bits(),
+        );
+        let visual_viewport = self.native_visual_viewport_geometry_snapshot().ok()?;
+        let custom = self
+            .custom_states
+            .borrow()
+            .iter()
+            .map(|(node, states)| (node_key(*node), states.iter().cloned().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let scrolls = self
+            .element_scroll_offsets()
+            .into_iter()
+            .map(|(node, point)| (node_key(node), point))
+            .collect::<Vec<_>>();
+        let lifecycle = (
+            self.document_generation(),
+            self.document_stream_epoch(),
+            self.document_authority_epoch(),
+            self.execution_retired(),
+            self.execution_suspended(),
+        );
+        let animation_fingerprint = web_animations::paint_fingerprint(self);
+        let bitmap_renderer_revision = self
+            .bitmap_renderer_surfaces
+            .borrow()
+            .paint_revision()
+            .ok()?;
+        serde_json::to_vec(&(
+            self.layout.borrow().viewport,
+            self.document_scroll_offset(),
+            scrolls,
+            custom,
+            visual_viewport,
+            provider_environment,
+            lifecycle,
+            (animation_fingerprint.0, animation_fingerprint.1.as_slice()),
+            bitmap_renderer_revision,
+        ))
+        .ok()
+    }
 
     pub fn has_pending_images(&self) -> bool {
         css_images::pending(self)
@@ -5328,6 +5432,9 @@ impl V8BindingState {
                 }
                 stream_tee::pump(scope, self, stream_object_id)?;
                 pump_response_body(scope, self, stream_object_id)?;
+                if !done {
+                    request_body_read_ahead(scope, self, stream_object_id)?;
+                }
             }
             (
                 PendingPlatformOperation::XhrStart { xhr_id, generation },
@@ -7244,6 +7351,21 @@ impl V8BindingState {
                     .map_err(|_| V8BindingError::Allocation("Trusted Types native policy decision"))
             })
             .transpose()
+    }
+
+    /// Tell the native CSP owner that this realm attempted string (`eval`,
+    /// `Function`) or WebAssembly compilation. The owner evaluates script-src
+    /// and reports every violated policy to this realm. Hosts call this for
+    /// the report only: V8 has already decided from the realm's own policy.
+    /// The answer is `true` without a native policy owner and `false` when
+    /// the owner denies or cannot answer.
+    pub fn code_generation_allowed(&self, wasm: bool) -> bool {
+        !matches!(
+            self.check_trusted_types_policy(&crate::trusted_types::PolicyCheck::CodeGeneration {
+                wasm
+            }),
+            Ok(Some(false)) | Err(_)
+        )
     }
 
     pub fn configure_trusted_types(&self, config: TrustedTypesConfig) {
@@ -28314,6 +28436,73 @@ fn xhr_current_generation(state: &V8BindingState, id: u64, generation: u64) -> b
         matches!(&*record, PlatformObjectRecord::XMLHttpRequest(xhr) if xhr.generation == generation))
 }
 
+/// A network body reports a transport failure or its end only as the result
+/// of a host read, and host reads are otherwise issued only for a waiting
+/// read(). An author reader that has consumed everything delivered so far
+/// would therefore never see `closed` settle after a network error. Keep one
+/// host read outstanding for such a reader: at most one chunk is buffered
+/// ahead, and a terminal result closes or errors the stream as usual.
+fn request_body_read_ahead(
+    scope: &mut v8::PinScope,
+    state: &V8BindingState,
+    stream_id: u64,
+) -> Result<(), V8BindingError> {
+    let host = {
+        let Ok(mut record) = platform_object_mut(state, stream_id) else {
+            return Ok(());
+        };
+        let PlatformObjectRecord::ReadableStream(stream) = &mut *record else {
+            return Ok(());
+        };
+        if stream.closed
+            || stream.error.is_some()
+            || stream.host_read_pending
+            || stream.reader_id.is_none()
+            || stream.consumer.is_some()
+            || stream.tee.is_some()
+            || !stream.queue.is_empty()
+            || stream
+                .bytes
+                .as_ref()
+                .is_some_and(|bytes| !bytes.pending.is_empty() || bytes.close_requested)
+        {
+            None
+        } else {
+            let host = stream.host_stream_id;
+            if host.is_some() {
+                stream.host_read_pending = true;
+            }
+            host
+        }
+    };
+    let Some(host) = host else {
+        return Ok(());
+    };
+    if let Err(error) = submit_platform_operation(
+        state,
+        PlatformHostRequest::HttpRead {
+            stream_id: host,
+            max_bytes: 64 * 1024,
+        },
+        PendingPlatformOperation::BodyRead {
+            stream_object_id: stream_id,
+        },
+    ) {
+        // A refused read has already handed the host stream to cleanup.
+        if let Ok(mut record) = platform_object_mut(state, stream_id)
+            && let PlatformObjectRecord::ReadableStream(stream) = &mut *record
+        {
+            stream.host_read_pending = false;
+        }
+        let reason = readable_streams::type_error(scope, &error.to_string())?;
+        readable_streams::error(scope, state, stream_id, reason)?;
+        return Ok(());
+    }
+    // The pending read is native activity: root the stream until it completes
+    // so that its completion always finds the record.
+    stream_graph::refresh(scope, state)
+}
+
 // Shared native reader primitive. Service fetch streaming uses this directly,
 // avoiding author-modified reader prototypes and maintaining the same stream
 // lock, demand, disturbance, error, and host-read accounting as public read().
@@ -28362,6 +28551,7 @@ fn read_native_stream<'s>(
         readable_streams::settle_closed(scope, state, stream_id)?;
         readable_streams::pull(scope, state, stream_id)?;
         let value = owning_streams::materialize(scope, queued)?;
+        request_body_read_ahead(scope, state, stream_id)?;
         let result = read_result(scope, state, stream_id, false, value)?;
         return Ok(Some(resolved_promise(scope, result.into())?.into()));
     }
@@ -62514,6 +62704,7 @@ target.srcdoc='raw';
             Ok(match check {
                 crate::trusted_types::PolicyCheck::SinkRequired => true,
                 crate::trusted_types::PolicyCheck::Policy { .. } => true,
+                crate::trusted_types::PolicyCheck::CodeGeneration { .. } => true,
                 crate::trusted_types::PolicyCheck::Sink { .. } => !enforcing_hook.get(),
             })
         }));

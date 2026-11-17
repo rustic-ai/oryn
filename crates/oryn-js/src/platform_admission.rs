@@ -5,10 +5,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub const ACTIVE_LIMIT: usize = 32;
 pub const PENDING_LIMIT: usize = ACTIVE_LIMIT + 256;
 const QUEUED_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+// Collection attempts while a stream start waits for a lease: the first is
+// immediate, later ones back off so that live streams do not cause a GC storm.
+const LEASE_PRESSURE_RETRY: Duration = Duration::from_millis(250);
+const LEASE_PRESSURE_RETRY_LIMIT: Duration = Duration::from_secs(4);
 
 #[cfg(test)]
 mod tests;
@@ -65,12 +70,29 @@ impl State {
                         .count()
                     < ACTIVE_LIMIT)
     }
+    /// A queued start that only the release of an open stream can admit.
+    fn start_waits_for_stream(&self) -> bool {
+        !self.streams.is_empty()
+            && self.streams.len()
+                + self
+                    .active
+                    .values()
+                    .filter(|kind| matches!(kind, Kind::Start))
+                    .count()
+                >= ACTIVE_LIMIT
+            && self
+                .queued
+                .iter()
+                .any(|queued| matches!(Kind::of(&queued.request), Kind::Start))
+    }
 }
 
 pub struct AdmissionHost {
     host: Rc<dyn PlatformHost>,
     state: RefCell<State>,
     retired: Cell<bool>,
+    // Next due collection attempt and the current retry interval.
+    lease_pressure: Cell<Option<(Instant, Duration)>>,
 }
 impl AdmissionHost {
     pub fn new(host: Rc<dyn PlatformHost>) -> Self {
@@ -78,6 +100,7 @@ impl AdmissionHost {
             host,
             state: RefCell::new(State::default()),
             retired: Cell::new(false),
+            lease_pressure: Cell::new(None),
         }
     }
 
@@ -279,6 +302,26 @@ impl PlatformHost for AdmissionHost {
     }
     fn acknowledge_completion(&self, id: HostOperationId, accepted: bool) {
         self.host.acknowledge_completion(id, accepted);
+    }
+    fn take_stream_lease_pressure(&self) -> bool {
+        if self.retired.get() || !self.state.borrow().start_waits_for_stream() {
+            self.lease_pressure.set(None);
+            return false;
+        }
+        let now = Instant::now();
+        match self.lease_pressure.get() {
+            Some((due, _)) if now < due => false,
+            Some((_, interval)) => {
+                let interval = (interval * 2).min(LEASE_PRESSURE_RETRY_LIMIT);
+                self.lease_pressure.set(Some((now + interval, interval)));
+                true
+            }
+            None => {
+                self.lease_pressure
+                    .set(Some((now + LEASE_PRESSURE_RETRY, LEASE_PRESSURE_RETRY)));
+                true
+            }
+        }
     }
     fn submit(&self, id: HostOperationId, request: PlatformHostRequest) -> Result<(), String> {
         if self.retired.get() {

@@ -1110,6 +1110,7 @@ mod tests {
             initiator_url: None,
             referrer_policy: None,
             post: None,
+            before_unload_checked: false,
         }
     }
     fn failed_completion() -> FrameResourceCompletion<()> {
@@ -1421,6 +1422,7 @@ mod tests {
             initiator_url: None,
             referrer_policy: None,
             post: None,
+            before_unload_checked: false,
         };
         let state = oryn_common::navigation_request::NavigationRequestState {
             initiator_url: Some("https://original.test/private".into()),
@@ -1561,6 +1563,7 @@ mod tests {
             initiator_url: Some("https://example.test/source".into()),
             referrer_policy: None,
             post: None,
+            before_unload_checked: false,
         });
         sender
             .send(FrameResourceCompletion {
@@ -2104,6 +2107,7 @@ mod tests {
                 initiator_url: None,
                 referrer_policy: None,
                 post: None,
+                before_unload_checked: false,
             });
             sender
                 .send(FrameResourceCompletion {

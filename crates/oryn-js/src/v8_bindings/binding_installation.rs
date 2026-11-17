@@ -1491,6 +1491,12 @@ pub(super) fn publish_objects(
     ) {
         install_trusted_types(scope, context)?;
     }
+    if binding_global == BindingGlobal::Worker {
+        // ReportingObserver is [Exposed=(Window,Worker)]. The Window global
+        // installs it with its other native objects above; worker globals
+        // have no native report producer yet, so their queues stay empty.
+        reporting::install(scope, context)?;
+    }
     let fetch = v8::Function::new(scope, platform_fetch_callback)
         .ok_or(V8BindingError::Allocation("fetch function"))?;
     let name = v8::String::new(scope, "fetch").ok_or(V8BindingError::Allocation("fetch name"))?;

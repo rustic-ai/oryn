@@ -9,6 +9,8 @@ pub(super) struct PreparedSemanticSync {
     next: crate::dom::MutationCursor,
     interactive: bool,
     complete: bool,
+    // Start of this draft; its publication paces later background drafts.
+    started: Instant,
     history: Option<(
         crate::host::NativeHistoryReceipt,
         PreparedNavigationHistoryUpdate,
@@ -23,11 +25,86 @@ pub(super) struct RetiredSemanticPublication {
     _document: Option<ParsedDocument>,
 }
 
+/// Pacing of projections which no consumer asked for.
+///
+/// The page task scheduler and automatic painting used to rebuild the whole
+/// semantic projection whenever the DOM had changed, which is quadratic while
+/// a large document streams in. Lifecycle publication, history publication and
+/// every explicit consumer (observations, commands, WebDriver completion,
+/// layout that actually recomputed) still project immediately; only the
+/// remaining background projections of a large retained graph are spaced so
+/// that they use a bounded share of the page's time.
+#[cfg(feature = "v8-host")]
+#[derive(Debug, Default)]
+pub(super) struct SemanticSyncPacing {
+    /// True only around the scheduler's own projection and layout steps.
+    page_task: bool,
+    /// A consumer is waiting on the projection; the next background step
+    /// projects. Cleared by the next published projection.
+    demanded: bool,
+    /// Document generation of the last published projection and the earliest
+    /// time at which an unrequested projection of it may start.
+    resume: Option<(u64, Instant)>,
+}
+
+#[cfg(feature = "v8-host")]
+impl SemanticSyncPacing {
+    /// Smaller retained graphs are always projected: their cost is bounded
+    /// and their behavior is exactly the previous one.
+    const MIN_RETAINED_NODES: usize = 1024;
+    /// A background projection is followed by a pause of this multiple of its
+    /// own cost, so background projection uses at most one fifth of the time.
+    const COST_MULTIPLE: u32 = 4;
+    /// Upper bound of one pause, however expensive the projection was.
+    const MAX_PAUSE: Duration = Duration::from_secs(1);
+
+    pub(super) fn demand(&mut self) {
+        self.demanded = true;
+    }
+
+    fn published(&mut self, generation: u64, started: Instant) {
+        let now = Instant::now();
+        let pause = now
+            .saturating_duration_since(started)
+            .saturating_mul(Self::COST_MULTIPLE)
+            .min(Self::MAX_PAUSE);
+        self.resume = Some((generation, now + pause));
+        self.demanded = false;
+    }
+
+    fn defers(&self, generation: u64, retained_nodes: usize, now: Instant) -> bool {
+        !self.demanded
+            && retained_nodes >= Self::MIN_RETAINED_NODES
+            && self
+                .resume
+                .is_some_and(|(owner, resume)| owner == generation && now < resume)
+    }
+}
+
 impl PageState {
+    /// Run one scheduler-owned projection or layout step. Inside it an
+    /// unchanged projection is reused and an unrequested projection of a
+    /// large document may be deferred; see `SemanticSyncPacing`.
+    #[cfg(feature = "v8-host")]
+    pub(super) fn with_page_task_projection<T>(&mut self, step: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.semantic_sync_pacing.page_task, true);
+        let result = step(self);
+        self.semantic_sync_pacing.page_task = previous;
+        result
+    }
+
     #[cfg(feature = "v8-host")]
     pub(super) fn sync_executable_semantics(&mut self) -> Result<(), RuntimeError> {
         if self.terminal_close_requested() {
             return Err(RuntimeError::PageTaskYield);
+        }
+        // A scheduler step or automatic painting with a bound terminal owner
+        // may reuse or defer the projection. Unknown ownership keeps its
+        // previous behavior below, including failing closed in the full path.
+        if (self.semantic_sync_pacing.page_task || self.presentation.building)
+            && self.page_task_terminal_control.controller().is_some()
+        {
+            return self.sync_background_semantics();
         }
         // Only automatic painting may reuse the preceding publication. Explicit
         // observations keep their full fallible projection/admission contract.
@@ -55,6 +132,102 @@ impl PageState {
         self.commit_prepared_semantics(prepared)
     }
 
+    /// The scheduler and automatic painting need lifecycle and history
+    /// publication from this step; the graph itself is read by consumers
+    /// which project on their own (`refresh_semantic_observation`, action
+    /// execution, WebDriver completion, recomputed layout).
+    #[cfg(feature = "v8-host")]
+    fn sync_background_semantics(&mut self) -> Result<(), RuntimeError> {
+        let settled = self
+            .executable
+            .as_ref()
+            .zip(self.document.as_ref())
+            .and_then(|(executable, document)| {
+                let lifecycle_pending = self.pending_navigation_response.is_none()
+                    && ((!self.lifecycle.contains(&LifecycleState::DomContentLoaded)
+                        && executable.navigation_document_interactive())
+                        || (!self.lifecycle.contains(&LifecycleState::Load)
+                            && executable.navigation_document_load_complete()));
+                if lifecycle_pending
+                    || (self.frame_scope.is_none()
+                        && executable.peek_navigation_history_update().is_some())
+                {
+                    return None;
+                }
+                let current = executable.semantic_projection_current(
+                    &self.semantic_graph,
+                    document,
+                    self.document_generation,
+                );
+                // Response completion reads the published document as soon as
+                // the parser has settled; it must not find an older snapshot.
+                if !current
+                    && self.pending_navigation_response.is_some()
+                    && !executable.parser_pending()
+                {
+                    return None;
+                }
+                Some(current)
+            });
+        let reusable = match settled {
+            None => false,
+            Some(true) => true,
+            // Frame scopes replace their snapshot before this step and always
+            // project. A root projection of this generation may wait.
+            Some(false) => {
+                self.frame_scope.is_none()
+                    && self
+                        .semantic_graph
+                        .retained_projection_nodes(self.document_generation)
+                        .is_some_and(|nodes| {
+                            self.semantic_sync_pacing.defers(
+                                self.document_generation,
+                                nodes,
+                                Instant::now(),
+                            )
+                        })
+            }
+        };
+        if !reusable {
+            let Some(prepared) = self.prepare_executable_semantics()? else {
+                return Ok(());
+            };
+            return self.commit_prepared_semantics(prepared);
+        }
+        // A scheduler step keeps the close-admission phase of a projection, so
+        // terminal handoff observes this step exactly where it did before.
+        let _close_phase = self
+            .semantic_sync_pacing
+            .page_task
+            .then(|| crate::ipc_progress::close_admission::phase("semantic_projection"));
+        if self.terminal_close_requested() {
+            return Err(RuntimeError::PageTaskYield);
+        }
+        self.executable
+            .as_mut()
+            .ok_or(RuntimeError::EvaluationUnavailable)?
+            .with_semantic_retained_admission(|admission| {
+                admission
+                    .checkpoint()
+                    .map_err(crate::semantic::SemanticPreparationError::Admission)
+            })
+            .map_err(|error| {
+                RuntimeError::Semantic(format!("unchanged semantic owner: {error:?}"))
+            })?;
+        if self.terminal_close_requested() {
+            return Err(RuntimeError::PageTaskYield);
+        }
+        crate::native_timing::count(
+            if settled == Some(true) {
+                "page.semantic_sync_unchanged"
+            } else {
+                "page.semantic_sync_deferred"
+            },
+            1,
+        );
+        Ok(())
+    }
+
     /// Caller-owned semantic draft. Journal/history/diagnostic custody remains
     /// with the executable until the complete projection is admitted.
     #[cfg(feature = "v8-host")]
@@ -66,6 +239,7 @@ impl PageState {
         if self.terminal_close_requested() {
             return Err(RuntimeError::PageTaskYield);
         }
+        let started = Instant::now();
         let Some(executable) = self.executable.as_ref() else {
             return Ok(None);
         };
@@ -156,6 +330,7 @@ impl PageState {
             document,
             next: batch.next,
             history,
+            started,
             interactive: executable.navigation_document_interactive(),
             complete: executable.navigation_document_load_complete(),
         }))
@@ -244,6 +419,7 @@ impl PageState {
             document,
             next,
             history,
+            started,
             ..
         } = prepared.take().unwrap();
         let retired = history.map(|(_, plan)| self.commit_navigation_history_update(plan));
@@ -301,6 +477,8 @@ impl PageState {
             );
         }
         crate::native_timing::count("page.semantic_sync", 1);
+        self.semantic_sync_pacing
+            .published(self.document_generation, started);
         Ok(RetiredSemanticPublication {
             _cache: retired,
             _navigation: retired_navigation,
@@ -677,5 +855,50 @@ impl PageState {
             upserted,
             removed: removed.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(all(test, feature = "v8-host"))]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn only_large_current_unrequested_projections_are_paced() {
+        let minimum = SemanticSyncPacing::MIN_RETAINED_NODES;
+        let mut pacing = SemanticSyncPacing::default();
+        assert!(!pacing.defers(7, usize::MAX, Instant::now()));
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        pacing.published(7, started);
+        let (owner, resume) = pacing.resume.unwrap();
+        assert_eq!(owner, 7);
+        // The pause is a multiple of the measured cost and is bounded.
+        assert!(resume.saturating_duration_since(started) >= Duration::from_millis(25));
+        assert!(resume.saturating_duration_since(Instant::now()) <= SemanticSyncPacing::MAX_PAUSE);
+        let before = resume - Duration::from_millis(1);
+        assert!(pacing.defers(7, minimum, before));
+        assert!(!pacing.defers(7, minimum, resume));
+        assert!(!pacing.defers(7, minimum - 1, before));
+        assert!(!pacing.defers(8, minimum, before));
+        pacing.demand();
+        assert!(!pacing.defers(7, minimum, before));
+        pacing.published(7, Instant::now());
+        assert!(!pacing.demanded);
+    }
+
+    #[test]
+    fn expensive_projection_pause_is_capped() {
+        let mut pacing = SemanticSyncPacing::default();
+        let published = Instant::now();
+        // An hour-long draft still pauses background work for at most the cap.
+        let started = published
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(published);
+        pacing.published(3, started);
+        let (_, resume) = pacing.resume.unwrap();
+        assert!(
+            resume.saturating_duration_since(published)
+                <= SemanticSyncPacing::MAX_PAUSE + Duration::from_secs(1)
+        );
     }
 }

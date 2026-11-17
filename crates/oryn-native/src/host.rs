@@ -588,6 +588,43 @@ mod raw_v8 {
     struct DocumentCodePolicy {
         trusted_types: oryn_js::trusted_types::TrustedTypesConfig,
         allow_eval: bool,
+        /// CSP `'wasm-unsafe-eval'` or `'unsafe-eval'` in every enforced policy.
+        allow_wasm: bool,
+        /// Some policy, enforced or report-only, lacks both keywords, so an
+        /// allowed WebAssembly compilation still owes a violation report.
+        report_wasm: bool,
+    }
+
+    /// Realms whose WebAssembly compilation owes a CSP report. The V8 callback
+    /// only records them; the host issues the reports after V8 has returned.
+    #[derive(Default)]
+    struct WasmCodeGenerationReports(Vec<std::rc::Weak<V8BindingState>>);
+
+    /// V8 consults this, never the string-code-generation flag, before it
+    /// compiles WebAssembly bytes. The decision belongs to the compiling
+    /// realm's document or worker policy; a realm without a policy keeps the
+    /// same default as string code generation (allowed).
+    unsafe extern "C" fn allow_wasm_code_generation(
+        context: v8::Local<v8::Context>,
+        _source: v8::Local<v8::String>,
+    ) -> bool {
+        let Some(policy) = context.get_slot::<DocumentCodePolicy>() else {
+            return true;
+        };
+        // The decision is the slot's alone. A blocked or report-only
+        // compilation is only recorded here: V8 is about to throw, so the
+        // report is issued later by `report_wasm_code_generation`.
+        if (!policy.allow_wasm || policy.report_wasm)
+            && let Some(state) = context.get_slot::<V8BindingState>()
+        {
+            v8::callback_scope!(unsafe scope, context);
+            if let Some(reports) = scope.get_slot_mut::<WasmCodeGenerationReports>()
+                && reports.0.len() < 64
+            {
+                reports.0.push(Rc::downgrade(&state));
+            }
+        }
+        policy.allow_wasm
     }
 
     /// Identity allocation belongs to the isolate so native callbacks can create
@@ -2256,7 +2293,7 @@ mod raw_v8 {
         creating: BTreeSet<(EnvironmentId, NodeId)>,
     }
 
-    /// Container attributes the parent bound to one frame document. The
+    /// Container attributes the parent holds for one frame document. The
     /// parent keeps this snapshot for the lifetime of that document identity
     /// and rejects a different one, so a repeated binding of the same document
     /// must present it again rather than attributes the page changed since.
@@ -2267,6 +2304,27 @@ mod raw_v8 {
         allow: String,
         source: String,
         sandbox: Option<String>,
+    }
+
+    /// The frame context's copy of the parent's record. The parent changes
+    /// `allow` and `source` of a bound document only through
+    /// `UpdateFrameContainerPolicy`; the live refresh that sends it writes the
+    /// same values here, so a later binding of that document presents what the
+    /// parent holds now. The sandbox stays the one bound with the document.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct BoundContainerPolicyCell(RefCell<Option<BoundContainerPolicy>>);
+
+    #[cfg(unix)]
+    fn bound_container_policy_cell(
+        context: v8::Local<v8::Context>,
+    ) -> Rc<BoundContainerPolicyCell> {
+        if let Some(cell) = context.get_slot::<BoundContainerPolicyCell>() {
+            return cell;
+        }
+        let cell = Rc::new(BoundContainerPolicyCell::default());
+        context.set_slot(cell.clone());
+        cell
     }
 
     /// Register native browsing-context ownership from an entered V8 scope.
@@ -2361,18 +2419,24 @@ mod raw_v8 {
         // changed. Those changes apply to the next document, not this one.
         let document_generation: u64 = state.document_generation();
         let stream_epoch: u64 = state.document_authority_epoch();
-        let (container_allow, container_source, container_sandbox) =
-            match context.get_slot::<BoundContainerPolicy>().filter(|bound| {
+        let bound_container = bound_container_policy_cell(context);
+        let rebound = bound_container
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|bound| {
                 bound.document_generation == document_generation
                     && bound.stream_epoch == stream_epoch
-            }) {
-                Some(bound) => (
+            })
+            .map(|bound| {
+                (
                     bound.allow.clone(),
                     bound.source.clone(),
                     bound.sandbox.clone(),
-                ),
-                None => (container_allow, container_source, container_sandbox),
-            };
+                )
+            });
+        let (container_allow, container_source, container_sandbox) =
+            rebound.unwrap_or((container_allow, container_source, container_sandbox));
         match endpoint
             .client
             .request(ContextServiceRequest::InheritFrameWorkerPolicy {
@@ -2394,13 +2458,13 @@ mod raw_v8 {
                 hide_nonces,
                 automatic_features_allowed,
             }) => {
-                context.set_slot(Rc::new(BoundContainerPolicy {
+                *bound_container.0.borrow_mut() = Some(BoundContainerPolicy {
                     document_generation,
                     stream_epoch,
                     allow: container_allow.clone(),
                     source: container_source.clone(),
                     sandbox: container_sandbox,
-                }));
+                });
                 state.set_automatic_features_allowed(
                     state.automatic_features_allowed() && automatic_features_allowed,
                 );
@@ -2738,6 +2802,7 @@ mod raw_v8 {
         {
             let lifetime = Rc::downgrade(&lifetime);
             let cached = RefCell::new(None);
+            let bound_container = bound_container_policy_cell(child);
             child_state.set_native_container_policy_refresh(Rc::new(move |state| {
                 let lifetime = lifetime
                     .upgrade()
@@ -2822,6 +2887,17 @@ mod raw_v8 {
                         source,
                     }) {
                     Ok(ContextServiceResponse::NavigationAuthorized) => {
+                        // The parent's record for this document now holds
+                        // these live values; keep the bound copy equal to it.
+                        if let Some(bound) =
+                            bound_container.0.borrow_mut().as_mut().filter(|bound| {
+                                bound.document_generation == state.document_generation()
+                                    && bound.stream_epoch == state.document_authority_epoch()
+                            })
+                        {
+                            bound.allow = snapshot.2.clone();
+                            bound.source = snapshot.3.clone();
+                        }
                         *cached.borrow_mut() = Some(snapshot);
                         Ok(())
                     }
@@ -4592,6 +4668,85 @@ mod raw_v8 {
         }
     }
 
+    /// rusty_v8 exposes no ModifyCodeGenerationFromStrings hook, so V8 rejects
+    /// `eval` and `Function` in a context whose policy forbids string
+    /// compilation without telling the host, and the CSP owner never learns of
+    /// the violation. While a context is in that state its two string compilers
+    /// are fronted by forwarding proxies that first notify the native CSP
+    /// owner. V8 still performs the block: the proxies decide nothing and
+    /// compile nothing. The installer returns the function that removes them.
+    const CODE_GENERATION_GATE: &str = r#"(function(report){'use strict';
+const nativeEval=globalThis.eval,NativeFunction=globalThis.Function;
+if(typeof nativeEval!=='function'||typeof NativeFunction!=='function')return undefined;
+const apply=Reflect.apply,construct=Reflect.construct,define=Object.defineProperty;
+const put=(object,name,value)=>define(object,name,{value,writable:true,enumerable:false,configurable:true});
+const evalGate=new Proxy(nativeEval,{apply(target,self,args){if(typeof args[0]==='string')report();return apply(target,self,args)}});
+const functionGate=new Proxy(NativeFunction,{apply(target,self,args){report();return apply(target,self,args)},construct(target,args,newTarget){report();return construct(target,args,newTarget)}});
+put(globalThis,'eval',evalGate);put(globalThis,'Function',functionGate);put(NativeFunction.prototype,'constructor',functionGate);
+return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(globalThis.Function===functionGate)put(globalThis,'Function',NativeFunction);if(NativeFunction.prototype.constructor===functionGate)put(NativeFunction.prototype,'constructor',NativeFunction)};
+})"#;
+
+    /// Reports blocked string compilation for the realm that owns the gate.
+    /// The decision is read from the context's native policy, never from the
+    /// caller, and the result is ignored because V8 throws the EvalError.
+    fn code_generation_report_callback(
+        scope: &mut v8::PinScope,
+        _: v8::FunctionCallbackArguments,
+        _: v8::ReturnValue,
+    ) {
+        let context = scope.get_current_context();
+        if context
+            .get_slot::<DocumentCodePolicy>()
+            .is_none_or(|policy| policy.allow_eval)
+        {
+            return;
+        }
+        if let Some(state) = context.get_slot::<V8BindingState>() {
+            let _ = state.code_generation_allowed(false);
+        }
+    }
+
+    /// Bring the entered context's string-compiler gate in line with its
+    /// policy. Failure only loses the report; V8 keeps enforcing the block.
+    fn sync_code_generation_gate(
+        scope: &mut v8::PinScope,
+        context: v8::Local<v8::Context>,
+        allow_eval: bool,
+    ) {
+        v8::tc_scope!(let scope, scope);
+        let Some(name) = v8::String::new(scope, "oryn.csp.code_generation_gate") else {
+            return;
+        };
+        let key = v8::Private::for_api(scope, Some(name));
+        let global = context.global(scope);
+        let installed = global
+            .get_private(scope, key)
+            .and_then(|value| value.try_cast::<v8::Function>().ok());
+        let receiver: v8::Local<v8::Value> = v8::undefined(scope).into();
+        if allow_eval {
+            if let Some(restore) = installed {
+                let _ = restore.call(scope, receiver, &[]);
+                let _ = global.delete_private(scope, key);
+            }
+        } else if installed.is_none()
+            && let Some(source) = v8::String::new(scope, CODE_GENERATION_GATE)
+        {
+            let install = v8::Script::compile(scope, source, None)
+                .and_then(|script| script.run(scope))
+                .and_then(|value| value.try_cast::<v8::Function>().ok());
+            let report = v8::Function::new(scope, code_generation_report_callback);
+            if let (Some(install), Some(report)) = (install, report)
+                && let Some(restore) = install.call(scope, receiver, &[report.into()])
+                && restore.is_function()
+            {
+                let _ = global.set_private(scope, key, restore);
+            }
+        }
+        if scope.has_caught() {
+            scope.reset();
+        }
+    }
+
     fn install_native_document(
         scope: &mut v8::PinScope<'_, '_, ()>,
         context: v8::Local<v8::Context>,
@@ -4976,6 +5131,7 @@ mod raw_v8 {
             state.configure_trusted_types(policy.trusted_types.clone());
             context.set_allow_generation_from_strings(policy.allow_eval);
             context.set_slot(Rc::new(policy.clone()));
+            sync_code_generation_gate(scope, context, policy.allow_eval);
         }
         install_local_document_provenance(scope, context, &state)?;
         if context
@@ -5208,6 +5364,12 @@ mod raw_v8 {
     struct NativeRootProxyLineage(RealmId);
     struct NativeRootGeneration(u64);
     struct NativeInitialDocument(bool);
+    /// Listeners, event handlers and expandos of an initial about:blank
+    /// Window whose first same-origin Document keeps that Window in HTML.
+    /// Staged on the successor root context by `create_navigation_root` and
+    /// consumed once that context's runtime bootstrap has finished.
+    #[cfg(unix)]
+    struct NativeInitialWindowCarryOver(RefCell<Option<oryn_js::v8_bindings::InitialWindowState>>);
     struct NativeNavigationTimingSeed {
         record: oryn_js::navigation_timing::NavigationTiming,
         url: String,
@@ -6406,6 +6568,34 @@ mod raw_v8 {
             };
             let origin = Origin::from_native_authority(&serialized, opaque_key.as_deref())
                 .map_err(|error| HostError::Execution(error.into()))?;
+            // HTML reuses the Window of an initial about:blank Document for a
+            // same-origin successor. This root gets a new global behind the
+            // same WindowProxy, so carry the author-visible Window state over
+            // instead. Only a tuple origin can match, and the parent must
+            // still record the opener after committing the response policy:
+            // a browsing context group switch has severed it, and without an
+            // opener no other Window holds this WindowProxy.
+            let reuse_initial_window = !origin.is_opaque()
+                && self.binding_states.get(&previous).is_some_and(|state| {
+                    !state.execution_retired()
+                        && state.navigation_initial_document()
+                        && state.document_stream_epoch() == 0
+                })
+                && self
+                    .realm_descriptor(previous)
+                    .is_some_and(|realm| realm.origin == origin)
+                && matches!(
+                    client.request(ContextServiceRequest::NativeWindowGroup {
+                        source_page_id: page_id,
+                        target_page_id: page_id,
+                        expected: None,
+                    }),
+                    Ok(ContextServiceResponse::NativeWindowGroup {
+                        opener: Some(_),
+                        live: true,
+                        ..
+                    })
+                );
             self.isolate
                 .get_slot::<NativeRealmIdentities>()
                 .unwrap()
@@ -6433,6 +6623,22 @@ mod raw_v8 {
                 let closing = old
                     .get_slot::<NativeWindowLifecycle>()
                     .is_some_and(|window| window.closed.get());
+                // Capture before the WindowProxy leaves the initial global.
+                // document.open() ends the initial about:blank state.
+                let carried = if reuse_initial_window
+                    && old
+                        .get_slot::<NativeInitialDocument>()
+                        .is_some_and(|initial| initial.0)
+                    && let Some(state) = old.get_slot::<V8BindingState>()
+                    && !state.execution_retired()
+                    && state.navigation_initial_document()
+                    && state.document_stream_epoch() == 0
+                {
+                    let scope = &mut v8::ContextScope::new(scope, old);
+                    Some(state.capture_initial_window_state(scope))
+                } else {
+                    None
+                };
                 let proxy = v8::Global::new(scope, old.global(scope));
                 if preserve_microtasks {
                     oryn_js::v8_context_bridge::detach_global_preserving_microtasks(scope, old);
@@ -6465,6 +6671,11 @@ mod raw_v8 {
                         local.set_slot(Rc::new(NativeRootGeneration(document_generation)));
                         local.set_slot(Rc::new(oryn_js::realm::SecureContextState(secure_context)));
                         local.set_slot(Rc::new(NativeInitialDocument(initial_document)));
+                        if let Some(carried) = carried {
+                            local.set_slot(Rc::new(NativeInitialWindowCarryOver(RefCell::new(
+                                Some(carried),
+                            ))));
+                        }
                         Ok((realm, context))
                     }
                     Err(error) => {
@@ -6649,6 +6860,8 @@ mod raw_v8 {
             isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
             isolate.set_host_import_module_with_phase_dynamically_callback(dynamic_import);
             isolate.set_host_initialize_import_meta_object_callback(initialize_import_meta);
+            isolate.set_allow_wasm_code_generation_callback(allow_wasm_code_generation);
+            isolate.set_slot(WasmCodeGenerationReports::default());
             isolate.set_slot(crate::navigation_timing_custody::Budget::default());
             isolate.set_slot(PromiseRejections::default());
             isolate.set_slot(ModuleErrorReports::default());
@@ -9553,6 +9766,31 @@ mod raw_v8 {
                 .schedule_refresh_header(scope, value)
                 .map_err(|error| crate::host::host_execution_error(&error))
         }
+        /// Shared declarative refresh steps for a parser-inserted
+        /// `<meta http-equiv=refresh>` of the Document active in `realm`.
+        /// Scheduling is idempotent per Document and input stream.
+        pub fn schedule_meta_refresh(
+            &mut self,
+            realm: RealmId,
+            content: &str,
+        ) -> Result<(), HostError> {
+            let state = self
+                .binding_states
+                .get(&realm)
+                .cloned()
+                .ok_or_else(|| HostError::Execution("refresh owner unavailable".into()))?;
+            let context = self
+                .contexts
+                .get(&realm)
+                .cloned()
+                .ok_or_else(|| HostError::Execution("refresh context unavailable".into()))?;
+            v8::scope!(let scope,&mut self.isolate);
+            let context = v8::Local::new(scope, &context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            state
+                .schedule_refresh_header(scope, content)
+                .map_err(|error| crate::host::host_execution_error(&error))
+        }
         pub fn constrain_storage_access_allowed(&self, allowed: bool) -> Result<(), HostError> {
             let state = self.binding_states.get(&self.active_realm).ok_or_else(|| {
                 HostError::Execution("active storage access owner unavailable".into())
@@ -10093,8 +10331,84 @@ mod raw_v8 {
             context.set_slot(Rc::new(DocumentCodePolicy {
                 trusted_types: config,
                 allow_eval: allow_string_code_generation,
+                // Fail closed until the owner supplies the WebAssembly
+                // decision: 'unsafe-eval' also grants WebAssembly, and its
+                // absence must not grant it by default.
+                allow_wasm: allow_string_code_generation,
+                report_wasm: false,
+            }));
+            let scope = &mut v8::ContextScope::new(handle_scope, context);
+            sync_code_generation_gate(scope, context, allow_string_code_generation);
+            Ok(())
+        }
+
+        /// Record the active realm's CSP decision for WebAssembly byte
+        /// compilation. Call after `configure_trusted_types`, which resets it
+        /// to the string-code-generation decision.
+        pub fn configure_wasm_code_generation(&mut self, allow: bool) -> Result<(), HostError> {
+            let context = self
+                .contexts
+                .get(&self.active_realm)
+                .ok_or_else(|| HostError::Execution("active realm context is unavailable".into()))?
+                .clone();
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let context = v8::Local::new(handle_scope, &context);
+            let policy = context.get_slot::<DocumentCodePolicy>().ok_or_else(|| {
+                HostError::Execution("active realm code policy is not configured".into())
+            })?;
+            context.set_slot(Rc::new(DocumentCodePolicy {
+                trusted_types: policy.trusted_types.clone(),
+                allow_eval: policy.allow_eval,
+                allow_wasm: allow,
+                report_wasm: policy.report_wasm,
             }));
             Ok(())
+        }
+
+        /// Record whether an allowed WebAssembly compilation in the active
+        /// realm still owes a violation (a report-only policy lacks the
+        /// keyword). It never changes the decision. A realm without a code
+        /// policy has nothing to report.
+        pub fn configure_wasm_code_generation_report(
+            &mut self,
+            report: bool,
+        ) -> Result<(), HostError> {
+            let context = self
+                .contexts
+                .get(&self.active_realm)
+                .ok_or_else(|| HostError::Execution("active realm context is unavailable".into()))?
+                .clone();
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let context = v8::Local::new(handle_scope, &context);
+            if let Some(policy) = context.get_slot::<DocumentCodePolicy>() {
+                context.set_slot(Rc::new(DocumentCodePolicy {
+                    trusted_types: policy.trusted_types.clone(),
+                    allow_eval: policy.allow_eval,
+                    allow_wasm: policy.allow_wasm,
+                    report_wasm: report,
+                }));
+            }
+            Ok(())
+        }
+
+        /// Issue the CSP reports owed for WebAssembly compilations recorded by
+        /// the code-generation callback. The native CSP owner of each realm
+        /// evaluates its own policy and publishes the violations to that realm
+        /// (document or WorkerGlobalScope); the answer is not used, because the
+        /// compilation was already decided from the realm's policy slot.
+        fn report_wasm_code_generation(&mut self) {
+            let Some(pending) = self
+                .isolate
+                .get_slot_mut::<WasmCodeGenerationReports>()
+                .map(|reports| std::mem::take(&mut reports.0))
+            else {
+                return;
+            };
+            for state in pending.iter().filter_map(std::rc::Weak::upgrade) {
+                if !state.execution_retired() {
+                    let _ = state.code_generation_allowed(true);
+                }
+            }
         }
 
         #[cfg(unix)]
@@ -12513,6 +12827,39 @@ mod raw_v8 {
             Ok(begin_runtime_bootstrap(context))
         }
 
+        /// Give a root that replaced a same-origin initial about:blank
+        /// Document the listeners, handlers and expandos of that initial
+        /// Window. Runs after the helpers exist and before any author code of
+        /// the new Document. A failure leaves the navigation intact.
+        #[cfg(unix)]
+        fn adopt_initial_window_carry_over(&mut self, context: &v8::Global<v8::Context>) {
+            v8::scope!(let handles,&mut self.isolate);
+            let context = v8::Local::new(handles, context);
+            let Some(slot) = context.get_slot::<NativeInitialWindowCarryOver>() else {
+                return;
+            };
+            let carried = slot.0.borrow_mut().take();
+            let Some(carried) = carried else {
+                return;
+            };
+            let Some(state) = context.get_slot::<V8BindingState>() else {
+                return;
+            };
+            let captured = (carried.listener_count(), carried.property_count());
+            let scope = &mut v8::ContextScope::new(handles, context);
+            let outcome = state.adopt_initial_window_state(scope, carried);
+            crate::native_timing::point(
+                "initial_window_state_adopted",
+                serde_json::json!({
+                    "captured_listeners": captured.0,
+                    "captured_properties": captured.1,
+                    "adopted_listeners": outcome.as_ref().ok().map(|counts| counts.0),
+                    "adopted_properties": outcome.as_ref().ok().map(|counts| counts.1),
+                    "error": outcome.as_ref().err().map(ToString::to_string),
+                }),
+            );
+        }
+
         pub(crate) fn install_runtime_bootstrap(
             &mut self,
             runtime: &str,
@@ -12550,6 +12897,10 @@ mod raw_v8 {
                 let scope = &mut v8::ContextScope::new(handles, context);
                 finish_runtime_bootstrap(scope, context)
             })();
+            #[cfg(unix)]
+            if result.is_ok() {
+                self.adopt_initial_window_carry_over(&context);
+            }
             if result.is_err() {
                 bootstrap.phase.set(RuntimeBootstrapPhase::Failed);
                 bootstrap.poll.borrow_mut().take();
@@ -20413,6 +20764,71 @@ mod raw_v8 {
 
         #[cfg(unix)]
         #[test]
+        fn navigation_root_of_a_committed_document_carries_no_window_state() {
+            let context = crate::Browser::in_process_with_config(Default::default()).new_context();
+            let page = context.new_page();
+            let first_url = Url::parse("https://example.test/first").unwrap();
+            context
+                .install_document_security(page.page_id(), first_url.to_string(), &[])
+                .unwrap();
+            let client = SharedContextClient::direct(context.clone(), page.page_id());
+            let mut host = RawV8Host::new_with_network_context_and_heap_limit(
+                None,
+                Some(first_url),
+                client.clone(),
+                page.page_id(),
+                256 * 1024 * 1024,
+            )
+            .unwrap();
+            let first = host.active_realm();
+            let generation = host.realm_descriptor(first).unwrap().document_generation;
+            host.install_dom(
+                Rc::new(RefCell::new(
+                    oryn_dom::html::parse("<p>First</p>")
+                        .into_runtime()
+                        .unwrap(),
+                )),
+                generation,
+            )
+            .unwrap();
+            // Same origin, but the predecessor is not an initial about:blank
+            // Document: HTML creates a new Window and nothing may follow it.
+            host.execute("globalThis.keptObject={value:29};onload=()=>{}")
+                .unwrap();
+            let second_url = Url::parse("https://example.test/second").unwrap();
+            context
+                .install_document_security(page.page_id(), second_url.to_string(), &[])
+                .unwrap();
+            let second = host
+                .create_navigation_root(first, None, Some(second_url), client, page.page_id())
+                .unwrap();
+            assert_ne!(first, second);
+            {
+                v8::scope!(let scope,&mut host.isolate);
+                let context = v8::Local::new(scope, &host.contexts[&second]);
+                assert!(context.get_slot::<NativeInitialWindowCarryOver>().is_none());
+            }
+            let generation = host.realm_descriptor(second).unwrap().document_generation;
+            host.install_dom(
+                Rc::new(RefCell::new(
+                    oryn_dom::html::parse("<p>Second</p>")
+                        .into_runtime()
+                        .unwrap(),
+                )),
+                generation,
+            )
+            .unwrap();
+            host.install_runtime_bootstrap("globalThis.__oryn_poll_context=()=>{}", "")
+                .unwrap();
+            assert_eq!(
+                host.evaluate_string("typeof keptObject+':'+String(onload)")
+                    .unwrap(),
+                "undefined:null"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn root_authority_is_installed_before_bindings_and_hidden_from_author_bridge() {
             let context = crate::Browser::in_process_with_config(Default::default()).new_context();
             let page = context.new_page();
@@ -23435,6 +23851,50 @@ mod raw_v8 {
         }
 
         #[test]
+        fn webassembly_code_generation_follows_the_realm_code_policy() {
+            let mut host = host();
+            host.install_dom(Rc::new(RefCell::new(oryn_dom::DomRuntime::new())), 1)
+                .unwrap();
+            let sync = "(()=>{try{new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));return 'compiled'}catch(error){return error.name}})()";
+            // No policy: the same default as string code generation.
+            assert_eq!(host.evaluate_string(sync).unwrap(), "compiled");
+            // Neither 'unsafe-eval' nor 'wasm-unsafe-eval'.
+            host.configure_trusted_types(Default::default(), false)
+                .unwrap();
+            assert_eq!(host.evaluate_string(sync).unwrap(), "CompileError");
+            host.execute("globalThis.wasmAsync='pending';WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0])).then(()=>{wasmAsync='compiled'},error=>{wasmAsync=error.name})")
+                .unwrap();
+            host.run_microtask_checkpoint().unwrap();
+            assert_eq!(host.evaluate_string("wasmAsync").unwrap(), "CompileError");
+            // 'wasm-unsafe-eval' alone grants WebAssembly but not eval.
+            host.configure_wasm_code_generation(true).unwrap();
+            assert_eq!(host.evaluate_string(sync).unwrap(), "compiled");
+            assert_eq!(
+                host.evaluate_string(
+                    "(()=>{try{eval('1');return 'evaluated'}catch(error){return error.name}})()"
+                )
+                .unwrap(),
+                "EvalError"
+            );
+            // A child realm inherits its creator's decision.
+            host.configure_wasm_code_generation(false).unwrap();
+            let child = host
+                .create_realm_with_dom(
+                    "https://example.test",
+                    1,
+                    Some(1),
+                    Rc::new(RefCell::new(oryn_dom::DomRuntime::new())),
+                )
+                .unwrap();
+            host.activate_realm(child).unwrap();
+            assert_eq!(host.evaluate_string(sync).unwrap(), "CompileError");
+            // 'unsafe-eval' grants both.
+            host.configure_trusted_types(Default::default(), true)
+                .unwrap();
+            assert_eq!(host.evaluate_string(sync).unwrap(), "compiled");
+        }
+
+        #[test]
         fn native_document_policy_belongs_to_its_realm_not_last_configured_sibling() {
             for parent_restricted in [true, false] {
                 let mut host = host();
@@ -23527,6 +23987,8 @@ mod raw_v8 {
                                 ..Default::default()
                             },
                             allow_eval: false,
+                            allow_wasm: false,
+                            report_wasm: false,
                         });
                     if let Some(policy) = policy {
                         child
@@ -24580,7 +25042,9 @@ pub(crate) use raw_v8::CreatedAuxiliaryRoot;
 #[cfg(all(feature = "v8-host", test))]
 pub(crate) use raw_v8::FrameResourceCommitInput;
 #[cfg(feature = "v8-host")]
-pub(crate) use raw_v8::{FrameTimingCommitInput, ModuleGraphErrorLease, ScriptEventReceipt};
+pub(crate) use raw_v8::{
+    FrameTimingCommitInput, ModuleGraphErrorLease, NativeBeforeUnloadTree, ScriptEventReceipt,
+};
 
 #[cfg(feature = "v8-host")]
 pub(crate) use raw_v8::CreatedStandaloneRoot;

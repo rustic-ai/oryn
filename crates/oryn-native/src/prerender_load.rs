@@ -548,6 +548,10 @@ impl PreparedCandidate {
             csp.allows_eval(false).allowed.to_string(),
         );
         resources.insert(
+            "oryn:csp-allow-wasm-eval".into(),
+            csp.allows_eval(true).allowed.to_string(),
+        );
+        resources.insert(
             "oryn:response-policy-headers".into(),
             serde_json::to_string(&self.response.headers.headers)
                 .map_err(|error| RuntimeError::ProtocolViolation(error.to_string()))?,

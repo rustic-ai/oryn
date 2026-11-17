@@ -462,3 +462,44 @@ fn immediate_stream_rejection_leaves_one_cleanup_transfer_to_caller() {
         assert!(native.streams.borrow().contains(&92));
     }
 }
+
+#[test]
+fn stream_lease_pressure_is_rate_limited_and_clears_when_a_stream_is_released() {
+    let mock = Rc::new(MockHost::default());
+    let host = AdmissionHost::new(mock.clone());
+    assert!(!host.take_stream_lease_pressure());
+    for id in 1..=ACTIVE_LIMIT as u64 {
+        host.submit(HostOperationId(id), start()).unwrap();
+    }
+    host.submit(HostOperationId(100), start()).unwrap();
+    // Starts still in flight hold no open stream: a collection cannot help.
+    assert!(!host.take_stream_lease_pressure());
+    assert_eq!(host.drain_completions(ACTIVE_LIMIT).len(), ACTIVE_LIMIT);
+    // Every lease is now an open, unread body and the next start stays queued.
+    assert_eq!(mock.submitted.borrow().len(), ACTIVE_LIMIT);
+    assert_eq!(host.state.borrow().queued.len(), 1);
+    assert!(host.take_stream_lease_pressure());
+    assert!(!host.take_stream_lease_pressure());
+    host.lease_pressure
+        .set(Some((Instant::now(), LEASE_PRESSURE_RETRY)));
+    assert!(host.take_stream_lease_pressure());
+    assert_eq!(
+        host.lease_pressure.get().map(|(_, interval)| interval),
+        Some(LEASE_PRESSURE_RETRY * 2)
+    );
+    // Releasing one body (what a finalizer does) admits the waiting start.
+    host.submit(
+        HostOperationId(200),
+        PlatformHostRequest::HttpAbort { stream_id: 1 },
+    )
+    .unwrap();
+    let aborted = host.drain_completions(1);
+    assert!(matches!(
+        aborted[0].result,
+        Ok(PlatformHostResult::HttpAborted)
+    ));
+    assert!(mock.submitted.borrow().contains(&HostOperationId(100)));
+    assert_eq!(mock.max_streams.get(), ACTIVE_LIMIT);
+    assert!(!host.take_stream_lease_pressure());
+    assert!(host.lease_pressure.get().is_none());
+}

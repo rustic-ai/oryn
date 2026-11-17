@@ -173,7 +173,8 @@ impl Sink {
                 ParserEvent::EncodingIndicator { .. }
                 | ParserEvent::EncodingCommitted
                 | ParserEvent::MetaSecurity { .. }
-                | ParserEvent::MetaReferrer { .. } => {}
+                | ParserEvent::MetaReferrer { .. }
+                | ParserEvent::MetaRefresh { .. } => {}
             }
             work.preparation = None;
             if blocking_node.is_some() {

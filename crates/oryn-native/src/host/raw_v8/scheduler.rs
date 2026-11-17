@@ -3,7 +3,7 @@
 #[cfg(test)]
 use super::FAIL_FETCH_DELIVERY_ONCE;
 #[cfg(unix)]
-use super::publish_local_window_inventory;
+use super::publish_local_window_inventory_if_changed;
 use super::{
     AgentExecution, AsyncFetches, ExecutionDeadline, FrameLifetimes, HostError,
     NativeRealmIdentities, RawV8Host, RealmEndpointRegistry, RealmId, RuntimeBootstrapPhase,
@@ -22,6 +22,13 @@ use std::{
 // A cursor alone cannot distinguish replacement or a child realm created mid-pass.
 type BindingCheckpointIdentity = oryn_js::v8_bindings::ExecutableCheckpointIdentity;
 pub(crate) type ExecutableCheckpointWitness = Vec<(RealmId, BindingCheckpointIdentity)>;
+
+/// Set when one bounded platform pump left V8 foreground tasks queued.
+struct V8PlatformBacklog(bool);
+
+/// Re-poll spacing while V8 owns work that will post a foreground task (for
+/// example an asynchronous WebAssembly compile job) or a pump left a backlog.
+const V8_PLATFORM_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 impl RawV8Host {
     /// Observe the selected root's complete live realm membership without
@@ -155,7 +162,7 @@ impl RawV8Host {
             });
         }
         #[cfg(unix)]
-        publish_local_window_inventory(scope)
+        publish_local_window_inventory_if_changed(scope)
             .map_err(|error| crate::host::host_execution_error(&error))?;
         Ok(())
     }
@@ -370,6 +377,7 @@ impl RawV8Host {
             .chain(self.general_preload_delay())
             .chain(self.module_settlement_delay())
             .chain(shared_waits)
+            .chain(self.v8_platform_task_delay())
             .chain(
                 self.binding_states
                     .iter()
@@ -387,6 +395,93 @@ impl RawV8Host {
                     }),
             )
             .min()
+    }
+
+    /// The default V8 platform only queues foreground tasks; it cannot wake
+    /// this agent. Keep the owning loop polling while V8 reports background
+    /// work that ends in a foreground task, or while a bounded pump stopped
+    /// early. A frozen (exited) or closing isolate is never polled.
+    fn v8_platform_task_delay(&self) -> Option<Duration> {
+        if !self.isolate_entered || self.worker_tasks_stopped() {
+            return None;
+        }
+        (self
+            .isolate
+            .get_slot::<V8PlatformBacklog>()
+            .is_some_and(|backlog| backlog.0)
+            || self.isolate.has_pending_background_tasks())
+        .then_some(V8_PLATFORM_POLL_INTERVAL)
+    }
+
+    /// Run V8's own queued foreground tasks for this isolate: asynchronous
+    /// WebAssembly compilation steps and completions, FinalizationRegistry
+    /// cleanup, Atomics.waitAsync notifications and incremental GC steps.
+    /// Nothing else in the embedding runs them. Never blocks. Each task is
+    /// followed by a microtask checkpoint so its promise reactions run, all
+    /// under one armed wall-time deadline. `&mut self` excludes re-entry from
+    /// a running task; the count and time bounds keep one actor turn short.
+    fn pump_v8_platform_tasks(
+        &mut self,
+        terminal: Option<&crate::page_terminal_control::PageTerminalControl>,
+    ) -> Result<usize, HostError> {
+        const MAX_TASKS_PER_TURN: usize = 32;
+        const TURN_BUDGET: Duration = Duration::from_millis(4);
+        let retired = || terminal.is_some_and(|control| control.retired());
+        if !self.isolate_entered || self.worker_tasks_stopped() || retired() {
+            return Ok(0);
+        }
+        let Some(context) = self.contexts.get(&self.active_realm).cloned() else {
+            return Ok(0);
+        };
+        // A pumped task is followed by a microtask checkpoint. While a realm
+        // is unloading (including a page transition interrupted by a parked
+        // listener), reactions must wait for the native receipt to complete,
+        // exactly as source timers do. Unloading is transient and the
+        // pending-task wake keeps this pass scheduled, so the tasks run on a
+        // later turn. Parked or frozen realms do not block the pump.
+        if self.binding_states.values().any(|state| state.is_unloading()) {
+            return Ok(0);
+        }
+        let platform = v8::V8::get_current_platform();
+        let started = Instant::now();
+        let mut ran = 0usize;
+        let mut backlog = false;
+        {
+            let deadline = ExecutionDeadline::arm(&self.isolate, self.execution_wall_limit);
+            v8::scope!(let handles, &mut self.isolate);
+            let context = v8::Local::new(handles, &context);
+            let scope = &mut v8::ContextScope::new(handles, context);
+            while v8::Platform::pump_message_loop(&platform, scope, false) {
+                ran += 1;
+                queue_mutation_observer_microtask(scope);
+                scope.perform_microtask_checkpoint();
+                if deadline.expired() || scope.is_execution_terminating() {
+                    scope.cancel_terminate_execution();
+                    reset_mutation_observer_microtask_after_termination(scope);
+                    return Err(HostError::LimitExceeded {
+                        resource: "engine task wall time".into(),
+                    });
+                }
+                let closing = scope
+                    .get_slot::<AgentExecution>()
+                    .is_some_and(|agent| agent.closing.load(Ordering::Acquire));
+                if closing {
+                    break;
+                }
+                if ran >= MAX_TASKS_PER_TURN || started.elapsed() >= TURN_BUDGET || retired() {
+                    backlog = true;
+                    break;
+                }
+            }
+        }
+        let recorded = self
+            .isolate
+            .get_slot::<V8PlatformBacklog>()
+            .is_some_and(|backlog| backlog.0);
+        if recorded != backlog {
+            self.isolate.set_slot(V8PlatformBacklog(backlog));
+        }
+        Ok(ran)
     }
 
     pub(super) fn worker_tasks_stopped(&self) -> bool {
@@ -424,6 +519,9 @@ impl RawV8Host {
         if closed != 0 {
             return Ok(closed);
         }
+        // WebAssembly compilations observed by the code-generation callback
+        // owe their CSP report now that V8 has returned to the host.
+        self.report_wasm_code_generation();
         {
             let _stage = crate::native_timing::stage("host.timers.background_reports");
             self.drain_background_script_reports()?
@@ -441,6 +539,14 @@ impl RawV8Host {
             && delay <= self.execution_wall_limit
         {
             std::thread::sleep(delay);
+        }
+        // V8-owned foreground tasks are peer tasks of this agent's event loop.
+        // Completion-only probes (`admit_timers == false`) do not admit them.
+        if admit_timers {
+            self.pump_v8_platform_tasks(terminal)?;
+            if self.worker_tasks_stopped() || retired() {
+                return Ok(external_delivered);
+            }
         }
         let now_ms = self
             .isolate
@@ -1387,6 +1493,44 @@ mod tests {
                 idle_platform_poll_interval(realms),
                 Duration::from_millis(millis)
             );
+        }
+    }
+
+    #[test]
+    fn async_webassembly_compilation_settles_through_the_platform_pump() {
+        let mut host = RawV8Host::new();
+        host.execute(
+            r#"
+            globalThis.wasmCompiled='pending';globalThis.wasmInstantiated='pending';
+            (()=>{
+                const bytes=()=>new Uint8Array([0,97,115,109,1,0,0,0]);
+                WebAssembly.compile(bytes()).then(
+                    module=>{wasmCompiled=String(module instanceof WebAssembly.Module)},
+                    error=>{wasmCompiled='rejected:'+error});
+                WebAssembly.instantiate(bytes()).then(
+                    result=>{wasmInstantiated=String(
+                        result.module instanceof WebAssembly.Module
+                        && result.instance instanceof WebAssembly.Instance)},
+                    error=>{wasmInstantiated='rejected:'+error});
+            })();
+        "#,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            host.drain_scheduled_timers(true).unwrap();
+            let state = host
+                .evaluate_string("wasmCompiled+','+wasmInstantiated")
+                .unwrap();
+            if !state.contains("pending") {
+                assert_eq!(state, "true,true");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "asynchronous WebAssembly compilation did not settle: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

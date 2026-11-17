@@ -615,6 +615,20 @@ impl FrameScriptPreparation {
                             }),
                         ));
                     }
+                    if !content.is_empty()
+                        && record
+                            .attributes
+                            .get_null("http-equiv")
+                            .is_some_and(|name| name.eq_ignore_ascii_case("refresh"))
+                    {
+                        bytes = bytes.saturating_add(content.len());
+                        events.push_back((
+                            node,
+                            Some(html::ParserEvent::MetaRefresh {
+                                content: content.clone(),
+                            }),
+                        ));
+                    }
                 }
                 if let Some(kind) = dom.embedded_content_kind(node) {
                     let event =
@@ -1567,6 +1581,14 @@ impl FrameScriptPreparation {
                         return Err(HostError::Execution("invalid XML metadata response".into()));
                     }
                 }
+            }
+            html::ParserEvent::MetaRefresh { content } => {
+                // Shared declarative refresh steps for a parser-inserted meta.
+                // The native owner starts the delay only after this Document
+                // has completely loaded and rechecks sandboxing at admission.
+                page.agent
+                    .host
+                    .schedule_meta_refresh(self.load.realm, &content)?;
             }
         }
         Ok(())

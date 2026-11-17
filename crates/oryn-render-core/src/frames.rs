@@ -65,8 +65,9 @@ pub(super) fn validate(snapshot: &PaintSnapshot) -> Result<(), RenderError> {
                             .flat_map(|object| object.nodes.iter()),
                     )
                     .any(|node| {
+                        // Every element that can host a child navigable.
                         node.node_id == frame.owner_node
-                            && matches!(node.tag.as_str(), "iframe" | "frame")
+                            && matches!(node.tag.as_str(), "iframe" | "frame" | "object" | "embed")
                     })
             {
                 return Err(RenderError::Encode(
@@ -215,6 +216,28 @@ mod tests {
         assert_eq!(at(24, 8), [0, 0, 255, 255]);
         assert_ne!(at(55, 8), [0, 0, 255, 255]);
         assert_eq!(at(62, 8), [255, 0, 0, 255]);
+    }
+    #[test]
+    fn capture_owner_must_be_a_unique_navigable_container() {
+        for (tag, admitted) in [
+            ("iframe", true),
+            ("frame", true),
+            ("object", true),
+            ("embed", true),
+            ("div", false),
+            ("img", false),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.nodes[1].tag = tag.into();
+            assert_eq!(validate(&snapshot).is_ok(), admitted, "{tag}");
+        }
+        let mut duplicate = snapshot();
+        let again = duplicate.frames[0].clone();
+        duplicate.frames.push(again);
+        assert!(validate(&duplicate).is_err());
+        let mut missing = snapshot();
+        missing.frames[0].owner_node = 99;
+        assert!(validate(&missing).is_err());
     }
     #[test]
     fn nested_visual_cameras_compose_only_in_their_own_document() {

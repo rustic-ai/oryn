@@ -2209,8 +2209,63 @@ fn publishable_window_inventory(
     }
     Ok(inventory)
 }
+/// What this isolate last published for one page: the publisher's creator
+/// identity and the local (unfiltered) forest it was derived from. It is a
+/// copy of what was sent and when; it is never a parent answer, and the
+/// parent still validates every publication that is made.
+struct WindowInventoryReceipt {
+    creator: oryn_js::worker_wire::Creator,
+    local: BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
+    published: Instant,
+}
+#[derive(Default)]
+struct WindowInventoryReceipts(BTreeMap<PageId, WindowInventoryReceipt>);
+/// Longest time a periodic checkpoint may leave an unchanged local forest
+/// unpublished. A local change (frame added, removed, navigated or renamed)
+/// is published at once; this bound only delays what the worker cannot see:
+/// another publisher replacing the parent's copy, or a co-hosted page joining
+/// this page's browsing-context group. Unit tests publish at every checkpoint.
+fn window_inventory_republish_interval() -> Duration {
+    if cfg!(test) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(250)
+    }
+}
+/// Pure rule: a periodic publication may be skipped only for the exact
+/// creator and local forest of the last completed publication, and only
+/// inside the republish interval.
+fn window_inventory_publication_current(
+    receipt: Option<&WindowInventoryReceipt>,
+    creator: &oryn_js::worker_wire::Creator,
+    local: &BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    !interval.is_zero()
+        && receipt.is_some_and(|receipt| {
+            &receipt.creator == creator
+                && &receipt.local == local
+                && now.saturating_duration_since(receipt.published) < interval
+        })
+}
+/// Unconditional publication: before a cross-window message is sent and
+/// wherever a caller needs the parent's copy to be current now.
 fn publish_local_window_inventory(
     scope: &mut v8::PinScope,
+) -> Result<(), oryn_js::v8_bindings::V8BindingError> {
+    publish_local_window_inventory_when(scope, false)
+}
+/// Periodic checkpoint publication: skipped while the local forest equals
+/// the last completed publication (see `window_inventory_republish_interval`).
+fn publish_local_window_inventory_if_changed(
+    scope: &mut v8::PinScope,
+) -> Result<(), oryn_js::v8_bindings::V8BindingError> {
+    publish_local_window_inventory_when(scope, true)
+}
+fn publish_local_window_inventory_when(
+    scope: &mut v8::PinScope,
+    unchanged_may_wait: bool,
 ) -> Result<(), oryn_js::v8_bindings::V8BindingError> {
     use oryn_js::v8_bindings::V8BindingError;
     let Some(state) = scope
@@ -2226,11 +2281,44 @@ fn publish_local_window_inventory(
     // them as the active browsing-context tree would replace the incumbent.
     // Parked documents likewise retain cleanup authority, not public authority.
     if state.document_prerendering() || state.execution_suspended() {
+        // Another document may publish while this one is parked or private.
+        if let Some(receipts) = scope.get_slot_mut::<WindowInventoryReceipts>() {
+            receipts.0.clear();
+        }
         return Ok(());
     }
     let Some(endpoint) = context_endpoint_for_binding(scope, &state) else {
         return Ok(());
     };
+    let interval = window_inventory_republish_interval();
+    // Sampled before the publication, so a forest that changes while it is
+    // being published differs from the receipt at the next checkpoint.
+    let local = if interval.is_zero() {
+        None
+    } else {
+        Some((
+            state.native_local_creator_identity()?,
+            local_navigation_inventory(scope)?,
+        ))
+    };
+    if unchanged_may_wait
+        && let Some((creator, inventory)) = &local
+        && window_inventory_publication_current(
+            scope
+                .get_slot::<WindowInventoryReceipts>()
+                .and_then(|receipts| receipts.0.get(&endpoint.page_id)),
+            creator,
+            inventory,
+            Instant::now(),
+            interval,
+        )
+    {
+        return Ok(());
+    }
+    // A publication that fails or is refused leaves no receipt behind.
+    if let Some(receipts) = scope.get_slot_mut::<WindowInventoryReceipts>() {
+        receipts.0.remove(&endpoint.page_id);
+    }
     let creator = state.native_worker_creator()?;
     let inventory = publishable_window_inventory(scope, &endpoint)?;
     match endpoint
@@ -2240,7 +2328,24 @@ fn publish_local_window_inventory(
             creator,
             inventory,
         }) {
-        Ok(ContextServiceResponse::NativeWindowInventoryPublished) => Ok(()),
+        Ok(ContextServiceResponse::NativeWindowInventoryPublished) => {
+            if let Some((creator, local)) = local {
+                if scope.get_slot::<WindowInventoryReceipts>().is_none() {
+                    scope.set_slot(WindowInventoryReceipts::default());
+                }
+                if let Some(receipts) = scope.get_slot_mut::<WindowInventoryReceipts>() {
+                    receipts.0.insert(
+                        endpoint.page_id,
+                        WindowInventoryReceipt {
+                            creator,
+                            local,
+                            published: Instant::now(),
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }
         Ok(_) => Err(V8BindingError::Allocation(
             "native Window tree publication acknowledgement",
         )),
@@ -2255,7 +2360,48 @@ impl RawV8Host {
         v8::scope!(let scope,&mut self.isolate);
         let context = v8::Local::new(scope, &context);
         let scope = &mut v8::ContextScope::new(scope, context);
-        publish_local_window_inventory(scope)
+        publish_local_window_inventory_if_changed(scope)
             .map_err(|error| HostError::Execution(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod window_inventory_receipt_tests {
+    use super::*;
+    #[test]
+    fn unchanged_forest_waits_only_inside_the_republish_interval() {
+        let creator = |generation| oryn_js::worker_wire::Creator::Window {
+            target: oryn_js::message_wire::WindowTarget::Root,
+            document_generation: generation,
+            stream_epoch: 0,
+        };
+        let forest = |page| {
+            BTreeMap::from([(
+                PageId(page),
+                Vec::<(String, webdriver_script::AutomationRealmSnapshot)>::new(),
+            )])
+        };
+        let now = Instant::now();
+        let interval = Duration::from_millis(250);
+        let receipt = WindowInventoryReceipt {
+            creator: creator(1),
+            local: forest(1),
+            published: now,
+        };
+        let soon = now + Duration::from_millis(249);
+        let late = now + interval;
+        let none = Duration::ZERO;
+        let current = window_inventory_publication_current;
+        let (one, other) = (creator(1), creator(2));
+        let (same, changed) = (forest(1), forest(2));
+        assert!(current(Some(&receipt), &one, &same, soon, interval));
+        // No completed publication, another document, another forest, an
+        // expired interval and the unit-test interval all publish.
+        assert!(!current(None, &one, &same, soon, interval));
+        assert!(!current(Some(&receipt), &other, &same, soon, interval));
+        assert!(!current(Some(&receipt), &one, &changed, soon, interval));
+        assert!(!current(Some(&receipt), &one, &same, late, interval));
+        assert!(!current(Some(&receipt), &one, &same, soon, none));
+        assert_eq!(window_inventory_republish_interval(), Duration::ZERO);
     }
 }

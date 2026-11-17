@@ -15,6 +15,59 @@ pub(super) struct State {
     pub(super) scene: Option<PaintSnapshot>,
     display_list: Option<oryn_render_core::DisplayList>,
     pending_paint: Option<(crate::executable::CaptureDocumentIdentity, bool)>,
+    /// Journaled inputs the retained `scene` was confirmed against, sampled
+    /// before that scene was built. `None` whenever the scene, or a child
+    /// scene inside it, was not confirmed by a full build.
+    reuse: Option<SceneStamp>,
+    /// The journal part sampled at the previous rendering opportunity.
+    journal: Option<SceneJournal>,
+    /// Leaf-frame form of the same receipt, written by the embedding page.
+    pub(super) leaf_reuse: Option<LeafSceneStamp>,
+    /// Number of full builds that confirmed `scene` (stored or found equal).
+    pub(super) built: u64,
+    /// Number of rendering opportunities answered from the retained scene.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) reused: u64,
+    /// A child scene embedded by the current build came from that child's
+    /// own rendering throttle or failed to rebuild, so it is not confirmed.
+    pub(super) unconfirmed_children: bool,
+}
+/// Everything that can change a presented scene without changing the fields
+/// already recorded in the scene itself (URL, revisions, viewport, scroll).
+#[derive(Clone, PartialEq)]
+struct SceneStamp {
+    journal: SceneJournal,
+    /// Every live frame realm with its URL and whether the parent currently
+    /// allows it to be presented. Asked again at every use; never retained
+    /// as an answer.
+    realms: Vec<(oryn_js::realm::RealmId, String, bool)>,
+}
+/// The part of a scene stamp that is read from worker-local state only.
+#[derive(Clone, PartialEq)]
+struct SceneJournal {
+    /// Root document generation, stream epoch and the page-wide native paint
+    /// revision: every live realm's DOM journal cursor, viewport, document and
+    /// element scroll offsets, custom states, visual viewport, provider
+    /// environment (fonts, media, stylesheet graph, device scale), lifecycle,
+    /// animation sample and bitmap surfaces.
+    page: (u64, u64, u64),
+    /// Revisions of every retained frame projection embedded by the scene.
+    frames: Vec<((u64, u32, u64, u64), u64, u64, u64)>,
+}
+/// One leaf frame's journaled scene inputs (see
+/// `RawV8Host::native_realm_scene_stamp`): the document lifetime, its scene
+/// environment without the DOM journal cursor, the DOM runtime it shares and
+/// the journal cursor up to which the document is known to be unmutated, the
+/// frame viewport, and the frame projection's own (revision, style revision,
+/// layout revision).
+#[derive(Clone)]
+pub(super) struct LeafSceneStamp {
+    pub(super) lifetime: (u64, u64, u64),
+    pub(super) environment: Vec<u8>,
+    pub(super) dom: usize,
+    pub(super) journal: u64,
+    pub(super) viewport: ViewportState,
+    pub(super) revisions: (u64, u64, u64),
 }
 /// Diagnostic only: [nodes, text fragments, text bytes, clusters, glyphs,
 /// frames] of a scene including its nested frame scenes.
@@ -137,6 +190,9 @@ impl PageState {
             self.presentation.scene = None;
             self.presentation.display_list = None;
             self.presentation.pending_paint = None;
+            self.presentation.reuse = None;
+            self.presentation.journal = None;
+            self.presentation.leaf_reuse = None;
         }
         self.presentation.identity = Some(identity);
         self.presentation.next = Some(now + Duration::from_millis(16));
@@ -159,6 +215,130 @@ impl PageState {
             self.layout_revision,
             page.native_animation_revision(),
         );
+        // Sampled after layout and before any scene input is read: a change made
+        // while the scene is built leaves the recorded stamp behind the live one.
+        // The visibility sweep costs one parent request per frame realm, so it
+        // is made only once the journal has stopped moving between two
+        // rendering opportunities; a page that keeps changing is simply rebuilt.
+        let journal = self.presented_scene_journal();
+        let settled = journal.is_some() && self.presentation.journal == journal;
+        self.presentation.journal = journal.clone();
+        let reuse = journal.filter(|_| settled).map(|journal| SceneStamp {
+            journal,
+            realms: self.presented_frame_realms(),
+        });
+        let reusable = reuse.is_some()
+            && self.presentation.reuse == reuse
+            && self.presented_scene_fields_current();
+        self.presentation.unconfirmed_children = false;
+        let plan = if reusable {
+            None
+        } else {
+            self.presentation.reuse = None;
+            Some(self.build_presented_scene_plan()?)
+        };
+        // Gather only after all descendant geometry is available. Cross-document
+        // observations use current native layouts, not last frame's child boxes.
+        if self.frame_scope.is_none() {
+            let page = self
+                .executable
+                .as_mut()
+                .ok_or(RuntimeError::EvaluationUnavailable)?;
+            page.sample_observer_environment_in_scope()
+                .map_err(map_host_error)?;
+            let before = page.selected_accessibility_stamp();
+            let delivered = page.broadcast_resize_observers().map_err(map_host_error)?;
+            if delivered || page.selected_accessibility_stamp() != before {
+                self.presentation.observer_relayout = true;
+                return Ok(());
+            }
+            page.sample_intersection_observers()
+                .map_err(map_host_error)?;
+        }
+        if self.terminal_close_requested() {
+            return Ok(());
+        }
+        let Some(page) = self.executable.as_ref() else {
+            return Ok(());
+        };
+        if page.capture_document_identity() != Some(identity) || !page.native_rendering_allowed() {
+            return Ok(());
+        }
+        let Some(plan) = plan else {
+            // Nothing that feeds the scene changed since it was confirmed, so
+            // a rebuilt scene would compare equal to the retained one.
+            self.presentation.reused = self.presentation.reused.wrapping_add(1);
+            crate::native_timing::count("page.presented_scene_reused", 1);
+            if let Some(scene) = self.presentation.scene.as_ref() {
+                presentation_memory_point(
+                    "scene_unchanged",
+                    scene,
+                    None,
+                    Some(self.presentation.stamp == Some(stamp)),
+                    true,
+                );
+            }
+            return self.commit_presented_paints();
+        };
+        if self.presentation.scene.as_ref() == Some(&plan.snapshot) {
+            presentation_memory_point(
+                "scene_unchanged",
+                &plan.snapshot,
+                None,
+                Some(self.presentation.stamp == Some(stamp)),
+                true,
+            );
+            self.confirm_presented_scene(reuse);
+            return self.commit_presented_paints();
+        }
+        // Compile the native scene through the shared renderer before it is
+        // accepted. This performs real clipping/stacking/command generation;
+        // geometry measurement alone never creates a paint timeline entry.
+        #[cfg(test)]
+        if !plan.snapshot.frames.is_empty() && FAIL_COMPOSED_PRESENTATION.with(|fail| fail.get()) {
+            return Err(RuntimeError::PaintUnavailable(
+                "injected composed scene rejection".into(),
+            ));
+        }
+        let display_list = oryn_render_core::build_display_list(
+            &plan.snapshot,
+            oryn_render_core::RenderOptions {
+                scale: self.viewport.device_pixel_ratio,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| RuntimeError::PaintUnavailable(error.to_string()))?;
+        // Publication is the headless presentation boundary: retain the scene
+        // before exposing its timing entry. No authored callback runs between.
+        let painted = !plan.snapshot.nodes.is_empty();
+        let has_content = oryn_render_core::scene_has_contentful_paint(
+            &plan.snapshot,
+            &display_list,
+            oryn_render_core::RenderOptions {
+                scale: self.viewport.device_pixel_ratio,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| RuntimeError::PaintUnavailable(error.to_string()))?;
+        presentation_memory_point(
+            "scene_stored",
+            &plan.snapshot,
+            Some(display_list.commands.len()),
+            Some(self.presentation.stamp == Some(stamp)),
+            false,
+        );
+        self.presentation.stamp = Some(stamp);
+        self.presentation.scene = Some(plan.snapshot);
+        self.presentation.display_list = Some(display_list);
+        if painted {
+            self.presentation.pending_paint = Some((identity, has_content));
+        }
+        self.confirm_presented_scene(reuse);
+        self.commit_presented_paints()
+    }
+    /// Build the complete scene of this document from its committed layout,
+    /// its ready image resources and the scenes of its presented child frames.
+    fn build_presented_scene_plan(&mut self) -> Result<PaintSnapshotPlan, RuntimeError> {
         let document = self.document.clone().ok_or_else(|| {
             RuntimeError::PaintUnavailable("presentation document unavailable".into())
         })?;
@@ -231,86 +411,70 @@ impl PageState {
             }
         }
         self.capture_child_frame_presentation(&mut plan)?;
-        // Gather only after all descendant geometry is available. Cross-document
-        // observations use current native layouts, not last frame's child boxes.
-        if self.frame_scope.is_none() {
-            let page = self
-                .executable
-                .as_mut()
-                .ok_or(RuntimeError::EvaluationUnavailable)?;
-            page.sample_observer_environment_in_scope()
-                .map_err(map_host_error)?;
-            let before = page.selected_accessibility_stamp();
-            let delivered = page.broadcast_resize_observers().map_err(map_host_error)?;
-            if delivered || page.selected_accessibility_stamp() != before {
-                self.presentation.observer_relayout = true;
-                return Ok(());
-            }
-            page.sample_intersection_observers()
-                .map_err(map_host_error)?;
-        }
-        if self.terminal_close_requested() {
-            return Ok(());
-        }
-        let Some(page) = self.executable.as_ref() else {
-            return Ok(());
+        Ok(plan)
+    }
+    /// The retained scene equals a scene built in full during this rendering
+    /// opportunity. Keep the stamp sampled before that build, unless an
+    /// embedded child scene was not itself confirmed.
+    fn confirm_presented_scene(&mut self, reuse: Option<SceneStamp>) {
+        self.presentation.built = self.presentation.built.wrapping_add(1);
+        self.presentation.reuse = if self.presentation.unconfirmed_children {
+            None
+        } else {
+            reuse
         };
-        if page.capture_document_identity() != Some(identity) || !page.native_rendering_allowed() {
-            return Ok(());
-        }
-        if self.presentation.scene.as_ref() == Some(&plan.snapshot) {
-            presentation_memory_point(
-                "scene_unchanged",
-                &plan.snapshot,
-                None,
-                Some(self.presentation.stamp == Some(stamp)),
-                true,
-            );
-            return self.commit_presented_paints();
-        }
-        // Compile the native scene through the shared renderer before it is
-        // accepted. This performs real clipping/stacking/command generation;
-        // geometry measurement alone never creates a paint timeline entry.
-        #[cfg(test)]
-        if !plan.snapshot.frames.is_empty() && FAIL_COMPOSED_PRESENTATION.with(|fail| fail.get()) {
-            return Err(RuntimeError::PaintUnavailable(
-                "injected composed scene rejection".into(),
+    }
+    /// `None` whenever a scene input is not covered by the native journal (see
+    /// `V8BindingState::native_scene_inputs_journaled`) or the page has no live
+    /// root. Reads worker-local state only.
+    fn presented_scene_journal(&self) -> Option<SceneJournal> {
+        let page = self.executable.as_ref()?.native_page_scene_stamp()?;
+        let mut frames = Vec::new();
+        self.collect_frame_projection_revisions(&mut frames);
+        Some(SceneJournal { page, frames })
+    }
+    /// The parent stays the authority for visibility: every live frame realm
+    /// is asked again each time this is called.
+    fn presented_frame_realms(&self) -> Vec<(oryn_js::realm::RealmId, String, bool)> {
+        let Some(page) = self.executable.as_ref() else {
+            return Vec::new();
+        };
+        page.automation_realms()
+            .into_iter()
+            .filter(|entry| entry.live && entry.parent_realm.is_some())
+            .map(|entry| {
+                let allowed = page.native_realm_rendering_allowed(entry.realm);
+                (entry.realm, entry.url, allowed)
+            })
+            .collect()
+    }
+    fn collect_frame_projection_revisions(
+        &self,
+        output: &mut Vec<((u64, u32, u64, u64), u64, u64, u64)>,
+    ) {
+        for (key, frame) in &self.frame_states {
+            output.push((
+                *key,
+                frame.revision,
+                frame.style_revision,
+                frame.layout_revision,
             ));
+            frame.collect_frame_projection_revisions(output);
         }
-        let display_list = oryn_render_core::build_display_list(
-            &plan.snapshot,
-            oryn_render_core::RenderOptions {
-                scale: self.viewport.device_pixel_ratio,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| RuntimeError::PaintUnavailable(error.to_string()))?;
-        // Publication is the headless presentation boundary: retain the scene
-        // before exposing its timing entry. No authored callback runs between.
-        let painted = !plan.snapshot.nodes.is_empty();
-        let has_content = oryn_render_core::scene_has_contentful_paint(
-            &plan.snapshot,
-            &display_list,
-            oryn_render_core::RenderOptions {
-                scale: self.viewport.device_pixel_ratio,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| RuntimeError::PaintUnavailable(error.to_string()))?;
-        presentation_memory_point(
-            "scene_stored",
-            &plan.snapshot,
-            Some(display_list.commands.len()),
-            Some(self.presentation.stamp == Some(stamp)),
-            false,
-        );
-        self.presentation.stamp = Some(stamp);
-        self.presentation.scene = Some(plan.snapshot);
-        self.presentation.display_list = Some(display_list);
-        if painted {
-            self.presentation.pending_paint = Some((identity, has_content));
-        }
-        self.commit_presented_paints()
+    }
+    /// Scene fields copied from this page rather than derived from the journal.
+    fn presented_scene_fields_current(&self) -> bool {
+        self.presentation.scene.as_ref().is_some_and(|scene| {
+            scene.page.page_id == self.page_id
+                && scene.page.opener_page_id == self.opener_page_id
+                && scene.page.url == self.url
+                && scene.page.document_generation == self.document_generation
+                && scene.revision.0 == self.revision
+                && scene.style_revision.0 == self.style_revision
+                && scene.layout_revision.0 == self.layout_revision
+                && scene.viewport == self.viewport
+                && scene.scroll == self.scroll_state
+        })
     }
     fn invalidate_presented_layout_deadlines(&mut self) {
         self.presentation.next = None;
@@ -357,6 +521,13 @@ impl PageState {
         }
         Ok(())
     }
+    fn has_pending_presented_paint(&self) -> bool {
+        self.presentation.pending_paint.is_some()
+            || self
+                .frame_states
+                .values()
+                .any(|frame| frame.has_pending_presented_paint())
+    }
     fn clear_presented_paints(&mut self, accepted: &[crate::executable::CaptureDocumentIdentity]) {
         if self
             .presentation
@@ -373,6 +544,12 @@ impl PageState {
         // A child scene is only preparation until an embedding root accepts
         // the complete scene. Its timeline must also honor ancestor effects.
         if self.frame_scope.is_some() {
+            return Ok(());
+        }
+        // No document of this page waits for a paint timeline entry, so the
+        // walk below (one display-list query and one scene comparison per
+        // embedded frame) would collect nothing.
+        if !self.has_pending_presented_paint() {
             return Ok(());
         }
         let mut pending = Vec::new();
@@ -535,6 +712,46 @@ mod tests {
         assert_eq!(
             output.geometry[&id("hidden")].availability,
             oryn_common::v4::GeometryAvailability::Hidden
+        );
+    }
+    #[test]
+    fn settled_page_keeps_its_presented_scene_until_the_journal_moves() {
+        let mut page = page("<body><p id=text>Native scene</p></body>");
+        page.poll_page_tasks().unwrap();
+        assert!(page.presentation.scene.is_some());
+        // The stamp is recorded by the first full build made after the journal
+        // stopped moving between two rendering opportunities.
+        for _ in 0..8 {
+            if page.presentation.reused > 0 {
+                break;
+            }
+            page.presentation.next = None;
+            page.publish_native_rendering_opportunity().unwrap();
+        }
+        assert!(
+            page.presentation.reused > 0,
+            "a settled page was rebuilt at every rendering opportunity"
+        );
+        let (built, reused) = (page.presentation.built, page.presentation.reused);
+        page.presentation.next = None;
+        page.publish_native_rendering_opportunity().unwrap();
+        assert!(page.presentation.reused > reused);
+        page.executable
+            .as_mut()
+            .unwrap()
+            .evaluate("document.getElementById('text').textContent='Changed scene';'ok'")
+            .unwrap();
+        page.presentation.next = None;
+        page.poll_page_tasks().unwrap();
+        assert!(page.presentation.built > built);
+        assert!(
+            page.presentation
+                .scene
+                .as_ref()
+                .is_some_and(|scene| scene.nodes.iter().any(|node| node
+                    .text
+                    .iter()
+                    .any(|text| text.text.contains("Changed scene"))))
         );
     }
     #[test]

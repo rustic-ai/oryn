@@ -248,14 +248,15 @@ impl PlatformHost for Host {
                     request,
                     cors_enabled,
                     destination,
-                } if matches!(destination.as_str(), "audio" | "video" | "track") => engine.start(
-                    id,
-                    request,
-                    &destination,
-                    cors_enabled,
-                    frozen.unwrap(),
-                    &cancel,
-                ),
+                } if matches!(destination.as_str(), "audio" | "video" | "track" | "font") => engine
+                    .start(
+                        id,
+                        request,
+                        &destination,
+                        cors_enabled,
+                        frozen.unwrap(),
+                        &cancel,
+                    ),
                 PlatformHostRequest::HttpRead {
                     stream_id,
                     max_bytes,
@@ -581,6 +582,7 @@ impl Engine {
                 "xslt" => crate::csp::CspDestination::Script,
                 "image" => crate::csp::CspDestination::Image,
                 "audio" | "video" | "track" => crate::csp::CspDestination::Media,
+                "font" => crate::csp::CspDestination::Font,
                 _ => crate::csp::CspDestination::Connect,
             };
             let decision = frozen.policy.authorize_redirect_from(

@@ -1447,6 +1447,7 @@ mod publication_tests {
             creator: Mutex::new(None),
             prepared_frame_policy: None,
             frame_deadline: None,
+            frame_url: None,
             request_id: 91,
             cleanup: Some(cleanup),
             state: Mutex::new(HttpStreamState {

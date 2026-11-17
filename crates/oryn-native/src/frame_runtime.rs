@@ -744,6 +744,144 @@ impl PageState {
 
 #[cfg(feature = "v8-host")]
 impl PageState {
+    /// Journaled scene inputs of a frame that embeds no live frame of its
+    /// own, sampled before that frame is read. `None` sends the caller to the
+    /// full capture: the realm is retired, parked or replaced, it embeds
+    /// another frame, or it holds a scene input the journal does not cover
+    /// (image, canvas or bitmap pixels, a running CSS animation, an
+    /// unpublished CSSOM edit).
+    fn leaf_frame_scene_stamp(
+        &self,
+        scope: &crate::host::webdriver_script::AutomationRealmSnapshot,
+        viewport: ViewportState,
+        embedding_realms: Option<&BTreeSet<oryn_js::realm::RealmId>>,
+    ) -> Option<native_presentation::LeafSceneStamp> {
+        if embedding_realms?.contains(&scope.realm) {
+            return None;
+        }
+        let (lifetime, environment, dom, journal) = self
+            .executable
+            .as_ref()?
+            .native_realm_scene_stamp(scope.realm)?;
+        if lifetime.0 != scope.document_generation || lifetime.1 != scope.stream_epoch {
+            return None;
+        }
+        Some(native_presentation::LeafSceneStamp {
+            lifetime,
+            environment,
+            dom,
+            journal,
+            viewport,
+            // Filled from the frame projection the stamp is compared with.
+            revisions: (0, 0, 0),
+        })
+    }
+
+    /// The published scene of a leaf frame, when every input of that scene is
+    /// unchanged since a full capture confirmed it: the document lifetime and
+    /// scene environment, no DOM journal entry naming the frame's document,
+    /// the frame viewport, the frame projection's own revisions, the frame URL
+    /// and the page's web fonts. Nothing the parent answered is consulted.
+    ///
+    /// Frames share one DOM runtime and one journal with their embedder, so
+    /// the journal is read once per runtime (`sweeps`: runtime identity →
+    /// first cursor, last cursor, documents named in between, or `None` when
+    /// that cannot be told) and a frame whose document was not named moves
+    /// its cursor forward.
+    fn reusable_leaf_frame_scene(
+        &mut self,
+        key: &(u64, u32, u64, u64),
+        scope: &crate::host::webdriver_script::AutomationRealmSnapshot,
+        stamp: &native_presentation::LeafSceneStamp,
+        sweeps: &mut BTreeMap<usize, (u64, u64, Option<BTreeSet<crate::dom::NodeId>>)>,
+    ) -> Option<Box<PaintSnapshot>> {
+        let frame = self.frame_states.get(key)?;
+        let recorded = frame.presentation.leaf_reuse.as_ref()?;
+        let scene = frame.presentation.scene.as_ref()?;
+        let current = recorded.lifetime == stamp.lifetime
+            && recorded.environment == stamp.environment
+            && recorded.dom == stamp.dom
+            && recorded.journal <= stamp.journal
+            && recorded.viewport == stamp.viewport
+            && recorded.revisions == (frame.revision, frame.style_revision, frame.layout_revision)
+            && frame.viewport == stamp.viewport
+            && frame
+                .frame_scope
+                .as_ref()
+                .is_some_and(|saved| scope.same_document_as(saved))
+            && frame.url == scope.url
+            && frame.web_fonts == self.web_fonts
+            && scene.frames.is_empty();
+        if !current {
+            return None;
+        }
+        let since = recorded.journal;
+        if since != stamp.journal {
+            // The sweep must start at or before this frame's cursor and end
+            // at the cursor the stamp was sampled at.
+            if !sweeps
+                .get(&stamp.dom)
+                .is_some_and(|(first, last, _)| *first <= since && *last == stamp.journal)
+            {
+                let sweep = match self
+                    .executable
+                    .as_ref()?
+                    .native_documents_touched_since(scope.realm, since)
+                {
+                    Some((last, touched)) => (since, last, Some(touched)),
+                    None => (since, stamp.journal, None),
+                };
+                sweeps.insert(stamp.dom, sweep);
+            }
+            let (_, last, touched) = sweeps.get(&stamp.dom)?;
+            if *last != stamp.journal || touched.as_ref()?.contains(&scope.document_root) {
+                return None;
+            }
+        }
+        let frame = self.frame_states.get_mut(key)?;
+        if let Some(recorded) = frame.presentation.leaf_reuse.as_mut() {
+            recorded.journal = stamp.journal;
+        }
+        let scene = frame.presentation.scene.as_ref()?;
+        // Diagnostic only: size of the child scene copied below.
+        native_presentation::presentation_memory_point(
+            "child_scene_clone",
+            scene,
+            None,
+            None,
+            true,
+        );
+        Some(Box::new(scene.clone()))
+    }
+
+    /// After a full automatic capture of one child frame. The child's scene is
+    /// confirmed only when that capture built it and every scene it embeds was
+    /// confirmed too; a child answered from its own 16 ms throttle is not, and
+    /// then neither this page's scene nor the child's may be kept for reuse.
+    fn record_child_frame_scene(
+        &mut self,
+        key: &(u64, u32, u64, u64),
+        confirmed_before: Option<u64>,
+        leaf_stamp: Option<native_presentation::LeafSceneStamp>,
+    ) {
+        let Some(frame) = self.frame_states.get_mut(key) else {
+            self.presentation.unconfirmed_children = true;
+            return;
+        };
+        let confirmed = frame.presentation.built != confirmed_before.unwrap_or(0)
+            && !frame.presentation.unconfirmed_children;
+        frame.presentation.leaf_reuse = match leaf_stamp {
+            Some(stamp) if confirmed => Some(native_presentation::LeafSceneStamp {
+                revisions: (frame.revision, frame.style_revision, frame.layout_revision),
+                ..stamp
+            }),
+            _ => None,
+        };
+        if !confirmed {
+            self.presentation.unconfirmed_children = true;
+        }
+    }
+
     fn capture_child_frame_paint(
         &mut self,
         plan: &mut PaintSnapshotPlan,
@@ -793,10 +931,22 @@ impl PageState {
                 .find(|entry| entry.realm == realm)
                 .and_then(|entry| entry.parent_realm);
         }
+        // Realms that embed a live frame of their own. Only author code can
+        // change this set, so it is read again after every full child capture.
+        let mut embedding_realms = Some(
+            inventory
+                .iter()
+                .filter(|entry| entry.live)
+                .filter_map(|entry| entry.parent_realm)
+                .collect::<BTreeSet<_>>(),
+        );
         let children = inventory
             .into_iter()
             .filter(|entry| entry.live && entry.parent_realm == Some(current))
             .collect::<Vec<_>>();
+        // One reading of each shared DOM journal per pass; discarded whenever a
+        // full child capture may have run author code.
+        let mut journal_sweeps = BTreeMap::new();
         if children.len() > 256 {
             return Err(RuntimeError::PaintUnavailable(
                 "frame paint exceeds 256 direct children".into(),
@@ -869,45 +1019,98 @@ impl PageState {
                 height: model.content_box.height,
                 device_pixel_ratio: plan.snapshot.viewport.device_pixel_ratio,
             };
-            let result = self.scoped_worker_request_with_paint_mode(
-                scope.clone(),
-                crate::worker::WorkerRequest::PaintSnapshot,
-                print_media,
-                Some(viewport),
-                native_scene,
+            // An automatic rendering opportunity keeps the published scene of a
+            // leaf frame whose journaled inputs did not change. The stamp is
+            // sampled before the frame is read, so a change made during a full
+            // capture leaves the recorded stamp behind the live one.
+            let frame_key = (
+                self.document_generation,
+                scope.realm.0,
+                scope.document_generation,
+                scope.stream_epoch,
             );
-            // Nested capture must restore its actual parent, not always the top realm.
-            let restored = self
-                .executable
-                .as_mut()
-                .ok_or(RuntimeError::EvaluationUnavailable)?
-                .set_automation_scope(self.frame_scope.clone())
-                .map_err(map_host_error);
-            restored?;
-            let child = match result? {
-                crate::worker::WorkerResponse::PaintSnapshot { snapshot } => snapshot,
-                _ => {
-                    return Err(RuntimeError::ProtocolViolation(
-                        "frame capture returned wrong response".into(),
+            let leaf_stamp = if native_scene && !self.terminal_close_requested() {
+                if embedding_realms.is_none() {
+                    embedding_realms = self.executable.as_ref().map(|executable| {
+                        executable
+                            .automation_realms()
+                            .iter()
+                            .filter(|entry| entry.live)
+                            .filter_map(|entry| entry.parent_realm)
+                            .collect::<BTreeSet<_>>()
+                    });
+                }
+                self.leaf_frame_scene_stamp(&scope, viewport, embedding_realms.as_ref())
+            } else {
+                None
+            };
+            let reused = match leaf_stamp.as_ref() {
+                Some(stamp) => {
+                    self.reusable_leaf_frame_scene(&frame_key, &scope, stamp, &mut journal_sweeps)
+                }
+                None => None,
+            };
+            let child = if let Some(child) = reused {
+                crate::native_timing::count("page.child_scene_reused", 1);
+                child
+            } else {
+                let confirmed_before = self
+                    .frame_states
+                    .get(&frame_key)
+                    .map(|frame| frame.presentation.built);
+                let result = self.scoped_worker_request_with_paint_mode(
+                    scope.clone(),
+                    crate::worker::WorkerRequest::PaintSnapshot,
+                    print_media,
+                    Some(viewport),
+                    native_scene,
+                );
+                // A full capture may have run author callbacks.
+                embedding_realms = None;
+                journal_sweeps.clear();
+                // Nested capture must restore its actual parent, not always the top realm.
+                let restored = self
+                    .executable
+                    .as_mut()
+                    .ok_or(RuntimeError::EvaluationUnavailable)?
+                    .set_automation_scope(self.frame_scope.clone())
+                    .map_err(map_host_error);
+                if native_scene && (restored.is_err() || result.is_err()) {
+                    self.presentation.unconfirmed_children = true;
+                }
+                restored?;
+                let child = match result? {
+                    crate::worker::WorkerResponse::PaintSnapshot { snapshot } => snapshot,
+                    _ => {
+                        return Err(RuntimeError::ProtocolViolation(
+                            "frame capture returned wrong response".into(),
+                        ));
+                    }
+                };
+                let live = self.executable.as_ref().is_some_and(|executable| {
+                    executable.automation_realms().iter().any(|entry| {
+                        entry.live
+                            && entry.realm == scope.realm
+                            && entry.frame == scope.frame
+                            && entry.frame_generation == scope.frame_generation
+                            && entry.document_root == scope.document_root
+                            && entry.document_generation == scope.document_generation
+                            && entry.stream_epoch == scope.stream_epoch
+                    })
+                });
+                if !live {
+                    if native_scene {
+                        self.presentation.unconfirmed_children = true;
+                    }
+                    return Err(RuntimeError::PaintUnavailable(
+                        "frame lifetime changed during paint capture".into(),
                     ));
                 }
+                if native_scene {
+                    self.record_child_frame_scene(&frame_key, confirmed_before, leaf_stamp);
+                }
+                child
             };
-            let live = self.executable.as_ref().is_some_and(|executable| {
-                executable.automation_realms().iter().any(|entry| {
-                    entry.live
-                        && entry.realm == scope.realm
-                        && entry.frame == scope.frame
-                        && entry.frame_generation == scope.frame_generation
-                        && entry.document_root == scope.document_root
-                        && entry.document_generation == scope.document_generation
-                        && entry.stream_epoch == scope.stream_epoch
-                })
-            });
-            if !live {
-                return Err(RuntimeError::PaintUnavailable(
-                    "frame lifetime changed during paint capture".into(),
-                ));
-            }
             let mut pending = vec![child.as_ref()];
             while let Some(snapshot) = pending.pop() {
                 count = count.saturating_add(1);

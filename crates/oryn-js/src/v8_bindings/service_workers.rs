@@ -1561,6 +1561,14 @@ pub fn install_agent(
     descriptor.set_configurable(true);
     let key = v8::String::new(scope, "registration").unwrap();
     global.define_property(scope, key.into(), &descriptor);
+    // ServiceWorkerGlobalScope.serviceWorker: this worker's own ServiceWorker.
+    let getter = v8::Function::new(scope, agent_service_worker)
+        .ok_or(V8BindingError::Allocation("service worker self"))?;
+    let mut descriptor = v8::PropertyDescriptor::new_from_get_set(getter.into(), undefined.into());
+    descriptor.set_enumerable(true);
+    descriptor.set_configurable(true);
+    let key = v8::String::new(scope, "serviceWorker").unwrap();
+    global.define_property(scope, key.into(), &descriptor);
     let skip = v8::Function::new(scope, agent_skip_waiting)
         .ok_or(V8BindingError::Allocation("skipWaiting"))?;
     let key = v8::String::new(scope, "skipWaiting").unwrap();
@@ -1744,6 +1752,46 @@ fn agent_registration(
             return Err(failure("InvalidStateError"));
         };
         registration(scope, &state, snapshot)
+    })();
+    match result {
+        Ok(value) => rv.set(value),
+        Err(error) => throw_binding_error(scope, &error),
+    }
+}
+
+/// The parent derives the registration from the calling agent's native
+/// identity; the wrapper is the registration's version run by this agent.
+fn agent_service_worker(
+    scope: &mut v8::PinScope,
+    _: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let result = (|| -> Result<v8::Local<v8::Value>, V8BindingError> {
+        let state = scope
+            .get_current_context()
+            .get_slot::<V8BindingState>()
+            .ok_or_else(|| failure("InvalidStateError"))?;
+        let crate::worker_wire::Creator::Agent(agent) = workers::native_creator(&state)? else {
+            return Err(failure("InvalidStateError"));
+        };
+        let ServiceResponse::Registration(snapshot) =
+            request(&state, ServiceRequest::WorkerRegistration)?
+        else {
+            return Err(failure("InvalidStateError"));
+        };
+        let worker = [&snapshot.installing, &snapshot.waiting, &snapshot.active]
+            .into_iter()
+            .flatten()
+            .find(|worker| worker.id == agent)
+            .cloned()
+            .ok_or_else(|| failure("InvalidStateError"))?;
+        let id = worker.version_id;
+        state
+            .service_workers
+            .borrow_mut()
+            .workers
+            .insert(id, worker);
+        Ok(wrap(scope, &state, Kind::Worker(id))?.into())
     })();
     match result {
         Ok(value) => rv.set(value),

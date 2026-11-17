@@ -4821,9 +4821,72 @@ struct HttpStreamEntry {
     creator: Mutex<Option<oryn_js::worker_wire::Creator>>,
     prepared_frame_policy: Option<String>,
     frame_deadline: Option<std::time::Instant>,
+    /// Final URL of a frame document response; names it in diagnostics only.
+    frame_url: Option<String>,
     request_id: u64,
     state: Mutex<HttpStreamState>,
     cleanup: Option<http_cleanup_custody::Ticket>,
+}
+
+/// Why a frame document body ended before its response completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameBodyInterruption {
+    /// The frame body deadline passed and no event was queued.
+    Deadline,
+    /// The transport reported a failure after the response headers.
+    Failed,
+    /// The operation's event channel closed without a completion.
+    Closed,
+}
+
+impl FrameBodyInterruption {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_DOCUMENT_INTERRUPTIONS: std::cell::RefCell<Vec<serde_json::Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A frame document whose body stops early is still parsed to the bytes that
+/// arrived, as a browser does when a committed response is cut off, and it
+/// does not fail the embedding realm. It is never mistaken for a complete
+/// response: every such end is recorded with its cause and its extent.
+fn report_frame_document_interruption(
+    page_id: PageId,
+    stream_id: u64,
+    entry: &HttpStreamEntry,
+    interruption: FrameBodyInterruption,
+    failure: Option<&str>,
+    bytes_received: usize,
+    declared_length: Option<usize>,
+) {
+    #[cfg(not(test))]
+    if !crate::native_timing::enabled() {
+        return;
+    }
+    let record = serde_json::json!({
+        "page_id": page_id.0,
+        "stream_id": stream_id,
+        "request_id": entry.request_id,
+        "frame_url": entry.frame_url,
+        "reason": interruption.reason(),
+        "failure": failure,
+        "bytes_received": bytes_received,
+        "declared_length": declared_length,
+        "shorter_than_declared": declared_length.map(|length| bytes_received < length),
+        "completion_inferred": false
+    });
+    #[cfg(test)]
+    FRAME_DOCUMENT_INTERRUPTIONS.with(|records| records.borrow_mut().push(record.clone()));
+    crate::native_timing::point("frame_document_interrupted", record);
 }
 
 fn orphan_keepalive_response(entry: Arc<HttpStreamEntry>) {
@@ -7044,12 +7107,19 @@ impl ParentContextService {
             } => {
                 if request.method != "GET"
                     || !request.body_base64.is_empty()
-                    || !matches!(destination.as_str(), "audio" | "video" | "track")
+                    || !matches!(destination.as_str(), "audio" | "video" | "track" | "font")
                 {
                     return Err(RuntimeError::ProtocolViolation(
                         "invalid native media request".into(),
                     ));
                 }
+                // A font preload is the same bodyless typed GET, but it is
+                // governed by font-src and carries the font destination.
+                let csp_destination = if destination == "font" {
+                    crate::csp::CspDestination::Font
+                } else {
+                    crate::csp::CspDestination::Media
+                };
                 if destination == "track"
                     && !request
                         .fetch
@@ -7063,7 +7133,7 @@ impl ParentContextService {
                 self.start_http_stream_with_destination(HttpStreamDestinationInputs {
                     page_id,
                     request,
-                    destination: crate::csp::CspDestination::Media,
+                    destination: csp_destination,
                     cors_enabled,
                     media_destination: Some(&destination),
                     xslt: false,
@@ -7308,9 +7378,19 @@ impl ParentContextService {
                         reason: error.to_string(),
                     });
                 }
-                if let Some(url) = &url {
-                    self.context_owner()?
-                        .validate_page_url(self.source_page_id, url)?;
+                // The page scheme list is unchanged. A destination it refuses
+                // (blob:, data:, ...) is the opening script's own result: no
+                // page is created and no navigation is queued, exactly as for
+                // the other popup denials above. It is not a failure of the
+                // opener's realm or of the command that is loading it.
+                if let Some(url) = &url
+                    && let Err(error) = self
+                        .context_owner()?
+                        .validate_page_url(self.source_page_id, url)
+                {
+                    return Ok(ContextServiceResponse::PageDenied {
+                        reason: error.to_string(),
+                    });
                 }
                 if let Some(resource) = &post {
                     if url
@@ -8901,6 +8981,7 @@ impl ParentContextService {
                 crate::csp::CspDestination::Script if xslt => "xslt",
                 crate::csp::CspDestination::Object => "object",
                 crate::csp::CspDestination::Media => media_destination.unwrap_or("video"),
+                crate::csp::CspDestination::Font => "font",
                 _ => "",
             },
             source_opaque,
@@ -9349,6 +9430,7 @@ impl ParentContextService {
                         crate::csp::CspDestination::Media => {
                             media_destination.unwrap_or("video").into()
                         }
+                        crate::csp::CspDestination::Font => "font".into(),
                         _ => String::new(),
                     },
                     mode: request
@@ -9685,6 +9767,7 @@ impl ParentContextService {
                         crate::csp::CspDestination::Script if xslt => "xslt",
                         crate::csp::CspDestination::Object => "object",
                         crate::csp::CspDestination::Media => media_destination.unwrap_or("video"),
+                        crate::csp::CspDestination::Font => "font",
                         _ => "",
                     },
                 }),
@@ -9922,6 +10005,7 @@ impl ParentContextService {
                 creator: Mutex::new(request.client.clone()),
                 prepared_frame_policy: None,
                 frame_deadline: None,
+                frame_url: None,
                 request_id: public_request_id,
                 cleanup,
                 state: Mutex::new(HttpStreamState {
@@ -10068,8 +10152,10 @@ impl ParentContextService {
         // cancelled or closed operation, or the frame body deadline) ends that
         // document at the bytes already received: the parser sees end of input
         // and the frame finishes loading with a truncated document. It is not
-        // a failure of the embedding realm. Nothing more is read afterwards
-        // and the operation is released as on a normal end. Streams read by
+        // a failure of the embedding realm. Nothing more is read afterwards.
+        // Such an end is not a completed response: its cause and extent are
+        // recorded, its transport is cancelled rather than finished, and its
+        // body is never retained as a reusable response. Streams read by
         // script (fetch, XHR) and proof-carrying support responses keep
         // reporting the error.
         let frame_document = entry.frame_deadline.is_some()
@@ -10094,7 +10180,7 @@ impl ParentContextService {
             );
             let requested = max_bytes.clamp(1, 64 * 1024);
             let mut terminal = false;
-            let mut interrupted = false;
+            let mut interruption: Option<(FrameBodyInterruption, Option<String>)> = None;
             let mut terminal_encoded_bytes = None;
             let mut chunk = Vec::with_capacity(requested);
             while chunk.len() < requested && !terminal {
@@ -10128,7 +10214,10 @@ impl ParentContextService {
                                 deadline.saturating_duration_since(std::time::Instant::now());
                             match receive_network_event(operation, remaining) {
                                 Ok(event) => event,
-                                Err(RuntimeError::WorkerLimitExceeded { .. }) => None,
+                                Err(RuntimeError::WorkerLimitExceeded { .. }) => {
+                                    interruption = Some((FrameBodyInterruption::Deadline, None));
+                                    None
+                                }
                                 Err(error) => return Err(error),
                             }
                         }
@@ -10160,7 +10249,8 @@ impl ParentContextService {
                                 return Err(RuntimeError::from(error));
                             }
                             terminal = true;
-                            interrupted = true;
+                            interruption =
+                                Some((FrameBodyInterruption::Failed, Some(error.to_string())));
                             break;
                         }
                         Some(_) => {
@@ -10175,7 +10265,11 @@ impl ParentContextService {
                                 ));
                             }
                             terminal = true;
-                            interrupted = true;
+                            // A passed deadline is reported as such, not as
+                            // the empty queue which it leaves behind.
+                            if interruption.is_none() {
+                                interruption = Some((FrameBodyInterruption::Closed, None));
+                            }
                             break;
                         }
                     }
@@ -10204,7 +10298,7 @@ impl ParentContextService {
             // exceeds its declared length is still rejected.
             if stream.content_length.is_some_and(|length| {
                 stream.bytes_read > length
-                    || (terminal && !interrupted && stream.bytes_read != length)
+                    || (terminal && interruption.is_none() && stream.bytes_read != length)
             }) {
                 return Err(RuntimeError::Network(
                     "HTTP response length does not match its terminal body".into(),
@@ -10217,9 +10311,17 @@ impl ParentContextService {
                 // network receiver and demand handle no longer retain IO.
                 stream.operation.take();
             }
-            Ok((chunk, terminal, terminal_encoded_bytes))
+            let interruption = interruption.map(|(interruption, failure)| {
+                (
+                    interruption,
+                    failure,
+                    stream.bytes_read,
+                    stream.content_length,
+                )
+            });
+            Ok((chunk, terminal, terminal_encoded_bytes, interruption))
         })();
-        let (chunk, done, encoded_body_size) = match result {
+        let (chunk, done, encoded_body_size, interruption) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.http_streams
@@ -10232,6 +10334,17 @@ impl ParentContextService {
                 return Err(error);
             }
         };
+        if let Some((interruption, failure, bytes_received, declared_length)) = &interruption {
+            report_frame_document_interruption(
+                page_id,
+                stream_id,
+                &entry,
+                *interruption,
+                failure.as_deref(),
+                *bytes_received,
+                *declared_length,
+            );
+        }
         let retain_support = match self.publish_support_body(page_id, &entry, &chunk, done) {
             Ok(selected) => selected,
             Err(error) => {
@@ -10242,7 +10355,13 @@ impl ParentContextService {
         };
         if done {
             if let Some(cleanup) = &entry.cleanup {
-                cleanup.finish_keepalive();
+                // Only a response which reached its end is finished; an
+                // interrupted one is cancelled like any failed operation.
+                if interruption.is_some() {
+                    cleanup.cancel();
+                } else {
+                    cleanup.finish_keepalive();
+                }
             }
             if !retain_support {
                 self.http_streams
@@ -10260,6 +10379,7 @@ impl ParentContextService {
             self.script_document_owner(page_id, creator)?;
         }
         if done
+            && interruption.is_none()
             && !self.shutting_down.load(Ordering::Acquire)
             && !entry
                 .cleanup
@@ -11666,7 +11786,38 @@ impl ParentContextService {
             if let Some(admission) = &script_authority {
                 self.script_document_owner(page_id, &admission.target)?;
             }
+            let mut reported_before_upgrade = false;
             if let Some(upgraded) = native_csp.upgraded_url(&url) {
+                // Fetch reports violations for a request before it upgrades the
+                // URL, so a report-only policy observes the insecure URL the
+                // document asked for. Enforced policies are evaluated on the
+                // upgraded request below; nothing is admitted or blocked here.
+                let mut reported = native_csp
+                    .authorize_redirect_from(
+                        &crate::csp::CspRequest {
+                            destination: csp_destination,
+                            url: url.to_string(),
+                            nonce: stylesheet.and_then(|options| options.nonce.clone()),
+                            inline_source: None,
+                            parser_inserted: true,
+                            initiated_by_trusted_script: false,
+                        },
+                        redirect != 0,
+                        &original_form_url,
+                    )
+                    .violations;
+                reported.retain(|violation| {
+                    violation.disposition == crate::csp::CspDisposition::Report
+                });
+                if !reported.is_empty() {
+                    self.context_owner()?.handle_csp_violations_for_creator(
+                        page_id,
+                        reported,
+                        Some(&native_csp),
+                        Some(initiator.creator.clone()),
+                    )?;
+                }
+                reported_before_upgrade = true;
                 url = upgraded;
             }
             if let Some(trace) = trace.as_mut() {
@@ -11709,7 +11860,7 @@ impl ParentContextService {
                     }
                 }
             }
-            let decision = native_csp.authorize_redirect_from(
+            let mut decision = native_csp.authorize_redirect_from(
                 &crate::csp::CspRequest {
                     destination: csp_destination,
                     url: url.to_string(),
@@ -11721,6 +11872,13 @@ impl ParentContextService {
                 redirect != 0,
                 &original_form_url,
             );
+            if reported_before_upgrade {
+                // Report-only policies already saw this request before the
+                // upgrade; only enforced policies judge the upgraded URL.
+                decision.violations.retain(|violation| {
+                    violation.disposition != crate::csp::CspDisposition::Report
+                });
+            }
             if !decision.violations.is_empty() {
                 self.context_owner()?.handle_csp_violations_for_creator(
                     page_id,
@@ -12210,8 +12368,23 @@ impl ParentContextService {
                     } else { RuntimeError::Network(message) })?;
             }
             if font_cross {
-                enforce_cors_response(&font_request_origin, use_credentials, &response).map_err(|error|
-                    if destination=="font"{RuntimeError::StylesheetFailure(crate::script_load_failure::ScriptLoadFailure::Fetch(error.to_string()))}else{error})?;
+                // A response that fails the CORS check is a network error of
+                // this one load, like the transport and embedder refusals
+                // above: the element gets an error event. The check itself
+                // and what it refuses are unchanged.
+                enforce_cors_response(&font_request_origin, use_credentials, &response).map_err(
+                    |error| match destination {
+                        "font" => RuntimeError::StylesheetFailure(
+                            crate::script_load_failure::ScriptLoadFailure::Fetch(error.to_string()),
+                        ),
+                        "stylesheet" => RuntimeError::StylesheetFailure(
+                            crate::script_load_failure::ScriptLoadFailure::Fetch(
+                                "cross-origin response denied by CORS".into(),
+                            ),
+                        ),
+                        _ => RuntimeError::Network("cross-origin response denied by CORS".into()),
+                    },
+                )?;
             }
             if cancellation.load(Ordering::Acquire) {
                 if matches!(destination, "stylesheet" | "font") {
@@ -12582,6 +12755,7 @@ impl ParentContextService {
                             frame_deadline: Some(
                                 std::time::Instant::now() + Duration::from_secs(30),
                             ),
+                            frame_url: Some(url.as_str().to_owned()),
                             request_id,
                             cleanup: Some(cleanup),
                             state: Mutex::new(HttpStreamState {
@@ -12742,8 +12916,15 @@ impl ParentContextService {
             initiated_by_trusted_script: false,
         });
         if !decision.violations.is_empty() {
-            self.context_owner()?
-                .handle_csp_violations(page_id, decision.violations.clone())?;
+            // The decision came from the creating document's policy, so that
+            // document is the violation's target. A page-level report would
+            // fire a child frame's violation at the root document instead.
+            self.context_owner()?.handle_csp_violations_for_creator(
+                page_id,
+                decision.violations.clone(),
+                Some(&policy),
+                Some(creator.clone()),
+            )?;
         }
         if !decision.allowed {
             return Err(RuntimeError::ContextService(
@@ -20802,7 +20983,7 @@ mod document_resource_authority_tests {
             Arc::new(HttpStreamEntry {
                 support: Mutex::new(Some(proof)), keepalive_context: None, keepalive_drain: None,
                 page_id: page, creator: Mutex::new(Some(child.clone())),
-                prepared_frame_policy: None, frame_deadline: None, request_id: id, cleanup: None,
+                prepared_frame_policy: None, frame_deadline: None, frame_url: None, request_id: id, cleanup: None,
                 state: Mutex::new(HttpStreamState {
                     preload: None, operation: Some(NetworkOperation {
                         body_demand_pending: Default::default(), prefetched: Default::default(),
@@ -20876,7 +21057,7 @@ mod document_resource_authority_tests {
             Arc::new(HttpStreamEntry {
                 support: Mutex::new(Some(proof)), keepalive_context: None, keepalive_drain: None,
                 page_id: page, creator: Mutex::new(Some(child.clone())),
-                prepared_frame_policy: None, frame_deadline: None, request_id: id, cleanup: None,
+                prepared_frame_policy: None, frame_deadline: None, frame_url: None, request_id: id, cleanup: None,
                 state: Mutex::new(HttpStreamState {
                     preload: None, operation: Some(NetworkOperation {
                         body_demand_pending: Default::default(), prefetched: Default::default(),
@@ -20944,7 +21125,7 @@ mod document_resource_authority_tests {
             Arc::new(HttpStreamEntry {
                 support: Mutex::new(Some(proof)), keepalive_context: None, keepalive_drain: None,
                 page_id: page, creator: Mutex::new(Some(child.clone())),
-                prepared_frame_policy: None, frame_deadline: None, request_id: id, cleanup: None,
+                prepared_frame_policy: None, frame_deadline: None, frame_url: None, request_id: id, cleanup: None,
                 state: Mutex::new(HttpStreamState {
                     preload: None, operation: Some(NetworkOperation {
                         body_demand_pending: Default::default(), prefetched: Default::default(),
@@ -23756,6 +23937,7 @@ mod websocket_handshake_custody_tests {
             creator: Mutex::new(None),
             prepared_frame_policy: None,
             frame_deadline: None,
+            frame_url: None,
             request_id: 17,
             cleanup: None,
             state: Mutex::new(HttpStreamState {
@@ -24072,6 +24254,71 @@ mod selected_navigation_request_tests {
     }
 
     #[test]
+    fn refused_destination_scheme_is_a_popup_denial_not_a_service_failure() {
+        let context = crate::Browser::new().new_context();
+        let source = context.new_page();
+        let id = source.page_id();
+        context
+            .install_document_security(id, "https://selection.test/".into(), &[])
+            .unwrap();
+        context
+            .handle_message_wire(
+                id,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let destination = context.new_popup_from_creator(id, &creator).unwrap();
+        context
+            .native_initial_document_creator(destination.page_id())
+            .unwrap();
+        let receipt = context
+            .capture_navigation_target(id, &creator, destination.page_id(), None)
+            .unwrap();
+        let service = ParentContextService::new(context.clone(), id);
+        // The receipt selects an existing target, so the request reaches the
+        // destination scheme check without any popup-creation policy.
+        let url = "blob:https://selection.test/5b1c2f5e-7f0e-4b0c-9a55-0d6a0c1d2e3f";
+        let response = service
+            .handle(ContextServiceRequest::OpenPage {
+                is_popup: false,
+                hyperlink_audit: None,
+                local_inventory: Default::default(),
+                link_navigation: false,
+                user_initiated: false,
+                defer_navigation: true,
+                local_related_navigation: false,
+                selected_target: Some(receipt),
+                document_source: None,
+                opener_page_id: id,
+                creator: Some(creator.clone()),
+                noopener: false,
+                target_name: "entirely-different-name".into(),
+                form_authority: None,
+                url: Some(url.into()),
+                post: None,
+                referrer_policy: None,
+            })
+            .unwrap();
+        let ContextServiceResponse::PageDenied { reason } = response else {
+            panic!("refused scheme must be reported as a denial")
+        };
+        assert!(reason.contains("is not permitted"), "{reason}");
+        let pending = context
+            .queued_navigation_status(destination.page_id())
+            .unwrap();
+        assert_eq!(pending.active, 0);
+        assert!(pending.outcomes.is_empty());
+    }
+
+    #[test]
     fn selection_only_keeps_captured_page_and_does_not_queue_a_load() {
         let context = crate::Browser::new().new_context();
         let source = context.new_page();
@@ -24236,6 +24483,7 @@ mod http_terminal_receipt_tests {
             creator: Mutex::new(None),
             prepared_frame_policy: None,
             frame_deadline: None,
+            frame_url: None,
             request_id,
             cleanup: None,
             state: Mutex::new(HttpStreamState {
@@ -24373,6 +24621,108 @@ mod http_terminal_receipt_tests {
                 .insert(1, entry(1, length, events, id));
             assert!(service.read_http_stream(id, 1, 64).is_err());
             assert!(!service.http_streams.lock().unwrap().contains_key(&1));
+        }
+    }
+    #[test]
+    fn interrupted_frame_document_ends_short_but_is_recorded_with_its_cause() {
+        enum End {
+            Complete,
+            Closed,
+            Failed,
+            Deadline,
+        }
+        for (end, reason) in [
+            (End::Complete, None),
+            (End::Closed, Some("closed")),
+            (End::Failed, Some("failed")),
+            (End::Deadline, Some("deadline")),
+        ] {
+            FRAME_DOCUMENT_INTERRUPTIONS.with(|records| records.borrow_mut().clear());
+            let context = Browser::in_process_probe().new_context();
+            let page = context.new_page();
+            let id = page.page_id();
+            let service = ParentContextService::new_with_network(context, id, None);
+            let (sender, events) = tokio::sync::mpsc::channel(4);
+            sender
+                .try_send(NetworkEvent::Chunk {
+                    request_id: 1,
+                    bytes: b"ab".as_slice().into(),
+                })
+                .unwrap();
+            let declared = if matches!(end, End::Complete) { 2 } else { 5 };
+            let mut frame = entry(1, Some(declared), events, id);
+            {
+                let frame = Arc::get_mut(&mut frame).unwrap();
+                // The deadline case has already used up its body deadline; the
+                // queued chunk is still delivered, then the document ends.
+                frame.frame_deadline = Some(if matches!(end, End::Deadline) {
+                    std::time::Instant::now()
+                } else {
+                    std::time::Instant::now() + Duration::from_secs(30)
+                });
+                frame.frame_url = Some("https://frames.test/large.html".into());
+            }
+            let sender = match end {
+                End::Complete => {
+                    sender
+                        .try_send(NetworkEvent::Complete {
+                            encoded_body_size: None,
+                            request_id: 1,
+                        })
+                        .unwrap();
+                    Some(sender)
+                }
+                End::Closed => {
+                    drop(sender);
+                    None
+                }
+                End::Failed => {
+                    sender
+                        .try_send(NetworkEvent::Failed {
+                            request_id: 1,
+                            error: crate::network::NetworkFailure::Message(
+                                "connection reset".into(),
+                            ),
+                        })
+                        .unwrap();
+                    Some(sender)
+                }
+                End::Deadline => Some(sender),
+            };
+            service.http_streams.lock().unwrap().insert(1, frame);
+            // The embedding realm is not failed: the read ends the document.
+            let ContextServiceResponse::HttpStreamChunk {
+                done, body_base64, ..
+            } = service.read_http_stream(id, 1, 64).unwrap()
+            else {
+                panic!("frame body")
+            };
+            assert!(done);
+            assert_eq!(
+                body_base64,
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"ab")
+            );
+            assert!(!service.http_streams.lock().unwrap().contains_key(&1));
+            let records = FRAME_DOCUMENT_INTERRUPTIONS
+                .with(|records| std::mem::take(&mut *records.borrow_mut()));
+            match reason {
+                None => assert!(records.is_empty()),
+                Some(reason) => {
+                    assert_eq!(records.len(), 1);
+                    let record = &records[0];
+                    assert_eq!(record["reason"], reason);
+                    assert_eq!(record["frame_url"], "https://frames.test/large.html");
+                    assert_eq!(record["bytes_received"], 2);
+                    assert_eq!(record["declared_length"], 5);
+                    assert_eq!(record["shorter_than_declared"], true);
+                    assert_eq!(record["page_id"], id.0);
+                    assert_eq!(
+                        record["failure"].as_str(),
+                        matches!(end, End::Failed).then_some("connection reset")
+                    );
+                }
+            }
+            drop(sender);
         }
     }
     #[test]
@@ -25297,6 +25647,7 @@ mod ordinary_keepalive_response_tests {
             creator: Mutex::new(None),
             prepared_frame_policy: None,
             frame_deadline: None,
+            frame_url: None,
             request_id: 88,
             cleanup: Some(cleanup),
             state: Mutex::new(HttpStreamState {

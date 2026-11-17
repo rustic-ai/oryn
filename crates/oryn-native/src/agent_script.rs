@@ -750,6 +750,24 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
                 )
             })
             .unwrap_or_default();
+        // HTML "check a global object's embedder policy": when the owner's
+        // enforced policy is compatible with cross-origin isolation, a
+        // dedicated worker's own script response must opt in as well. Shared
+        // and service workers are exempt, and data:/blob: entries inherit the
+        // owner's policy on their own paths. Report-only headers never count.
+        if kind.entry()
+            && authority.worker_destination == "worker"
+            && embedder.embedder != crate::agent_isolation::EmbedderPolicy::None
+            && crate::agent_isolation::DocumentIsolationPolicy::from_headers(&response.headers)
+                .embedder
+                == crate::agent_isolation::EmbedderPolicy::None
+        {
+            return Err(error(
+                ScriptFailureKind::Fetch,
+                "NetworkError",
+                "dedicated worker script lacks the embedder policy required by its owner",
+            ));
+        }
         let result = loaded(response, &url, kind, None, authority.referrer_policy);
         if cancel.load(Ordering::Acquire) {
             return Err(error(

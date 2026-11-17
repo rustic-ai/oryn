@@ -1310,11 +1310,18 @@ fn limit_identity_stream(
     })
 }
 
+/// Largest decoded chunk produced for a content-coded body. It matches the
+/// largest body read a stream consumer asks for.
+const DECODED_CHUNK_BYTES: usize = 64 * 1024;
+
 fn limit_reader<R>(reader: R, decoded_limit: usize) -> BodyStream
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut stream = ReaderStream::new(reader);
+    // One decoded chunk answers one demand-paced body read. The 4 KiB default
+    // needs sixteen demand round trips per 64 KiB read, which caps a large
+    // compressed body at about 1 MiB/s. The decoded limit below is unchanged.
+    let mut stream = ReaderStream::with_capacity(reader, DECODED_CHUNK_BYTES);
     Box::pin(async_stream::try_stream! {
         let mut decoded = 0_usize;
         while let Some(chunk) = stream.next().await {

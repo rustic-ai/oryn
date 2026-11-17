@@ -1,4 +1,6 @@
 //! Native image preloads and link prefetches use the ordinary resource Fetch pipeline.
+//! Fetch, font and text-track preloads and compression-dictionary links share
+//! the same custody; each keeps its own Fetch destination and CSP directive.
 use super::*;
 #[derive(Default)]
 pub(super) struct State {
@@ -14,9 +16,27 @@ struct Entry {
     publication: Option<u64>,
     target: oryn_dom::TrackedNodeLease,
 }
+/// The link processing model selected for an element. It decides the native
+/// request category (and therefore the CSP directive and Fetch destination),
+/// whether the body is decoded, and whether completion fires an event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Prefetch,
+    /// `rel=preload as=image`: img-src, decoded before `load`.
+    Image,
+    /// `rel=preload as=fetch`: connect-src, empty destination.
+    Fetch,
+    /// `rel=preload as=font`: font-src, `font` destination.
+    Font,
+    /// `rel=preload as=track`: media-src, `track` destination, always CORS.
+    Track,
+    /// `rel=compression-dictionary`: a CORS fetch with an empty destination.
+    /// The dictionary itself is not retained; only `load`/`error` is reported.
+    Dictionary,
+}
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
-    prefetch: bool,
+    kind: Kind,
     url: String,
     cors: Option<bool>,
     referrer_policy: String,
@@ -66,19 +86,30 @@ fn selected(scope: &mut v8::PinScope, state: &V8BindingState) -> Result<BTreeMap
             continue;
         }
         let rel = dom.attribute_in_null_namespace(node, "rel")?.unwrap_or("");
-        let prefetch = rel
-            .split_ascii_whitespace()
-            .any(|v| v.eq_ignore_ascii_case("prefetch"));
-        if !prefetch
-            && (!rel
-                .split_ascii_whitespace()
-                .any(|v| v.eq_ignore_ascii_case("preload"))
-                || !dom
-                    .attribute_in_null_namespace(node, "as")?
-                    .is_some_and(|v| v.eq_ignore_ascii_case("image")))
-        {
+        let has = |name: &str| {
+            rel.split_ascii_whitespace()
+                .any(|v| v.eq_ignore_ascii_case(name))
+        };
+        let kind = if has("prefetch") {
+            Kind::Prefetch
+        } else if has("preload") {
+            // Script and style preloads are owned by the native source loaders.
+            match dom
+                .attribute_in_null_namespace(node, "as")?
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("image") => Kind::Image,
+                Some("fetch") => Kind::Fetch,
+                Some("font") => Kind::Font,
+                Some("track") => Kind::Track,
+                _ => continue,
+            }
+        } else if has("compression-dictionary") {
+            Kind::Dictionary
+        } else {
             continue;
-        }
+        };
         let media = dom
             .attribute_in_null_namespace(node, "media")?
             .unwrap_or("");
@@ -92,7 +123,7 @@ fn selected(scope: &mut v8::PinScope, state: &V8BindingState) -> Result<BTreeMap
         let href = dom
             .attribute_in_null_namespace(node, "href")?
             .filter(|s| !s.is_empty());
-        let source = if prefetch {
+        let source = if kind != Kind::Image {
             href.map(str::to_owned)
         } else {
             let candidates = responsive_images::parse(dom.attribute_in_null_namespace(node, "imagesrcset")?.unwrap_or(""));
@@ -126,7 +157,7 @@ fn selected(scope: &mut v8::PinScope, state: &V8BindingState) -> Result<BTreeMap
         wanted.insert(
             node,
             Key {
-                prefetch,
+                kind,
                 url,
                 cors,
                 referrer_policy,
@@ -236,23 +267,50 @@ pub(super) fn poll(
             stream: None,
             bytes: Vec::new(),
         };
+        let (kind, cors) = (key.kind, key.cors);
+        // A text track is always fetched in CORS mode, as is a dictionary. The
+        // other typed preloads follow the crossorigin attribute.
+        let always_cors = matches!(kind, Kind::Track | Kind::Dictionary);
         let request = PlatformHttpRequest {
             upgrade_mixed_image: false,
-            fetch: None,
+            fetch: match kind {
+                Kind::Fetch | Kind::Font | Kind::Track | Kind::Dictionary => {
+                    Some(crate::platform::FetchOptions {
+                        keepalive: false,
+                        privileged_range: false,
+                        cache: Default::default(),
+                        mode: if always_cors || cors.is_some() {
+                            "cors"
+                        } else {
+                            "no-cors"
+                        }
+                        .into(),
+                        redirect: "follow".into(),
+                        integrity: String::new(),
+                    })
+                }
+                Kind::Prefetch | Kind::Image => None,
+            },
             use_cors_preflight: false,
             method: "GET".into(),
             url: key.url,
             headers: vec![(
                 "accept".into(),
-                if key.prefetch {
-                    "*/*"
-                } else {
+                if kind == Kind::Image {
                     "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
+                } else {
+                    "*/*"
                 }
                 .into(),
             )],
             body: Vec::new(),
-            credentials: if !key.prefetch && key.cors == Some(false) {
+            credentials: if always_cors {
+                if cors == Some(true) {
+                    "include"
+                } else {
+                    "same-origin"
+                }
+            } else if kind != Kind::Prefetch && cors == Some(false) {
                 "same-origin"
             } else {
                 "include"
@@ -263,19 +321,27 @@ pub(super) fn poll(
         };
         if let Err(error) = submit_platform_operation(
             state,
-            if key.prefetch {
-                PlatformHostRequest::PrefetchStart { request }
-            } else {
-                PlatformHostRequest::ImagePreloadStart {
+            match kind {
+                Kind::Prefetch => PlatformHostRequest::PrefetchStart { request },
+                Kind::Image => PlatformHostRequest::ImagePreloadStart {
                     request,
-                    cors_enabled: key.cors.is_some(),
-                }
+                    cors_enabled: cors.is_some(),
+                },
+                Kind::Fetch | Kind::Dictionary => PlatformHostRequest::HttpStart { request },
+                Kind::Font => PlatformHostRequest::MediaStart {
+                    request,
+                    cors_enabled: cors.is_some(),
+                    destination: "font".into(),
+                },
+                Kind::Track => PlatformHostRequest::MediaStart {
+                    request,
+                    cors_enabled: true,
+                    destination: "track".into(),
+                },
             },
             PendingPlatformOperation::Preload(pending),
         ) {
-            if let Some(e) = state.preload_resources.borrow_mut().entries.get_mut(&node) {
-                e.event = Some(false)
-            }
+            settle(state, node, token, false);
             return Err(error);
         }
     }
@@ -358,16 +424,20 @@ pub(super) fn poll(
     }
     Ok(count)
 }
-fn finish(state: &V8BindingState, p: &mut Pending, success: bool) -> Result<(), V8BindingError> {
+/// Record the terminal outcome for the element's `load`/`error` task.
+fn settle(state: &V8BindingState, node: NodeId, token: u64, success: bool) {
     if let Some(e) = state
         .preload_resources
         .borrow_mut()
         .entries
-        .get_mut(&p.node)
-        .filter(|e| e.token == p.token)
+        .get_mut(&node)
+        .filter(|e| e.token == token)
     {
         e.event = Some(success)
     }
+}
+fn finish(state: &V8BindingState, p: &mut Pending, success: bool) -> Result<(), V8BindingError> {
+    settle(state, p.node, p.token, success);
     if let Some(stream_id) = p.stream.take() {
         submit_platform_operation(
             state,
@@ -398,12 +468,15 @@ pub(super) fn complete(
         }
         return Ok(());
     }
-    let prefetch = state
+    let kind = state
         .preload_resources
         .borrow()
         .entries
         .get(&p.node)
-        .is_some_and(|entry| entry.key.prefetch);
+        .map(|entry| entry.key.kind);
+    // Only an image preload is decoded; every other kind succeeds when its
+    // admitted response body ends, without retaining or interpreting it.
+    let decode = kind == Some(Kind::Image);
     match result {
         Ok(PlatformHostResult::HttpStarted {
             stream_id,
@@ -444,12 +517,12 @@ pub(super) fn complete(
             {
                 return finish(state, &mut p, false);
             }
-            if !prefetch {
+            if decode {
                 p.bytes.extend_from_slice(&bytes);
             }
             if done {
                 p.stream = None;
-                let success = prefetch || css_images::decode(&p.bytes).is_some();
+                let success = !decode || css_images::decode(&p.bytes).is_some();
                 return finish(state, &mut p, success);
             }
         }
@@ -467,15 +540,7 @@ pub(super) fn complete(
         },
         PendingPlatformOperation::Preload(p),
     ) {
-        if let Some(e) = state
-            .preload_resources
-            .borrow_mut()
-            .entries
-            .get_mut(&node)
-            .filter(|e| e.token == token)
-        {
-            e.event = Some(false)
-        }
+        settle(state, node, token, false);
         let _ = submit_platform_operation(
             state,
             PlatformHostRequest::HttpAbort { stream_id },
@@ -592,6 +657,125 @@ mod tests {
                 .run(scope)
                 .unwrap()
                 .is_true()
+        );
+    }
+    #[test]
+    fn typed_preloads_and_dictionary_keep_their_request_category_and_events() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(
+                "<!doctype html><link id=f rel=preload as=fetch crossorigin href='/fetch'>\
+                 <link id=o rel=preload as=font href='/font'>\
+                 <link id=t rel=preload as=track href='/track'>\
+                 <link id=d rel=compression-dictionary href='/dictionary'>\
+                 <link id=i rel='shortcut icon' href='/icon'>\
+                 <link rel=preload as=script href='/script'><link rel=preload href='/none'>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.commit_location("https://example.test/").unwrap();
+        let host = Rc::new(Host::default());
+        state.set_platform_host(host.clone());
+        let source = v8::String::new(
+            scope,
+            "globalThis.seen=[];for(const link of document.querySelectorAll('link')){link.onload=link.onerror=e=>{if(!e.isTrusted)throw Error('untrusted');seen.push(link.id+':'+e.type)}}",
+        )
+        .unwrap();
+        v8::Script::compile(scope, source, None)
+            .unwrap()
+            .run(scope)
+            .unwrap();
+        poll(scope, &state).unwrap();
+        let requests = host.requests.borrow().clone();
+        let mut summary = requests
+            .iter()
+            .map(|(_, request)| {
+                let (category, request) = match request {
+                    PlatformHostRequest::HttpStart { request } => ("http".to_owned(), request),
+                    PlatformHostRequest::MediaStart {
+                        request,
+                        destination,
+                        ..
+                    } => (destination.clone(), request),
+                    _ => panic!("unexpected link request category"),
+                };
+                format!(
+                    "{} {} {} {}",
+                    request.url,
+                    category,
+                    request
+                        .fetch
+                        .as_ref()
+                        .map_or("-", |fetch| fetch.mode.as_str()),
+                    request.credentials
+                )
+            })
+            .collect::<Vec<_>>();
+        summary.sort();
+        assert_eq!(
+            summary,
+            [
+                "https://example.test/dictionary http cors same-origin",
+                "https://example.test/fetch http cors same-origin",
+                "https://example.test/font font no-cors include",
+                "https://example.test/track track cors same-origin",
+            ]
+        );
+        for (index, (id, request)) in requests.iter().enumerate() {
+            let failed = match request {
+                PlatformHostRequest::MediaStart { destination, .. } => destination == "track",
+                _ => false,
+            };
+            let Some(PendingPlatformOperation::Preload(mut pending)) =
+                state.pending_platform_operations.borrow_mut().remove(id)
+            else {
+                panic!("link request")
+            };
+            if failed {
+                complete(
+                    &state,
+                    pending,
+                    Err(V8BindingError::Message("blocked".into())),
+                )
+                .unwrap();
+            } else {
+                let stream_id = 100 + index as u64;
+                pending.stream = Some(stream_id);
+                complete(
+                    &state,
+                    pending,
+                    Ok(PlatformHostResult::HttpChunk {
+                        encoded_body_size: None,
+                        stream_id,
+                        bytes: b"not decoded".to_vec(),
+                        done: true,
+                    }),
+                )
+                .unwrap();
+            }
+        }
+        for _ in 0..4 {
+            poll(scope, &state).unwrap();
+        }
+        let source =
+            v8::String::new(scope, "seen.sort().join()==='d:load,f:load,o:load,t:error'").unwrap();
+        assert!(
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true()
+        );
+        assert_eq!(
+            host.requests.borrow().len(),
+            requests.len(),
+            "settled links are not fetched again and an icon link is never fetched"
         );
     }
     #[test]

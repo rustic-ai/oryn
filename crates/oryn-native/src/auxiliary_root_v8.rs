@@ -231,6 +231,9 @@ pub(super) fn create_admitted_auxiliary_root_with_popup(
         oryn_js::v8_bindings::set_native_window_opener(scope, window, Some(opener_window))
             .map_err(|error| HostError::Execution(error.to_string()))?;
         finish_runtime_bootstrap(scope, local)?;
+        // Own properties added from here on are author expandos, which the
+        // first same-origin Document keeps with this Window.
+        state.mark_initial_window_baseline(scope);
         Ok(())
     })();
     // Authorize from the opener route, never the child's about:blank route.

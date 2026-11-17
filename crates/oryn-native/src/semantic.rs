@@ -906,6 +906,14 @@ impl SemanticGraph {
         self.apply_native_control_state_with_checkpoint(dom, &mut || Ok(()))
     }
 
+    /// Size of the retained projection when it belongs to `generation`. Only
+    /// paces background reprojection; never an observation of the document.
+    #[cfg(feature = "v8-host")]
+    pub(crate) fn retained_projection_nodes(&self, generation: u64) -> Option<usize> {
+        (self.document_generation == generation)
+            .then(|| self.full.len().max(self.accessibility.len()))
+    }
+
     #[cfg(feature = "v8-host")]
     pub(crate) fn native_control_projection_current(
         &self,
