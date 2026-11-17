@@ -552,6 +552,14 @@ pub enum ContextServiceRequest {
         target_page_id: PageId,
         target: oryn_js::worker_wire::Creator,
     },
+    /// Sandbox check for a script history traversal: `creator` is the document
+    /// that called History/Navigation, `target` a same-page navigable whose
+    /// document the step would change. Read-only; grants no authority.
+    CheckNativeTargetTraversal {
+        page_id: PageId,
+        creator: oryn_js::worker_wire::Creator,
+        target: oryn_js::worker_wire::Creator,
+    },
     UpdateFrameContainerPolicy {
         page_id: PageId,
         creator: oryn_js::worker_wire::Creator,
@@ -1440,6 +1448,7 @@ impl ContextServiceRequest {
             Self::ClipboardWrite { .. } => "ClipboardWrite",
             Self::NativeWindowGroup { .. } => "NativeWindowGroup",
             Self::CheckNativeTargetNavigation { .. } => "CheckNativeTargetNavigation",
+            Self::CheckNativeTargetTraversal { .. } => "CheckNativeTargetTraversal",
             Self::UpdateFrameContainerPolicy { .. } => "UpdateFrameContainerPolicy",
             Self::CheckFormNavigationPolicy { .. } => "CheckFormNavigationPolicy",
             Self::InstallDocumentSourceMetadata { .. } => "InstallDocumentSourceMetadata",
@@ -4828,6 +4837,10 @@ struct HttpStreamEntry {
     cleanup: Option<http_cleanup_custody::Ticket>,
 }
 
+/// How long a read of a committed frame document which already holds bytes
+/// waits for the next transport chunk before it returns what it has.
+const FRAME_BODY_FOLLOW_ON_WAIT: Duration = Duration::from_millis(3);
+
 /// Why a frame document body ended before its response completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameBodyInterruption {
@@ -6381,6 +6394,21 @@ impl ParentContextService {
                 }
                 Ok(ContextServiceResponse::NavigationAuthorized)
             }
+            ContextServiceRequest::CheckNativeTargetTraversal {
+                page_id,
+                creator,
+                target,
+            } => {
+                self.validate_socket_owner(page_id)?;
+                if !context_owner
+                    .native_target_traversal_allowed(page_id, &creator, page_id, &target)?
+                {
+                    return Ok(ContextServiceResponse::PageDenied {
+                        reason: "native sandbox history traversal denied".into(),
+                    });
+                }
+                Ok(ContextServiceResponse::NavigationAuthorized)
+            }
             ContextServiceRequest::UpdateFrameContainerPolicy {
                 page_id,
                 creator,
@@ -6772,6 +6800,7 @@ impl ParentContextService {
                 inventory,
             } => {
                 self.validate_socket_owner(page_id)?;
+                let inventory = context_owner.group_scoped_window_inventory(page_id, inventory)?;
                 context_owner.publish_native_window_inventory(page_id, &creator, &inventory)?;
                 Ok(ContextServiceResponse::NativeWindowInventoryPublished)
             }
@@ -6784,6 +6813,8 @@ impl ParentContextService {
                 local_inventory,
             } => {
                 self.validate_socket_owner(source_page_id)?;
+                let local_inventory =
+                    context_owner.group_scoped_window_inventory(source_page_id, local_inventory)?;
                 Ok(ContextServiceResponse::RelatedWindow {
                     snapshot: context_owner.read_related_window_with_inventory(
                         source_page_id,
@@ -7239,6 +7270,10 @@ impl ParentContextService {
                         "worker cannot open a popup for another page".into(),
                     ));
                 }
+                // The worker sends its whole isolate; the parent decides which
+                // forests belong to the opener's browsing-context group.
+                let local_inventory =
+                    context_owner.group_scoped_window_inventory(opener_page_id, local_inventory)?;
                 if hyperlink_audit
                     .as_ref()
                     .is_some_and(|token| token.page_id != opener_page_id.0)
@@ -10183,6 +10218,14 @@ impl ParentContextService {
             let mut interruption: Option<(FrameBodyInterruption, Option<String>)> = None;
             let mut terminal_encoded_bytes = None;
             let mut chunk = Vec::with_capacity(requested);
+            // A committed frame document returns as soon as it holds bytes, so
+            // a slow response still reaches its parser as it arrives. Chunks
+            // which the transport delivers promptly are taken into the same
+            // read: every read costs the worker one page poll, and a poll of a
+            // large document is expensive, so one transport chunk per read
+            // made loading a large frame document quadratic.
+            let coalesces = frame_document && entry.prepared_frame_policy.is_some();
+            let mut follow_on_empty = false;
             while chunk.len() < requested && !terminal {
                 while stream.offset >= stream.current.len() {
                     stream.current = bytes::Bytes::new();
@@ -10205,6 +10248,24 @@ impl ParentContextService {
                                     RuntimeError::Network("frame response deadline".into())
                                 })?;
                             receive_network_event(operation, remaining)?
+                        }
+                        Some(deadline) if coalesces && !chunk.is_empty() => {
+                            // Bytes are already held: wait only briefly, and
+                            // never past the deadline, for the next chunk. The
+                            // demand stays outstanding, so a chunk which
+                            // arrives later is taken by the next read; a
+                            // passed deadline is reported by that read too.
+                            let wait = deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(FRAME_BODY_FOLLOW_ON_WAIT);
+                            match receive_network_event(operation, wait) {
+                                Ok(event) => event,
+                                Err(RuntimeError::WorkerLimitExceeded { .. }) => {
+                                    follow_on_empty = true;
+                                    break;
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                         Some(deadline) => {
                             // The deadline itself is unchanged. Once it has
@@ -10274,14 +10335,14 @@ impl ParentContextService {
                         }
                     }
                 }
-                if terminal {
+                if terminal || follow_on_empty {
                     break;
                 }
                 let available = stream.current.len().saturating_sub(stream.offset);
                 let read = (requested - chunk.len()).min(available);
                 chunk.extend_from_slice(&stream.current.slice(stream.offset..stream.offset + read));
                 stream.offset += read;
-                if entry.prepared_frame_policy.is_some() && !chunk.is_empty() {
+                if entry.prepared_frame_policy.is_some() && !chunk.is_empty() && !coalesces {
                     break;
                 }
             }
@@ -20270,6 +20331,25 @@ impl oryn_js::v8_bindings::LocationNavigationBackend for NativeLocationNavigatio
             ContextServiceResponse::ScriptNavigationAuthority { authority } => Ok(Some(authority)),
             ContextServiceResponse::PageDenied { .. } => Ok(None),
             _ => Err("invalid native Location navigation authorization response".into()),
+        }
+    }
+    fn authorize_traversal(
+        &self,
+        creator: oryn_js::worker_wire::Creator,
+        target: oryn_js::worker_wire::Creator,
+    ) -> Result<bool, String> {
+        match self
+            .client
+            .request(ContextServiceRequest::CheckNativeTargetTraversal {
+                page_id: self.page_id,
+                creator,
+                target,
+            })
+            .map_err(|error| error.to_string())?
+        {
+            ContextServiceResponse::NavigationAuthorized => Ok(true),
+            ContextServiceResponse::PageDenied { .. } => Ok(false),
+            _ => Err("invalid native history traversal authorization response".into()),
         }
     }
 }

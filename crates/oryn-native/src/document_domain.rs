@@ -923,6 +923,12 @@ mod tests {
                 .native_target_navigation_allowed(page, &child, page, &root_creator)
                 .unwrap()
         );
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &child, page, &root_creator)
+                .unwrap(),
+            "the cross-origin activation rule does not apply to history traversal"
+        );
         assert_eq!(
             context
                 .read_related_window(page, &child, page, &WindowTarget::Root, None)

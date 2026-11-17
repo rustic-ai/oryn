@@ -556,7 +556,7 @@ pub(super) fn paint_fragments(
                 font_family: style_value(style, "font-family", DEFAULT_FONT_FAMILY).into(),
                 font_size: runs.first().map(|run| run.font_size).unwrap_or(16.),
                 color: style_value(style, "color", "black").into(),
-                glyph_runs: runs,
+                glyph_runs: runs.into(),
                 clusters,
             });
         }

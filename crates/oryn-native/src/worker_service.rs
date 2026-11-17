@@ -6482,6 +6482,30 @@ impl BrowserContext {
         target_page: PageId,
         target: &oryn_js::worker_wire::Creator,
     ) -> Result<bool, RuntimeError> {
+        self.native_target_navigation_allowed_for(source_page, source, target_page, target, false)
+    }
+    /// The same sandbox check for a history traversal initiated by `source`
+    /// that would change the document of `target` (HTML apply the traverse
+    /// history step, `initiator-disallowed`). A traversal is not a navigation:
+    /// the cross-origin top-navigation activation rule is not applied, every
+    /// sandbox and ancestry rule is.
+    pub(crate) fn native_target_traversal_allowed(
+        &self,
+        source_page: PageId,
+        source: &oryn_js::worker_wire::Creator,
+        target_page: PageId,
+        target: &oryn_js::worker_wire::Creator,
+    ) -> Result<bool, RuntimeError> {
+        self.native_target_navigation_allowed_for(source_page, source, target_page, target, true)
+    }
+    fn native_target_navigation_allowed_for(
+        &self,
+        source_page: PageId,
+        source: &oryn_js::worker_wire::Creator,
+        target_page: PageId,
+        target: &oryn_js::worker_wire::Creator,
+        traversal: bool,
+    ) -> Result<bool, RuntimeError> {
         use oryn_js::{message_wire::WindowTarget, worker_wire::Creator};
         let Creator::Window {
             target: source_target,
@@ -6538,6 +6562,8 @@ impl BrowserContext {
                     .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
                 flags.allow_top_navigation
                     || (active && flags.allow_top_navigation_by_user_activation)
+            } else if traversal {
+                true
             } else {
                 self.native_unsandboxed_top_navigation_allowed(&source_owner, &target_owner)?
             }
@@ -7086,6 +7112,40 @@ mod native_navigation_permission_tests {
                 .native_target_navigation_allowed(page, &source, page, &sibling)
                 .unwrap()
         );
+        // History traversal: the same sandbox rules decide for the initiator.
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &source, page, &source)
+                .unwrap()
+        );
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &middle, page, &source)
+                .unwrap()
+        );
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &source, page, &middle)
+                .unwrap(),
+            "non-top ancestor is permitted"
+        );
+        assert!(
+            !context
+                .native_target_traversal_allowed(page, &source, page, &root)
+                .unwrap(),
+            "sandboxed frame without allow-top-navigation cannot traverse the top"
+        );
+        assert!(
+            !context
+                .native_target_traversal_allowed(page, &source, page, &sibling)
+                .unwrap()
+        );
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &sibling, page, &root)
+                .unwrap(),
+            "unsandboxed descendant may traverse the top"
+        );
         let Creator::Window {
             target,
             document_generation,
@@ -7102,6 +7162,11 @@ mod native_navigation_permission_tests {
         assert!(
             context
                 .native_target_navigation_allowed(page, &source, page, &root)
+                .unwrap()
+        );
+        assert!(
+            context
+                .native_target_traversal_allowed(page, &source, page, &root)
                 .unwrap()
         );
         let popup = context.new_popup_from_creator(page, &source).unwrap();
@@ -8795,6 +8860,46 @@ mod realm_metadata_regressions {
 }
 
 impl BrowserContext {
+    /// A worker hosts every realm of its isolate, including those of a page a
+    /// COOP response has since moved into another browsing-context group. The
+    /// forest a worker sends with a publication, a related-Window read or an
+    /// open is therefore scoped here, by the parent's own registry and in the
+    /// handler that uses it: the forest of a page outside the sender's group
+    /// becomes a negative (empty) entry. This is the same question the worker
+    /// used to ask once per co-hosted page before sending (`NativeWindowGroup`
+    /// with no expected token), answered without a round trip and without a
+    /// gap between the answer and its use. Every later check still applies to
+    /// what remains; nothing is admitted here.
+    pub(crate) fn group_scoped_window_inventory(
+        &self,
+        source: PageId,
+        mut local: BTreeMap<
+            PageId,
+            Vec<(
+                String,
+                crate::host::webdriver_script::AutomationRealmSnapshot,
+            )>,
+        >,
+    ) -> Result<
+        BTreeMap<
+            PageId,
+            Vec<(
+                String,
+                crate::host::webdriver_script::AutomationRealmSnapshot,
+            )>,
+        >,
+        RuntimeError,
+    > {
+        for (page, forest) in local.iter_mut() {
+            if *page == source || forest.is_empty() {
+                continue;
+            }
+            if !self.native_window_group(source, *page, None)?.2 {
+                forest.clear();
+            }
+        }
+        Ok(local)
+    }
     pub(crate) fn publish_native_window_inventory(
         &self,
         source: PageId,

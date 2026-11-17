@@ -49,12 +49,14 @@ pub struct PaintTextFragment {
     /// Native line identity within the owning layout paragraph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clusters: Vec<PaintTextCluster>,
+    /// Shared, copy-on-write: copies of one fragment share these records.
+    #[serde(default, skip_serializing_if = "SharedVec::is_empty")]
+    pub clusters: SharedVec<PaintTextCluster>,
     pub text: String,
     pub rect: CssRect,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub glyph_runs: Vec<PaintGlyphRun>,
+    /// Shared, copy-on-write: copies of one fragment share these records.
+    #[serde(default, skip_serializing_if = "SharedVec::is_empty")]
+    pub glyph_runs: SharedVec<PaintGlyphRun>,
     pub font_family: String,
     pub font_size: f64,
     pub color: String,
@@ -380,6 +382,116 @@ where
         D: serde::Deserializer<'de>,
     {
         <BTreeMap<K, V> as Deserialize<'de>>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// Copy-on-write vector. Cloning shares the elements; the first mutation
+/// through a shared handle copies them. A text fragment keeps its
+/// per-character cluster and glyph records in these, so the copies of one
+/// fragment held by a layout output, its paint projections, the binding
+/// projection, presented scenes, embedded frame scenes and display lists
+/// share storage. It reads, compares, prints and serializes exactly like the
+/// `Vec` it wraps.
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T> SharedVec<T> {
+    /// `Vec::is_empty`, named on this type for serde attributes.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Vec::new()))
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedVec<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self(std::sync::Arc::new(values))
+    }
+}
+
+impl<T> FromIterator<T> for SharedVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Self::from(values.into_iter().collect::<Vec<T>>())
+    }
+}
+
+impl<T: Clone> IntoIterator for SharedVec<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut SharedVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl<T: Serialize> Serialize for SharedVec<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Serialize::serialize(&*self.0, serializer)
+    }
+}
+
+impl<'de, T> Deserialize<'de> for SharedVec<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <Vec<T> as Deserialize<'de>>::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -1692,7 +1804,7 @@ mod projection_visibility_tests {
             text: vec![PaintTextFragment {
                 flow_line: None,
                 flow_rect: None,
-                clusters: Vec::new(),
+                clusters: Default::default(),
                 text: "Overflow".into(),
                 rect: CssRect {
                     x: 0.,
@@ -1703,7 +1815,7 @@ mod projection_visibility_tests {
                 font_family: "sans-serif".into(),
                 font_size: 16.,
                 color: "black".into(),
-                glyph_runs: vec![],
+                glyph_runs: Default::default(),
             }],
         };
         let viewport = ViewportState {

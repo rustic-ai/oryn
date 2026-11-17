@@ -15566,8 +15566,22 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_pointer_boundaries");
-                self.poll_stationary_pointer_boundaries()
-                    .map_err(|error| HostError::Execution(error.message))?;
+                // This refresh is not a command: no pointer moved, the content
+                // under a resting pointer may have. When the frame that last
+                // received that pointer can no longer be reached from the root
+                // (hidden, detached or replaced since the input), there is no
+                // boundary to publish for it. That is the pointer's state, not
+                // a failure of the document that changed its own layout, so it
+                // must not fail the realm. The poll has already dropped (or
+                // parked for retry) its route; the next pointer command still
+                // reports the stale frame to its own caller.
+                // Every other error keeps failing the checkpoint as before.
+                if let Err(error) = self.poll_stationary_pointer_boundaries() {
+                    if error != crate::host::webdriver_script::ScriptError::retired() {
+                        return Err(HostError::Execution(error.message));
+                    }
+                    crate::native_timing::count("executable.stationary_pointer_stale", 1);
+                }
             }
             if Self::page_task_retired(terminal_control) {
                 return Ok(());

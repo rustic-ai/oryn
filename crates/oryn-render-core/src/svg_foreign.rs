@@ -781,7 +781,8 @@ mod tests {
                             },
                             rtl: false,
                         },
-                    ],
+                    ]
+                    .into(),
                     text: "AB".into(),
                     rect,
                     font_family: "native".into(),
@@ -818,7 +819,8 @@ mod tests {
                                 advance: 10.,
                             },
                         ],
-                    }],
+                    }]
+                    .into(),
                 });
             let source = String::from_utf8(snapshot.images[0].bytes.clone())
                 .unwrap()
@@ -996,7 +998,7 @@ mod tests {
         nested.nodes[0].text.push(PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: "A".into(),
             rect: CssRect {
                 x: 2.,
@@ -1029,7 +1031,8 @@ mod tests {
                     y: 10.,
                     advance: 8.,
                 }],
-            }],
+            }]
+            .into(),
         });
         let mut source = snapshot.images[0].clone();
         source.url = "https://example.test/nested.svg".into();
@@ -1072,7 +1075,7 @@ mod tests {
             .push(PaintTextFragment {
                 flow_line: None,
                 flow_rect: None,
-                clusters: Vec::new(),
+                clusters: Default::default(),
                 text: "A".into(),
                 rect: CssRect {
                     x: 2.,
@@ -1105,7 +1108,8 @@ mod tests {
                         y: 10.,
                         advance: 8.,
                     }],
-                }],
+                }]
+                .into(),
             });
         snapshot.images[0].bytes = String::from_utf8(snapshot.images[0].bytes.clone())
             .unwrap()

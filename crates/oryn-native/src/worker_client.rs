@@ -1295,6 +1295,41 @@ impl WorkerBrokerRouter {
         Ok(())
     }
 
+    /// Name the cause on the active navigation of every page this process
+    /// serves, before the process is killed. `kill` unbinds this router, and
+    /// revoking a route retires the page's navigation control: a waiter that
+    /// had no earlier reason then reports the bare `page retired`. The first
+    /// reason wins, so this must run before `kill`. It stops nothing that
+    /// `kill` would not stop a moment later and changes no limit. Only the
+    /// two kills the parent itself decides on (wall time, RSS) use it: a
+    /// worker that exits because a page was closed or interrupted keeps the
+    /// reason its own path reports.
+    fn latch_navigation_failure(&self, reason: &str) {
+        let bound = match self.route.lock() {
+            Ok(routes) => routes
+                .environments
+                .values()
+                .filter_map(|slot| match slot {
+                    WorkerRouteState::Bound(route) | WorkerRouteState::Retiring(route) => {
+                        Some((route.network.context.clone(), route.network.page_id))
+                    }
+                    WorkerRouteState::Draining => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => return,
+        };
+        // The router lock is released: the page registry is locked next.
+        for (context, page_id) in bound {
+            if let Some(context) = context.upgrade()
+                && let Ok(control) = context.page_navigation_control(page_id)
+            {
+                let _ = control.stop_active(crate::navigation_control::NavigationStop::Failed(
+                    reason.to_owned(),
+                ));
+            }
+        }
+    }
+
     fn unbind(&self) -> Result<(), RuntimeError> {
         self.unbind_with_timeout(Duration::from_secs(2))
     }
@@ -2235,6 +2270,30 @@ fn native_owns_response_deadline(request: &WorkerRequest) -> bool {
         | WorkerRequest::WebdriverActions { .. } => true,
         WorkerRequest::Scoped { request, .. } => native_owns_response_deadline(request),
         _ => false,
+    }
+}
+
+/// The parent's own context-event wake (`BrowserContext::wake_context_events`
+/// in runtime.rs) is an `Evaluate` of exactly this source. No driver command
+/// asked for it, so a wall-time kill during it is named as such. Keep this in
+/// step with that function; a mismatch only loses the more specific wording.
+const INTERNAL_CONTEXT_DRAIN_SOURCE: &str = "__oryn_drain(false);''";
+
+/// What a wall-time kill names as the request it was waiting for. Fixed text
+/// only, like `request_diagnostic_label`; the limit applied is unchanged.
+fn wall_time_subject(request: &WorkerRequest) -> &'static str {
+    let mut inner = request;
+    while let WorkerRequest::Scoped {
+        request: scoped, ..
+    } = inner
+    {
+        inner = scoped;
+    }
+    match inner {
+        WorkerRequest::Evaluate { source } if source.as_str() == INTERNAL_CONTEXT_DRAIN_SOURCE => {
+            "the parent's internal context-event drain (not a driver command)"
+        }
+        _ => request_diagnostic_label(request),
     }
 }
 
@@ -3342,6 +3401,7 @@ impl WorkerProcessSession {
             ));
         }
         let command = request_diagnostic_label(&request);
+        let wall_subject = wall_time_subject(&request);
         let response_timeout = if native_owns_response_deadline(&request) {
             None
         } else {
@@ -3388,7 +3448,7 @@ impl WorkerProcessSession {
             None,
         );
         let response_started = Instant::now();
-        let response = self.read_frame(response_timeout).map_err(|error| {
+        let response = self.read_frame(response_timeout, wall_subject).map_err(|error| {
             crate::ipc_progress::record(
                 progress,
                 crate::ipc_progress::Phase::ResponseReadFailed,
@@ -3530,7 +3590,11 @@ impl WorkerProcessSession {
         Ok(())
     }
 
-    fn read_frame(&mut self, timeout: Option<Duration>) -> Result<Vec<u8>, RuntimeError> {
+    fn read_frame(
+        &mut self,
+        timeout: Option<Duration>,
+        wall_subject: &'static str,
+    ) -> Result<Vec<u8>, RuntimeError> {
         let started = Instant::now();
         loop {
             if let Some(frame) =
@@ -3553,6 +3617,10 @@ impl WorkerProcessSession {
             self.check_rss()?;
             let remaining = timeout.map(|budget| budget.saturating_sub(started.elapsed()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                self.router.latch_navigation_failure(&format!(
+                    "worker killed: wall time limit of {} ms exceeded while waiting for {wall_subject}",
+                    timeout.unwrap_or_default().as_millis()
+                ));
                 self.kill();
                 return Err(RuntimeError::WorkerLimitExceeded {
                     resource: "wall time".into(),
@@ -3643,6 +3711,10 @@ impl WorkerProcessSession {
                 crate::native_timing::add_process_memory(&mut identity);
                 crate::native_timing::point("worker_rss_limit_kill", identity);
             }
+            self.router.latch_navigation_failure(&format!(
+                "worker killed: resident memory limit exceeded ({sampled} bytes sampled, limit {} bytes)",
+                self.limits.worker_rss_bytes
+            ));
             self.kill();
             return Err(RuntimeError::WorkerLimitExceeded {
                 resource: "RSS".into(),

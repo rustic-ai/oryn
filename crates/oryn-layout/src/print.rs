@@ -715,7 +715,9 @@ fn margin_nodes(
                     flow.y += content_box.y + dy;
                     flow
                 }),
-                clusters: shaped.paint_clusters(line, content_box.x + dx, content_box.y + dy),
+                clusters: shaped
+                    .paint_clusters(line, content_box.x + dx, content_box.y + dy)
+                    .into(),
                 text: text.clone(),
                 rect: CssRect {
                     x: content_box.x + dx + left,
@@ -723,7 +725,7 @@ fn margin_nodes(
                     width: *w,
                     height: *h,
                 },
-                glyph_runs: shaped.paint_runs(line),
+                glyph_runs: shaped.paint_runs(line).into(),
                 font_family: style_value(&style, "font-family", DEFAULT_FONT_FAMILY).into(),
                 font_size,
                 color: style_value(&style, "color", "black").into(),

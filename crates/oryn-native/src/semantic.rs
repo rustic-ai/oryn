@@ -14099,6 +14099,24 @@ impl SemanticGraph {
         for mutation in mutations {
             check()?;
             match mutation {
+                // A text node has no semantic node, attributes, children or
+                // document association of its own, and nothing projected reads
+                // its node document. Its owner changing therefore affects only
+                // the elements that contain it, like a character data change.
+                // The HTML parser assigns the owner of every text node after
+                // allocating it, so in a document which is not the arena's
+                // allocation document (every frame document) each parsed text
+                // node carries this record. Treating it as an association
+                // change re-projected the whole arena on every projection
+                // while such a document streamed in.
+                Mutation::DocumentOwnership { node, .. }
+                    if dom
+                        .get(*node)
+                        .is_ok_and(|record| matches!(record.kind, NodeKind::Text { .. })) =>
+                {
+                    dirty.insert(*node);
+                    dependency_change = true;
+                }
                 Mutation::HostedDocument { frame }
                 | Mutation::DocumentOwnership { node: frame, .. } => {
                     // Association changes are not DOM child-list mutations.

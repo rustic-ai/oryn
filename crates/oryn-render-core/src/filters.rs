@@ -350,10 +350,10 @@ mod alpha_footprint_tests {
             .push(PaintTextFragment {
                 flow_line: None,
                 flow_rect: None,
-                clusters: Vec::new(),
+                clusters: Default::default(),
                 text: "   ".into(),
                 rect,
-                glyph_runs: Vec::new(),
+                glyph_runs: Default::default(),
                 font_family: "sans-serif".into(),
                 font_size: 16.,
                 color: "black".into(),

@@ -477,13 +477,15 @@ pub(super) fn finish_node(params: PostChildInputs<'_>) -> f64 {
                         flow.y += rect.y + border.top + padding.top;
                         flow
                     }),
-                    clusters: text_layout.paint_clusters(
-                        line,
-                        rect.x + border.left + padding.left,
-                        rect.y + border.top + padding.top,
-                    ),
+                    clusters: text_layout
+                        .paint_clusters(
+                            line,
+                            rect.x + border.left + padding.left,
+                            rect.y + border.top + padding.top,
+                        )
+                        .into(),
                     text: text.clone(),
-                    glyph_runs: text_layout.paint_runs(line),
+                    glyph_runs: text_layout.paint_runs(line).into(),
                     rect: CssRect {
                         x: rect.x + border.left + padding.left + left,
                         y: rect.y + border.top + padding.top + top,

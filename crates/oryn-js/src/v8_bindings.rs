@@ -2646,6 +2646,17 @@ pub trait LocationNavigationBackend: Send + Sync {
         source_url: String,
         referrer_policy: String,
     ) -> Result<Option<crate::navigation::ScriptNavigationAuthority>, String>;
+    /// HTML allowed-by-sandboxing-to-navigate for a script history traversal:
+    /// may the document `source`, which called History or Navigation, change
+    /// the document of the navigable `target`? A backend that does not
+    /// implement the parent check permits only a document's own navigable.
+    fn authorize_traversal(
+        &self,
+        source: crate::worker_wire::Creator,
+        target: crate::worker_wire::Creator,
+    ) -> Result<bool, String> {
+        Ok(source == target)
+    }
 }
 struct ScriptPreparationReceipt {
     lifetime: (NodeId, u64, u64, u64),

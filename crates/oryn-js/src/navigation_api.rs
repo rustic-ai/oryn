@@ -6449,7 +6449,7 @@ pub fn run_history_task_with_receipt(
         task.acknowledge();
         return Ok(None);
     }
-    let result = run_joint_history_delta_with_admission(scope, task.delta(), admission);
+    let result = run_joint_history_delta_with_admission(scope, task.delta(), admission, true);
     if result.is_ok() {
         task.acknowledge();
     }
@@ -6461,12 +6461,17 @@ pub fn run_joint_history_delta(
     scope: &mut v8::PinScope,
     delta: i64,
 ) -> Result<Option<crate::joint_history::NativeJointTraversalReceipt>, V8BindingError> {
-    run_joint_history_delta_with_admission(scope, delta, None)
+    run_joint_history_delta_with_admission(scope, delta, None, false)
 }
+/// `script_initiated` is true for a queued History/Navigation task: the current
+/// realm's document is then the traversal initiator and must be allowed by
+/// sandboxing to navigate every other navigable the step would change. Browser
+/// UI traversal has no initiator to check.
 fn run_joint_history_delta_with_admission(
     scope: &mut v8::PinScope,
     delta: i64,
     admission: Option<NativeNavigationToken>,
+    script_initiated: bool,
 ) -> Result<Option<crate::joint_history::NativeJointTraversalReceipt>, V8BindingError> {
     let state = current_state(scope)?;
     if state.execution_retired() || state.execution_suspended() {
@@ -6514,6 +6519,34 @@ fn run_joint_history_delta_with_admission(
                     admitted: false,
                     operation: None,
                 });
+            }
+        }
+        // HTML apply the traverse history step: a script initiator that is not
+        // allowed by sandboxing to navigate one of the changing navigables
+        // makes the whole step a no-op ("initiator-disallowed"). The parent
+        // decides from native ancestry and sandbox flags; an unavailable or
+        // failed check refuses. Nothing has been aborted, registered or
+        // committed for this plan yet, so refusing leaves the session history
+        // and every target document as they are.
+        let backend = state.location_navigation_backend.borrow().clone();
+        if script_initiated
+            && let Some(backend) = backend
+            && targets.iter().any(|target| !Rc::ptr_eq(&target.owner, &state))
+        {
+            let Ok(initiator) = state.native_worker_creator() else {
+                return Ok(None);
+            };
+            for target in &targets {
+                if Rc::ptr_eq(&target.owner, &state) {
+                    continue;
+                }
+                let Ok(navigable) = target.owner.native_worker_creator() else {
+                    return Ok(None);
+                };
+                let allowed = backend.authorize_traversal(initiator.clone(), navigable);
+                if !matches!(allowed, Ok(true)) {
+                    return Ok(None);
+                }
             }
         }
         {

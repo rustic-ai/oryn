@@ -1677,7 +1677,7 @@ mod tests {
         let fragment = PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: "AAA".into(),
             rect,
             font_family: oryn_layout::DEFAULT_FONT_FAMILY.into(),
@@ -1708,7 +1708,8 @@ mod tests {
                         advance: 14.,
                     })
                     .collect(),
-            }],
+            }]
+            .into(),
         };
         snapshot.nodes.push(PaintNodeSnapshot {
             builtin_image: None,
@@ -1825,7 +1826,7 @@ mod tests {
         let mut fragment = PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: "unrelated source text".into(),
             rect: CssRect {
                 x: 0.,
@@ -1858,7 +1859,8 @@ mod tests {
                     y: 22.,
                     advance: 0.,
                 }],
-            }],
+            }]
+            .into(),
         };
         let render = |fragment: PaintTextFragment, snapshot: &PaintSnapshot| {
             let scene = DisplayList {
@@ -2643,8 +2645,8 @@ mod tests {
             text: vec![PaintTextFragment {
                 flow_line: None,
                 flow_rect: None,
-                clusters: Vec::new(),
-                glyph_runs: Vec::new(),
+                clusters: Default::default(),
+                glyph_runs: Default::default(),
                 text: "A".into(),
                 rect,
                 font_family: "Oryn Noto Sans".into(),
@@ -2751,10 +2753,10 @@ mod tests {
             node.projection.as_mut().unwrap().text = vec![oryn_common::v4::PaintTextFragment {
                 flow_rect: None,
                 flow_line: None,
-                clusters: Vec::new(),
+                clusters: Default::default(),
                 text: text.into(),
                 rect,
-                glyph_runs: Vec::new(),
+                glyph_runs: Default::default(),
                 font_family: "monospace".into(),
                 font_size: 16.,
                 color: "rgb(0, 0, 0)".into(),

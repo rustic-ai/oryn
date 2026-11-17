@@ -315,7 +315,7 @@ mod native_tests {
         let fragment = PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: "g".into(),
             rect: CssRect {
                 x: 5.,
@@ -326,7 +326,7 @@ mod native_tests {
             font_family: "face".into(),
             font_size: 20.,
             color: "black".into(),
-            glyph_runs: vec![],
+            glyph_runs: Default::default(),
         };
         let horizontal = strokes(&snapshot, &fragment, &run).unwrap();
         assert_eq!(horizontal.len(), 3);

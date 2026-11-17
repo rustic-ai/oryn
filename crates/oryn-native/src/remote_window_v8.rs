@@ -2174,40 +2174,21 @@ impl RawV8Host {
 
 /// A COOP response moves a page into a new browsing-context group as soon as
 /// the parent commits its response policy, while that page's realms stay in
-/// this isolate. The parent refuses a forest for a page outside the
-/// publisher's group, so such a co-hosted page gets a negative entry instead.
-/// The parent's own answer decides; no local or author state is consulted.
+/// this isolate. The parent replaces the forest of a page outside the
+/// sender's group with a negative entry in the handler of the request that
+/// carries it (`BrowserContext::group_scoped_window_inventory`), so this
+/// isolate sends its whole local forest and asks nothing first. Asking the
+/// parent once per co-hosted page here cost one blocking round trip per page
+/// for every publication, related-Window read and `window.open`.
+/// The parent's own registry decides; no local or author state is consulted.
 fn publishable_window_inventory(
     scope: &mut v8::PinScope,
-    source: &ContextState,
+    _source: &ContextState,
 ) -> Result<
     BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
     oryn_js::v8_bindings::V8BindingError,
 > {
-    use oryn_js::v8_bindings::V8BindingError;
-    let mut inventory = local_navigation_inventory(scope)?;
-    for (page, forest) in inventory.iter_mut() {
-        if *page == source.page_id || forest.is_empty() {
-            continue;
-        }
-        match source
-            .client
-            .request(ContextServiceRequest::NativeWindowGroup {
-                source_page_id: source.page_id,
-                target_page_id: *page,
-                expected: None,
-            }) {
-            Ok(ContextServiceResponse::NativeWindowGroup { live: true, .. }) => {}
-            Ok(ContextServiceResponse::NativeWindowGroup { .. }) => forest.clear(),
-            Ok(_) => {
-                return Err(V8BindingError::Allocation(
-                    "native Window group acknowledgement",
-                ));
-            }
-            Err(error) => return Err(V8BindingError::Message(error.to_string())),
-        }
-    }
-    Ok(inventory)
+    local_navigation_inventory(scope)
 }
 /// What this isolate last published for one page: the publisher's creator
 /// identity and the local (unfiltered) forest it was derived from. It is a

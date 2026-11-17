@@ -2499,7 +2499,7 @@ mod tests {
                     fragment: PaintTextFragment {
                         flow_line: None,
                         flow_rect: None,
-                        clusters: Vec::new(),
+                        clusters: Default::default(),
                         text: "F".into(),
                         rect: CssRect {
                             x: 0.,
@@ -2532,7 +2532,8 @@ mod tests {
                                 y: 32.,
                                 advance: 0.,
                             }],
-                        }],
+                        }]
+                        .into(),
                     },
                 }],
             };
@@ -3348,7 +3349,7 @@ mod horizon_bounds_tests {
         let fragment = PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: "F".into(),
             rect: CssRect {
                 x: 0.,
@@ -3381,7 +3382,8 @@ mod horizon_bounds_tests {
                     y: 20.,
                     advance: 12.,
                 }],
-            }],
+            }]
+            .into(),
         };
         let mut owner = crate::tests::paint_node(
             1,
@@ -3452,7 +3454,7 @@ mod text_background_tests {
         let mut fragment = PaintTextFragment {
             flow_line: None,
             flow_rect: None,
-            clusters: Vec::new(),
+            clusters: Default::default(),
             text: " ".into(),
             rect: CssRect {
                 x: 2.,
@@ -3484,7 +3486,8 @@ mod text_background_tests {
                 font_key: String::new(),
                 font_size: 12.,
                 glyphs: Vec::new(),
-            }],
+            }]
+            .into(),
         };
         let scene = DisplayList {
             contract_version: crate::RENDER_CONTRACT_VERSION,
