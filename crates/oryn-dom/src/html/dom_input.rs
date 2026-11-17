@@ -304,6 +304,8 @@ fn parse_fragment_dom_string_options(
     patches: bool,
 ) -> (ParsedDocument, NodeId) {
     let sink = OrynTreeSink::new();
+    // This runtime never leaves the function: `finish` returns its arena only.
+    sink.dom.borrow_mut().discard_mutation_entries();
     sink.allow_declarative.set(allow_declarative);
     sink.dom_string_transport.set(true);
     sink.patches_enabled.set(patches);
@@ -418,6 +420,56 @@ mod tests {
                 .flatten()
                 .collect::<Vec<_>>();
             assert_eq!(units, literal.encode_utf16().collect::<Vec<_>>());
+        }
+    }
+    #[test]
+    fn imported_fragment_publishes_every_record_in_the_destination_journal() {
+        // The parse runtime keeps no journal; observers, custom-element
+        // upgrade and semantic consumers read the destination's, written by
+        // the import and by the replacement of the target's children.
+        let markup = "<p title=a>one</p>".repeat(40);
+        let (fragment, root) = crate::sanitizer::prepare_inert_fragment(
+            &markup,
+            crate::sanitizer::FragmentContext::html_body(),
+        )
+        .unwrap();
+        assert_eq!(fragment.arena().get(root).unwrap().children.len(), 40);
+        let mut dom = crate::DomRuntime::new();
+        let target = dom.create_element("div");
+        dom.append_child(dom.document(), target).unwrap();
+        let old = dom.create_element("span");
+        dom.append_child(target, old).unwrap();
+        let cursor = dom.mutation_cursor();
+        let children = dom
+            .replace_with_sanitized_fragment(target, &fragment, root)
+            .unwrap();
+        assert_eq!(children.len(), 40);
+        assert_eq!(dom.arena().get(target).unwrap().children, children);
+        let batch = dom.mutations_since(cursor);
+        assert!(!batch.truncated);
+        assert_eq!(
+            batch
+                .mutations
+                .iter()
+                .filter(|mutation| matches!(mutation,
+                    crate::Mutation::ChildrenReplaced { node, added_nodes, removed_nodes, .. }
+                        if *node == target
+                            && added_nodes == &children
+                            && removed_nodes.as_slice() == [old]))
+                .count(),
+            1
+        );
+        for child in &children {
+            assert!(batch.mutations.iter().any(|mutation| matches!(mutation,
+                crate::Mutation::Inserted { node, parent: Some(parent), observer_suppressed: true, .. }
+                    if node == child && *parent == target)));
+            // Import copies attributes with the node record; it writes no
+            // per-attribute row (unchanged behaviour).
+            assert_eq!(dom.attribute(*child, "title").unwrap(), Some("a"));
+            let text = dom.arena().get(*child).unwrap().children[0];
+            assert!(batch.mutations.iter().any(|mutation| matches!(mutation,
+                crate::Mutation::Inserted { node, parent: Some(parent), observer_suppressed: false, .. }
+                    if *node == text && parent == child)));
         }
     }
     #[test]

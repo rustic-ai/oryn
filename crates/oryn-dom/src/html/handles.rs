@@ -110,9 +110,16 @@ impl Drop for ParserHandles {
     fn drop(&mut self) {
         for lease in self.entries.get_mut().values() {
             let (owner, node) = lease.current();
+            // Look before borrowing mutably. A mutable borrow copies a record
+            // that a snapshot still shares, and after a finished parse every
+            // record is shared with the parsed arena while none is still
+            // marked: one discarded copy of the whole tree.
             if let Ok(mut dom) = owner.try_borrow_mut()
+                && dom
+                    .arena()
+                    .get(node)
+                    .is_ok_and(|record| record.parser_open_document == Some(self.document))
                 && let Ok(record) = dom.arena_mut().get_mut(node)
-                && record.parser_open_document == Some(self.document)
             {
                 record.parser_open_document = None;
             }
@@ -150,6 +157,56 @@ mod tests {
         crate::drain_node_migration_pins().unwrap();
         crate::drain_tracked_node_leases().unwrap();
         assert!(source.borrow().arena().get(returned.root).is_err());
+    }
+    #[test]
+    fn dropping_handles_copies_only_records_still_marked_open() {
+        let source = std::rc::Rc::new(RefCell::new(DomRuntime::new()));
+        let document = source.borrow().document();
+        let identity = crate::NodeRef {
+            arena: source.borrow().arena().id(),
+            node: document,
+        };
+        let handles = ParserHandles::new(source.clone(), document);
+        let closed = source.borrow_mut().create_element("div");
+        let open = source.borrow_mut().create_element("p");
+        source.borrow_mut().append_child(document, closed).unwrap();
+        source.borrow_mut().append_child(closed, open).unwrap();
+        source
+            .borrow_mut()
+            .arena_mut()
+            .get_mut(open)
+            .unwrap()
+            .parser_open_document = Some(identity);
+        handles.register(&source, closed);
+        handles.register(&source, open);
+        let (snapshot, _) = source.borrow().snapshot();
+        let shared = |node: NodeId| {
+            let dom = source.borrow();
+            std::sync::Arc::ptr_eq(
+                dom.arena.slots[node.slot as usize].node.as_ref().unwrap(),
+                snapshot.slots[node.slot as usize].node.as_ref().unwrap(),
+            )
+        };
+        assert!(shared(closed) && shared(open));
+        drop(handles);
+        crate::drain_tracked_node_leases().unwrap();
+        // The unmarked record is still the snapshot's; only the marked one was
+        // copied to be cleared, and the snapshot keeps what it captured.
+        assert!(shared(closed));
+        assert!(!shared(open));
+        assert!(
+            source
+                .borrow()
+                .arena()
+                .get(open)
+                .unwrap()
+                .parser_open_document
+                .is_none()
+        );
+        assert_eq!(
+            snapshot.get(open).unwrap().parser_open_document,
+            Some(identity)
+        );
     }
     #[test]
     fn foreign_local_id_collision_never_aliases_parser_document() {

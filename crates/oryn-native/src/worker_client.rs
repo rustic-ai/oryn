@@ -2230,6 +2230,21 @@ impl RssMonitor {
     }
 }
 
+/// One exchange's outcome for a caller which drives an asynchronous script's
+/// polls itself (`WorkerPage::request`, so the page's client can be released
+/// between them). `WorkerClient::request` is the same sequence in one call.
+pub(crate) enum RequestStep {
+    Complete(WorkerResponse),
+    ScriptPending(PendingScriptPoll),
+}
+
+/// The ticket of an admitted asynchronous script and the transport budget of
+/// each of its polls. Valid only on the `WorkerClient` which returned it.
+pub(crate) struct PendingScriptPoll {
+    ticket: u64,
+    timeout: Duration,
+}
+
 fn request_timeout(request: &WorkerRequest, limits: &WorkerLimits) -> Duration {
     match request {
         WorkerRequest::ControlledNavigate { .. }
@@ -2296,6 +2311,9 @@ fn wall_time_subject(request: &WorkerRequest) -> &'static str {
         WorkerRequest::PollContextEvents => {
             "the parent's internal context-event wake (not a driver command)"
         }
+        WorkerRequest::InternalFrames { .. } => {
+            "the parent's internal queued-navigation frame command (not a driver command)"
+        }
         _ => request_diagnostic_label(request),
     }
 }
@@ -2325,6 +2343,7 @@ fn request_diagnostic_label(request: &WorkerRequest) -> &'static str {
         WorkerRequest::PollContextEvents => "poll_context_events",
         WorkerRequest::WebdriverActions { .. } => "webdriver_actions",
         WorkerRequest::WebdriverFrames { .. } => "webdriver_frames",
+        WorkerRequest::InternalFrames { .. } => "internal_frames",
         WorkerRequest::Oil { .. } => "oil",
         WorkerRequest::Reset { .. } => "reset",
         WorkerRequest::Close => "close",
@@ -2869,7 +2888,14 @@ impl WorkerClient {
         Ok(client)
     }
 
-    pub fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, RuntimeError> {
+    /// The first exchange of `request`: everything `request` does up to and
+    /// including the first reply. An asynchronous script which is still
+    /// running yields `RequestStep::ScriptPending`; the caller then polls it
+    /// with `poll_script`.
+    pub(crate) fn request_once(
+        &mut self,
+        request: WorkerRequest,
+    ) -> Result<RequestStep, RuntimeError> {
         if let Some(pending) = self.pending_initialization.take() {
             self.complete_environment_initialization(
                 &pending.config,
@@ -2886,20 +2912,65 @@ impl WorkerClient {
                 WorkerRequest::WebdriverScript { request, .. } if request.asynchronous),
             _ => false,
         };
-        let mut response = self.request_with_timeout(request, timeout)?;
-        let mut expected_ticket = None;
-        while let WorkerResponse::ScriptPending { ticket } = response {
-            if !allows_pending || ticket == 0 || expected_ticket.is_some_and(|expected| expected != ticket) {
-                self.kill();
-                return Err(RuntimeError::ProtocolViolation("unexpected pending script ticket".into()));
-            }
-            expected_ticket = Some(ticket);
-            // Each correlated exchange releases the shared session lock. The
-            // native script deadline remains in the actor, including null.
-            std::thread::sleep(Duration::from_millis(10));
-            response = self.request_with_timeout(WorkerRequest::PollScript { ticket }, timeout)?;
+        let response = self.request_with_timeout(request, timeout)?;
+        self.checked_step(response, allows_pending, None, timeout)
+    }
+
+    /// The only place a `ScriptPending` reply is accepted: the request must be
+    /// an asynchronous script, the ticket nonzero, and every poll must report
+    /// the ticket of the first reply. Anything else retires the worker.
+    fn checked_step(
+        &mut self,
+        response: WorkerResponse,
+        allows_pending: bool,
+        expected_ticket: Option<u64>,
+        timeout: Duration,
+    ) -> Result<RequestStep, RuntimeError> {
+        let WorkerResponse::ScriptPending { ticket } = response else {
+            return Ok(RequestStep::Complete(response));
+        };
+        if !allows_pending
+            || ticket == 0
+            || expected_ticket.is_some_and(|expected| expected != ticket)
+        {
+            self.kill();
+            return Err(RuntimeError::ProtocolViolation(
+                "unexpected pending script ticket".into(),
+            ));
         }
-        Ok(response)
+        Ok(RequestStep::ScriptPending(PendingScriptPoll {
+            ticket,
+            timeout,
+        }))
+    }
+
+    /// One poll of a script admitted by `request_once` on this client. The
+    /// budget is the one computed from the original request, as before; the
+    /// native script deadline remains in the actor, including null.
+    pub(crate) fn poll_script(
+        &mut self,
+        pending: &PendingScriptPoll,
+    ) -> Result<RequestStep, RuntimeError> {
+        let response = self.request_with_timeout(
+            WorkerRequest::PollScript {
+                ticket: pending.ticket,
+            },
+            pending.timeout,
+        )?;
+        self.checked_step(response, true, Some(pending.ticket), pending.timeout)
+    }
+
+    pub fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, RuntimeError> {
+        let mut step = self.request_once(request)?;
+        loop {
+            let pending = match step {
+                RequestStep::Complete(response) => return Ok(response),
+                RequestStep::ScriptPending(pending) => pending,
+            };
+            // Each correlated exchange releases the shared session lock.
+            std::thread::sleep(Duration::from_millis(10));
+            step = self.poll_script(&pending)?;
+        }
     }
 
     /// Shorten only the next test caller's transport budgets after real startup.
@@ -4339,6 +4410,20 @@ mod tests {
         assert_eq!(
             serde_json::to_value(WorkerRequest::PollContextEvents).unwrap(),
             serde_json::json!({ "command": "poll_context_events" })
+        );
+        // So does the internal queued-navigation frame command.
+        let internal = WorkerRequest::InternalFrames {
+            command: crate::host::webdriver_script::FrameCommand::Inventory,
+        };
+        assert!(!native_owns_response_deadline(&internal));
+        assert_eq!(
+            request_timeout(&internal, &limits),
+            Duration::from_millis(limits.command_wall_ms)
+        );
+        assert_eq!(request_diagnostic_label(&internal), "internal_frames");
+        assert_eq!(
+            serde_json::to_value(internal).unwrap()["command"],
+            "internal_frames"
         );
     }
 

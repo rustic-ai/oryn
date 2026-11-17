@@ -1273,6 +1273,15 @@ impl DomArena {
     }
 }
 
+/// The empty file selection of a node that never had one. Shared so that a
+/// new node does not allocate a list it will almost never use; a reset or a
+/// real selection still installs its own allocation, as before.
+fn empty_selected_files() -> Arc<Vec<SelectedFile>> {
+    static EMPTY: std::sync::LazyLock<Arc<Vec<SelectedFile>>> =
+        std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+    Arc::clone(&EMPTY)
+}
+
 fn new_node(kind: NodeKind) -> Node {
     let document_metadata =
         matches!(kind, NodeKind::Document).then(|| Box::new(DocumentMetadata::default()));
@@ -1322,7 +1331,7 @@ fn new_node(kind: NodeKind) -> Node {
         permission_prompt: None,
         user_validity: false,
         pending_edit_value: None,
-        selected_files: Arc::new(Vec::new()),
+        selected_files: empty_selected_files(),
         image_coordinates: (0, 0),
         image_dimensions: None,
         image_intrinsics: None,
@@ -1511,6 +1520,10 @@ impl std::fmt::Debug for StylesheetJournalCharge {
 struct MutationJournal {
     stylesheet_capacity_charge: Option<StylesheetJournalCharge>,
     entries: VecDeque<(u64, Mutation)>,
+    /// Entries retained for cursor consumers; never above `MAX_ENTRIES`.
+    /// Zero for a parser-private runtime whose journal has no reader: every
+    /// entry is then evicted on arrival exactly as an overflowing one is.
+    capacity: usize,
     next: u64,
     observer: MutationCursor,
     discarded_removed_roots: Vec<(NodeId, MutationRemovalLease)>,
@@ -1524,6 +1537,7 @@ impl Default for MutationJournal {
         Self {
             stylesheet_capacity_charge: None,
             entries: VecDeque::new(),
+            capacity: Self::MAX_ENTRIES,
             next: 1,
             observer: MutationCursor::default(),
             discarded_removed_roots: Vec::new(),
@@ -1548,7 +1562,11 @@ impl MutationJournal {
         let sequence = self.next;
         self.next = self.next.saturating_add(1);
         self.entries.push_back((sequence, mutation));
-        while self.entries.len() > Self::MAX_ENTRIES {
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.entries.len() > self.capacity {
             if let Some((sequence, Mutation::Removed { node, lease, .. })) =
                 self.entries.pop_front()
                 && sequence > self.observer.0
@@ -1559,6 +1577,15 @@ impl MutationJournal {
                 self.discarded_removed_roots.push((node, lease));
             }
         }
+    }
+
+    /// Stop retaining entries. Sequence numbers, cursors and removal custody
+    /// are unchanged: a reader sees what it sees after overflow, an empty
+    /// batch marked truncated. This can only lower the retained count.
+    fn discard_entries(&mut self) {
+        self.capacity = 0;
+        self.evict();
+        self.entries = VecDeque::new();
     }
 
     fn suppress_tree_observers_since(&mut self, cursor: MutationCursor, target: NodeId) {
@@ -5613,6 +5640,15 @@ impl DomRuntime {
         self.mutations.drain_observer()
     }
 
+    /// For a runtime that is private to one fragment parse and is reduced to
+    /// its arena when the parse finishes: nothing can hold a cursor into its
+    /// journal, so entries need not be stored. Every other effect of a
+    /// recorded mutation (slot assignment, boundaries, XPath revisions,
+    /// removal custody, the sequence number) still happens.
+    pub(crate) fn discard_mutation_entries(&mut self) {
+        self.mutations.discard_entries();
+    }
+
     pub fn xpath_document_revision(&mut self, document: NodeId) -> Result<Rc<()>, DomError> {
         self.arena.get(document)?;
         if !self.xpath_revisions.contains_key(&document) {
@@ -8201,6 +8237,71 @@ fn document_head_body_are_direct_html_children_with_frameset_precedence() {
         journal.clear();
         assert!(journal.read_since(MutationCursor(0)).mutations.is_empty());
         assert!(!journal.read_since(MutationCursor(0)).truncated);
+    }
+
+    #[test]
+    fn discarding_journal_keeps_sequence_truncation_and_removal_custody() {
+        let mut dom = DomRuntime::new();
+        let kept = dom.create_element("section");
+        dom.append_child(dom.document(), kept).unwrap();
+        assert!(!dom.mutations.entries.is_empty());
+        let before = dom.mutation_cursor();
+        dom.discard_mutation_entries();
+        assert!(dom.mutations.entries.is_empty());
+        assert_eq!(dom.mutation_cursor(), before);
+        let node = dom.create_element("article");
+        dom.append_child(kept, node).unwrap();
+        dom.set_attribute(node, "title", "value").unwrap();
+        dom.remove(node).unwrap();
+        // Nothing is stored, the revision still advances, and a reader is told
+        // that it missed entries, as after an ordinary overflow.
+        assert!(dom.mutations.entries.is_empty());
+        assert_eq!(dom.diagnostic_memory_snapshot().journal_entries, 0);
+        assert!(dom.mutation_cursor().0 >= before.0 + 4);
+        let batch = dom.mutations_since(before);
+        assert!(batch.mutations.is_empty());
+        assert!(batch.truncated);
+        assert_eq!(batch.next, dom.mutation_cursor());
+        assert!(dom.drain_mutations().is_empty());
+        // The removal keeps the same custody an evicted entry has: the node
+        // stays until the next delivery checkpoint releases it.
+        assert_eq!(dom.mutations.discarded_removed_roots.len(), 1);
+        assert_eq!(dom.roots[&node].native, 1);
+        assert!(dom.arena().get(node).is_ok());
+        dom.release_mutation_roots(&[]).unwrap();
+        assert!(dom.mutations.discarded_removed_roots.is_empty());
+        assert!(!dom.mutations.removed_leases.contains_key(&node));
+        assert_eq!(dom.arena().get(node), Err(DomError::StaleNode(node)));
+        // The tree itself is unaffected.
+        assert_eq!(dom.arena().get(dom.document()).unwrap().children, [kept]);
+        assert!(dom.arena().get(kept).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn new_nodes_share_one_empty_file_selection_until_one_is_set() {
+        let mut dom = DomRuntime::new();
+        let first = dom.create_element("input");
+        let second = dom.create_text("text");
+        assert!(dom.arena().get(first).unwrap().selected_files.is_empty());
+        assert!(Arc::ptr_eq(
+            &dom.arena().get(first).unwrap().selected_files,
+            &dom.arena().get(second).unwrap().selected_files
+        ));
+        dom.set_attribute(first, "type", "file").unwrap();
+        let selected = Arc::new(vec![SelectedFile {
+            name: "proof.txt".into(),
+            media_type: "text/plain".into(),
+            bytes: Arc::from(&b"proof"[..]),
+            last_modified: 7,
+        }]);
+        dom.set_selected_files(first, selected.clone()).unwrap();
+        assert!(Arc::ptr_eq(
+            &dom.arena().get(first).unwrap().selected_files,
+            &selected
+        ));
+        assert!(dom.arena().get(second).unwrap().selected_files.is_empty());
+        let third = dom.create_element("input");
+        assert!(dom.arena().get(third).unwrap().selected_files.is_empty());
     }
 
     #[test]

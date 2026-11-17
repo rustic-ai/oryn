@@ -1175,12 +1175,40 @@ impl std::fmt::Debug for PageHandle {
     }
 }
 
+/// The two frame commands of the parent's own queued-navigation job
+/// (`BrowserContext::queue_related_window_navigation_with_referrer`). Only
+/// these may use the internal frame path: on the worker they are dispatched
+/// between two turns of a pending asynchronous script, and in the parent they
+/// are exchanged between two polls of that script (`WorkerPage::request`).
+/// Every other frame command, and every driver command, keeps the ordinary
+/// serialized path.
+pub(crate) fn parent_internal_frame_command(
+    command: &crate::host::webdriver_script::FrameCommand,
+) -> bool {
+    matches!(
+        command,
+        crate::host::webdriver_script::FrameCommand::Inventory
+            | crate::host::webdriver_script::FrameCommand::NavigateScriptWindow { .. }
+    )
+}
+
 #[cfg(unix)]
 struct WorkerPage {
     page_id: PageId,
     opener_page_id: Option<PageId>,
     context: Weak<BrowserContextInner>,
+    // Serializes whole page commands, including every poll of an asynchronous
+    // script. Always taken before `client`, never while holding it. The
+    // parent's internal exchanges (`interleaves_with_pending_script`) and
+    // `close`/`retire` take only `client`.
+    command_gate: std::sync::Mutex<()>,
+    // One exchange at a time with this page's worker. An asynchronous script
+    // releases it between polls; whoever holds `command_gate` is the only
+    // ordinary command.
     client: std::sync::Mutex<Option<crate::worker_client::WorkerClient>>,
+    // Advanced, under `client`, each time a worker process is installed. A
+    // pending script ticket belongs to one incarnation only.
+    client_incarnation: AtomicU64,
     attachment: Mutex<Option<Arc<crate::worker_client::WorkerAttachment>>>,
     related_admission: Option<crate::context_service::RelatedRootAdmission>,
     config: BrowserConfig,
@@ -1952,11 +1980,88 @@ impl WorkerPage {
         Ok(PendingWorkerRequest(&self.pending))
     }
 
+    /// The parent's own exchanges which may run between two polls of a pending
+    /// asynchronous script on this page. The worker answers them without the
+    /// page's serialized command queue: the context-event wake at the actor's
+    /// next task boundary, the two queued-navigation frame commands through the
+    /// actor's private internal path. Any other request sent there would wait
+    /// behind the script while holding the worker process's reader.
+    fn interleaves_with_pending_script(request: &crate::worker::WorkerRequest) -> bool {
+        match request {
+            crate::worker::WorkerRequest::PollContextEvents => true,
+            crate::worker::WorkerRequest::InternalFrames { command } => {
+                parent_internal_frame_command(command)
+            }
+            _ => false,
+        }
+    }
+
+    /// Failure handling of one exchange with the worker. It runs on the result
+    /// of every exchange (a request's first one and each script poll) while
+    /// the `client` guard of that exchange is still held.
+    fn settle_exchange<T>(
+        &self,
+        client: &mut Option<crate::worker_client::WorkerClient>,
+        result: Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        if matches!(
+            result,
+            Err(RuntimeError::WorkerCrashed(_)
+                | RuntimeError::WorkerLimitExceeded { .. }
+                | RuntimeError::ProtocolViolation(_))
+        ) {
+            // Discarding the worker revokes its route, which retires the page's
+            // navigation control with the bare `Retired` reason. Latch the
+            // request failure first so the stopped navigation names its cause.
+            if let Err(error) = &result
+                && let Some(inner) = self.context.upgrade()
+                && let Ok(control) = (BrowserContext { inner }).page_navigation_control(self.page_id)
+            {
+                let _ = control.stop_active(crate::navigation_control::NavigationStop::Failed(
+                    format!("worker retired after request failure: {error}"),
+                ));
+            }
+            let pooled = matches!(
+                self.config.worker_lifecycle,
+                WorkerLifecycle::IsolatedPrewarmed { .. } | WorkerLifecycle::Recycled { .. }
+            );
+            if let Some(failed) = client.as_ref()
+                && let Ok(evidence) = failed.checked_exit_evidence()
+            {
+                *self
+                    .exit_evidence
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(evidence);
+            }
+            match (client.take(), pooled) {
+                (Some(failed), true) => self.worker_pool.discard(failed),
+                (Some(failed), false) => drop(failed),
+                (None, _) => {}
+            }
+            self.process_id.store(0, Ordering::Release);
+        }
+        result
+    }
+
     fn request(
         &self,
         request: crate::worker::WorkerRequest,
     ) -> Result<crate::worker::WorkerResponse, RuntimeError> {
         let _pending = self.enter_queue()?;
+        // Lock order: `command_gate`, then `client`. An ordinary command keeps
+        // the gate until its response, across every poll of an asynchronous
+        // script, so a second script or any other driver command still waits
+        // for it exactly as it did when `client` was held throughout. The
+        // gate guards no data; a poisoned gate is still a valid gate.
+        let _gate = if Self::interleaves_with_pending_script(&request) {
+            None
+        } else {
+            Some(
+                self.command_gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        };
         let mut client = self
             .client
             .lock()
@@ -2005,6 +2110,7 @@ impl WorkerPage {
                 RuntimeError::WorkerCrashed("worker attachment lock poisoned".into())
             })? = Some(Arc::new(spawned.attachment()));
             *client = Some(spawned);
+            self.client_incarnation.fetch_add(1, Ordering::AcqRel);
             if let Some(context) = self.context.upgrade() {
                 context
                     .group
@@ -2027,47 +2133,45 @@ impl WorkerPage {
             self.process_id.store(0, Ordering::Release);
             return Err(RuntimeError::Closed);
         }
-        let result = client
+        let first = client
             .as_mut()
             .expect("worker initialized")
-            .request(request);
-        if matches!(
-            result,
-            Err(RuntimeError::WorkerCrashed(_)
-                | RuntimeError::WorkerLimitExceeded { .. }
-                | RuntimeError::ProtocolViolation(_))
-        ) {
-            // Discarding the worker revokes its route, which retires the page's
-            // navigation control with the bare `Retired` reason. Latch the
-            // request failure first so the stopped navigation names its cause.
-            if let Err(error) = &result
-                && let Some(inner) = self.context.upgrade()
-                && let Ok(control) = (BrowserContext { inner }).page_navigation_control(self.page_id)
+            .request_once(request);
+        let mut step = self.settle_exchange(&mut client, first)?;
+        let incarnation = self.client_incarnation.load(Ordering::Acquire);
+        loop {
+            let pending = match step {
+                crate::worker_client::RequestStep::Complete(response) => return Ok(response),
+                crate::worker_client::RequestStep::ScriptPending(pending) => pending,
+            };
+            // The script runs in the worker's page actor under its own native
+            // deadline. Between polls the page's client is released so the
+            // parent's internal exchanges for this page can run: the queued
+            // navigation this script may be waiting for, and context-event
+            // wakes. `_gate` and `_pending` stay held, so no other command is
+            // admitted and the page still counts as busy.
+            drop(client);
+            std::thread::sleep(Duration::from_millis(10));
+            client = self
+                .client
+                .lock()
+                .map_err(|_| RuntimeError::WorkerCrashed("worker client lock poisoned".into()))?;
+            // A close, a retirement or a failed interleaved exchange may have
+            // taken the worker in between, and another request may have
+            // installed a new one. The ticket names a script in the process
+            // which issued it; it is never polled anywhere else.
+            if self.execution_retired()
+                || client.is_none()
+                || self.client_incarnation.load(Ordering::Acquire) != incarnation
             {
-                let _ = control.stop_active(crate::navigation_control::NavigationStop::Failed(
-                    format!("worker retired after request failure: {error}"),
-                ));
+                return Err(RuntimeError::Closed);
             }
-            let pooled = matches!(
-                self.config.worker_lifecycle,
-                WorkerLifecycle::IsolatedPrewarmed { .. } | WorkerLifecycle::Recycled { .. }
-            );
-            if let Some(failed) = client.as_ref()
-                && let Ok(evidence) = failed.checked_exit_evidence()
-            {
-                *self
-                    .exit_evidence
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(evidence);
-            }
-            match (client.take(), pooled) {
-                (Some(failed), true) => self.worker_pool.discard(failed),
-                (Some(failed), false) => drop(failed),
-                (None, _) => {}
-            }
-            self.process_id.store(0, Ordering::Release);
+            let polled = client
+                .as_mut()
+                .expect("worker checked above")
+                .poll_script(&pending);
+            step = self.settle_exchange(&mut client, polled)?;
         }
-        result
     }
 
     fn retire(&self) {
@@ -10525,8 +10629,11 @@ impl BrowserContext {
                         .build()
                         .map_err(|error| error.to_string())?;
                     use crate::host::webdriver_script::{FrameCommand, FrameResponse};
+                    // Both frame commands of this job use the internal path:
+                    // the initiating window may be inside an asynchronous
+                    // driver script which is waiting for this navigation.
                     let FrameResponse::Inventory(inventory) = runtime
-                        .block_on(page.webdriver_frames(FrameCommand::Inventory))
+                        .block_on(page.internal_frame_command(FrameCommand::Inventory))
                         .map_err(|error| error.to_string())?
                     else {
                         return Err("invalid remote target inventory".into());
@@ -10561,13 +10668,15 @@ impl BrowserContext {
                     let token = ticket.execution_receipt()?;
                     receipt = Some(token.clone());
                     match runtime
-                        .block_on(page.webdriver_frames(FrameCommand::NavigateScriptWindow {
-                            current,
-                            url,
-                            replace,
-                            authority: admission,
-                            receipt: Some(token),
-                        }))
+                        .block_on(
+                            page.internal_frame_command(FrameCommand::NavigateScriptWindow {
+                                current,
+                                url,
+                                replace,
+                                authority: admission,
+                                receipt: Some(token),
+                            }),
+                        )
                         .map_err(|error| error.to_string())?
                     {
                         FrameResponse::NavigationAdmitted(next) => Ok(next.document_generation),
@@ -11678,7 +11787,9 @@ impl BrowserContext {
                     page_id,
                     opener_page_id,
                     context: Arc::downgrade(&self.inner),
+                    command_gate: std::sync::Mutex::new(()),
                     client: std::sync::Mutex::new(reserved_client),
+                    client_incarnation: AtomicU64::new(0),
                     attachment: Mutex::new(attachment),
                     related_admission,
                     config: worker_config,
@@ -13119,6 +13230,65 @@ impl PageHandle {
                     message: error.to_string(),
                 },
             })
+    }
+
+    /// A frame command of the parent's own queued-navigation job, sent on the
+    /// internal path so it is not serialized behind an asynchronous driver
+    /// script on the same page (which may be waiting for that navigation).
+    ///
+    /// Parent with a page worker: `WorkerRequest::InternalFrames`, which
+    /// `WorkerPage::request` exchanges between two polls of a pending script.
+    /// Page actor in this process (the worker itself, or an in-process page):
+    /// the actor's private internal-frame channel, read ahead of a retained
+    /// script. Anything but the two admitted commands, and any selected-frame
+    /// handle, takes the ordinary path.
+    pub(crate) async fn internal_frame_command(
+        &self,
+        command: crate::host::webdriver_script::FrameCommand,
+    ) -> Result<
+        crate::host::webdriver_script::FrameResponse,
+        crate::host::webdriver_script::ScriptError,
+    > {
+        use crate::host::webdriver_script::ScriptError;
+        if !parent_internal_frame_command(&command) || self.frame_scope.is_some() {
+            return self.webdriver_frames(command).await;
+        }
+        let script_error = |error: RuntimeError| match error {
+            RuntimeError::ScriptCommandFailed { code, message } => ScriptError { code, message },
+            error => ScriptError {
+                code: "unknown error".into(),
+                message: error.to_string(),
+            },
+        };
+        #[cfg(unix)]
+        if let Some(response) = self
+            .worker_request(crate::worker::WorkerRequest::InternalFrames {
+                command: command.clone(),
+            })
+            .await
+        {
+            return match response.map_err(script_error)? {
+                crate::worker::WorkerResponse::WebdriverFrames { result } => result,
+                response => Err(script_error(unexpected_worker_response(response))),
+            };
+        }
+        #[cfg(feature = "v8-host")]
+        {
+            let sender = page_actor_turn::internal_frames::sender(
+                self.local_sender().map_err(script_error)?,
+            );
+            let (reply, response) = oneshot::channel();
+            sender
+                .send(PageCommand::WebdriverFrames { command, reply })
+                .await
+                .map_err(|_| script_error(RuntimeError::Closed))?;
+            response
+                .await
+                .map_err(|_| script_error(RuntimeError::Closed))?
+        }
+        // Without a V8 host there is no retained script and no private path.
+        #[cfg(not(feature = "v8-host"))]
+        self.webdriver_frames(command).await
     }
 
     pub async fn execute_webdriver_script(
@@ -45539,7 +45709,9 @@ mod shared_close_protocol_tests {
             page_id: page,
             opener_page_id: related.then_some(PageId(0)),
             context: Arc::downgrade(&context.inner),
+            command_gate: Mutex::new(()),
             client: Mutex::new(Some(client)),
+            client_incarnation: AtomicU64::new(0),
             attachment: Mutex::new(Some(attachment)),
             related_admission: admission,
             worker_pool: Arc::new(WorkerPool::new(config.worker_lifecycle)),
@@ -45871,7 +46043,9 @@ mod shared_close_protocol_tests {
                 page_id: page,
                 opener_page_id: related.then_some(PageId(0)),
                 context: Arc::downgrade(&context.inner),
+                command_gate: Mutex::new(()),
                 client: Mutex::new(Some(client)),
+                client_incarnation: AtomicU64::new(0),
                 attachment: Mutex::new(Some(attachment)),
                 related_admission: admission,
                 worker_pool: Arc::new(WorkerPool::new(config.worker_lifecycle)),
@@ -45958,7 +46132,9 @@ mod shared_close_protocol_tests {
             page_id: page,
             opener_page_id: Some(PageId(0)),
             context: Arc::downgrade(&context.inner),
+            command_gate: Mutex::new(()),
             client: Mutex::new(Some(client)),
+            client_incarnation: AtomicU64::new(0),
             attachment: Mutex::new(Some(attachment)),
             related_admission: Some(admission.clone()),
             config,
@@ -46003,6 +46179,162 @@ mod shared_close_protocol_tests {
         assert!(probe.process_alive());
         assert!(matches!(worker.close(), Ok(WorkerCloseOutcome::Closed)));
         assert_eq!(probe.next_message_id(), 4);
+    }
+
+    fn request_on_thread(
+        worker: &Arc<WorkerPage>,
+        request: crate::worker::WorkerRequest,
+    ) -> std::sync::mpsc::Receiver<Result<crate::worker::WorkerResponse, RuntimeError>> {
+        let worker = worker.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(worker.request(request));
+        });
+        receiver
+    }
+
+    #[test]
+    fn internal_exchanges_pass_the_command_gate_and_ordinary_commands_wait_for_it() {
+        use crate::host::webdriver_script::{FrameCommand, FrameResponse};
+        use crate::worker::{WORKER_PROTOCOL_VERSION, WorkerRequest, WorkerResponse};
+        let context = Browser::new().new_context();
+        let page = context.new_page().page_id();
+        let (client, probe) = crate::worker_client::protocol_fixture::responder_for_context(
+            context.clone(),
+            page,
+            vec![
+                (
+                    WorkerRequest::InternalFrames {
+                        command: FrameCommand::Inventory,
+                    },
+                    WorkerResponse::WebdriverFrames {
+                        result: Ok(FrameResponse::Inventory(Vec::new())),
+                    },
+                ),
+                (WorkerRequest::PollContextEvents, WorkerResponse::Satisfied),
+                (
+                    WorkerRequest::Ping,
+                    WorkerResponse::Pong {
+                        protocol_version: WORKER_PROTOCOL_VERSION,
+                    },
+                ),
+            ],
+        );
+        let worker = Arc::new(peer_page(&context, page, client, false));
+        // A pending asynchronous script owns the gate between its polls and
+        // leaves the page's client free.
+        let gate = worker.command_gate.lock().unwrap();
+        let internal = request_on_thread(
+            &worker,
+            WorkerRequest::InternalFrames {
+                command: FrameCommand::Inventory,
+            },
+        );
+        assert!(matches!(
+            internal.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(WorkerResponse::WebdriverFrames {
+                result: Ok(FrameResponse::Inventory(_))
+            }))
+        ));
+        let wake = request_on_thread(&worker, WorkerRequest::PollContextEvents);
+        assert!(matches!(
+            wake.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(WorkerResponse::Satisfied))
+        ));
+        assert_eq!(probe.next_message_id(), 3);
+        // Any other command, and any other frame command sent as an internal
+        // one, is an ordinary command: nothing is sent while the gate is held.
+        assert!(!WorkerPage::interleaves_with_pending_script(
+            &WorkerRequest::InternalFrames {
+                command: FrameCommand::NamedInventory,
+            }
+        ));
+        assert!(!WorkerPage::interleaves_with_pending_script(
+            &WorkerRequest::WebdriverFrames {
+                command: FrameCommand::Inventory,
+            }
+        ));
+        let ordinary = request_on_thread(&worker, WorkerRequest::Ping);
+        assert!(matches!(
+            ordinary.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(probe.next_message_id(), 3);
+        drop(gate);
+        assert!(matches!(
+            ordinary.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(WorkerResponse::Pong { .. }))
+        ));
+        assert_eq!(probe.next_message_id(), 4);
+        assert_eq!(worker.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pending_script_releases_client_between_polls_and_is_not_polled_on_a_replaced_worker() {
+        use crate::worker::{WorkerRequest, WorkerResponse};
+        let script = || WorkerRequest::WebdriverScript {
+            request: crate::host::webdriver_script::ScriptRequest {
+                body: "void 0;".encode_utf16().collect(),
+                args: Vec::new(),
+                asynchronous: true,
+                timeout_ms: None,
+            },
+            context: Default::default(),
+        };
+        // The peer accepts only this exact sequence: the script, then polls of
+        // its ticket. Every poll leaves the script pending.
+        let mut steps = vec![(script(), WorkerResponse::ScriptPending { ticket: 5 })];
+        steps.extend((0..120).map(|_| {
+            (
+                WorkerRequest::PollScript { ticket: 5 },
+                WorkerResponse::ScriptPending { ticket: 5 },
+            )
+        }));
+        let context = Browser::new().new_context();
+        let page = context.new_page().page_id();
+        let (client, probe) = crate::worker_client::protocol_fixture::responder_for_context(
+            context.clone(),
+            page,
+            steps,
+        );
+        let worker = Arc::new(peer_page(&context, page, client, false));
+        let result = request_on_thread(&worker, script());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.next_message_id() < 3 {
+            assert!(Instant::now() < deadline, "the script was never polled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The script keeps the gate for all of its polls ...
+        assert!(matches!(
+            worker.command_gate.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert_eq!(worker.pending.load(Ordering::Acquire), 1);
+        // ... and releases the client between them. No poll runs without it.
+        let client = worker.client.lock().unwrap();
+        let polled = probe.next_message_id();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(probe.next_message_id(), polled);
+        assert!(matches!(
+            result.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        // Another request installed a new worker process in between.
+        worker.client_incarnation.fetch_add(1, Ordering::AcqRel);
+        drop(client);
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(RuntimeError::Closed))
+        ));
+        assert_eq!(
+            probe.next_message_id(),
+            polled,
+            "the old ticket is never polled on a replaced worker"
+        );
+        // Not a transport failure: the installed client is kept.
+        assert!(worker.client.lock().unwrap().is_some());
+        assert!(worker.command_gate.try_lock().is_ok());
+        assert_eq!(worker.pending.load(Ordering::Acquire), 0);
     }
 }
 

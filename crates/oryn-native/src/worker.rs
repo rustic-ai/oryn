@@ -200,6 +200,16 @@ pub enum WorkerRequest {
     /// delivery stays with the actor's own polling. It is under the ordinary
     /// command wall like every other request.
     PollContextEvents,
+    /// A frame command of the parent's own queued-navigation job (`Inventory`
+    /// or `NavigateScriptWindow`). It is answered like `WebdriverFrames`, but
+    /// reaches the page actor on its private internal path, ahead of a pending
+    /// asynchronous script which may be waiting for that very navigation. Any
+    /// other frame command sent this way takes the ordinary queue. It is under
+    /// the ordinary command wall like every other request.
+    InternalFrames {
+        #[serde(rename = "operation")]
+        command: crate::host::webdriver_script::FrameCommand,
+    },
     WebdriverActions {
         #[serde(rename = "operation")]
         command: crate::webdriver_actions::ActionCommand,
@@ -1168,6 +1178,9 @@ async fn dispatch(
         WorkerRequest::WebdriverFrames { command } => WorkerResponse::WebdriverFrames {
             result: session.page.webdriver_frames(command).await,
         },
+        WorkerRequest::InternalFrames { command } => WorkerResponse::WebdriverFrames {
+            result: session.page.internal_frame_command(command).await,
+        },
         WorkerRequest::WebdriverActions { command, context } => {
             let outcome = session
                 .page
@@ -1575,6 +1588,109 @@ mod tests {
             }
         }).await.unwrap();
         assert!(matches!(completion, WorkerResponse::WebdriverScript { result: Err(_) }));
+        assert!(session.pending_script.is_none());
+    }
+
+    // The queued-navigation job's frame commands must not wait for a script
+    // which is waiting for that navigation. The ordinary frame command does
+    // (the page actor keeps it queued behind the retained script); the
+    // internal one is dispatched between two turns of the script.
+    #[cfg(all(unix, feature = "v8-host"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn internal_frame_command_completes_while_an_async_script_is_pending() {
+        use crate::host::webdriver_script::{FrameCommand, FrameResponse};
+        let mut session = PageSession::new(
+            BrowserConfig::default(),
+            ContextOptions::default(),
+            None,
+            None,
+            PageId(1),
+            None,
+        );
+        session.page.goto("about:blank").await.unwrap();
+        let WorkerResponse::ScriptPending { ticket } =
+            session.start_script(WorkerRequest::WebdriverScript {
+                request: crate::host::webdriver_script::ScriptRequest {
+                    body: "void 0;".encode_utf16().collect(),
+                    args: vec![],
+                    asynchronous: true,
+                    timeout_ms: None,
+                },
+                context: Default::default(),
+            })
+        else {
+            panic!("async command must release the dispatcher while pending");
+        };
+        // Sent after the script on the same queue, so the script is retained
+        // by the actor before this command could be read.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                session.page.webdriver_frames(FrameCommand::Inventory),
+            )
+            .await
+            .is_err(),
+            "an ordinary frame command stays behind the pending script"
+        );
+        assert!(matches!(
+            session.poll_script(ticket),
+            WorkerResponse::ScriptPending { .. }
+        ));
+        let inventory = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.page.internal_frame_command(FrameCommand::Inventory),
+        )
+        .await
+        .expect("the internal frame command is not serialized behind the script");
+        assert!(matches!(inventory, Ok(FrameResponse::Inventory(_))));
+        // The same request as the worker's dispatcher serves it.
+        let mut owner = Some(session);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch(
+                &mut owner,
+                None,
+                None,
+                WorkerRequest::InternalFrames {
+                    command: FrameCommand::Inventory,
+                },
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            response,
+            WorkerResponse::WebdriverFrames {
+                result: Ok(FrameResponse::Inventory(_))
+            }
+        ));
+        let mut session = owner.take().unwrap();
+        // The script was neither completed nor replaced by the interleaving.
+        assert!(matches!(
+            session.poll_script(ticket),
+            WorkerResponse::ScriptPending { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(2), session.page.close())
+            .await
+            .unwrap()
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match session.poll_script(ticket) {
+                    WorkerResponse::ScriptPending { .. } => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    response => break response,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            completion,
+            WorkerResponse::WebdriverScript { result: Err(_) }
+        ));
         assert!(session.pending_script.is_none());
     }
 
@@ -2196,6 +2312,12 @@ mod nested_command_wire_tests {
             (
                 "webdriver_frames",
                 WorkerRequest::WebdriverFrames {
+                    command: crate::host::webdriver_script::FrameCommand::Inventory,
+                },
+            ),
+            (
+                "internal_frames",
+                WorkerRequest::InternalFrames {
                     command: crate::host::webdriver_script::FrameCommand::Inventory,
                 },
             ),

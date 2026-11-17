@@ -623,6 +623,8 @@ pub fn parse_fragment_with_retained_context(
     disable_context_shadow: bool,
 ) -> (ParsedDocument, NodeId) {
     let sink = OrynTreeSink::new();
+    // This runtime never leaves the function: `finish` returns its arena only.
+    sink.dom.borrow_mut().discard_mutation_entries();
     sink.allow_declarative.set(allow_declarative);
     let attributes = attributes
         .into_iter()

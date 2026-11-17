@@ -268,6 +268,15 @@ impl Pending {
     pub(super) fn next_delay(&self) -> Duration {
         Duration::from_millis(1)
     }
+    /// Whether a parent-internal frame command may be dispatched between two
+    /// turns of this retained command. Only a script which is still running
+    /// qualifies: it keeps nothing but a native token and a generation between
+    /// polls. Input actions hold paint and input-source custody across turns,
+    /// and a command already settling its reply or cleanup is about to release
+    /// the barrier anyway.
+    pub(super) fn admits_internal_frames(&self) -> bool {
+        matches!(&self.work, Work::Script(_)) && self.completion.is_none() && self.cleanup.is_none()
+    }
     fn closed(&self) -> bool {
         match &self.reply {
             #[cfg(unix)]

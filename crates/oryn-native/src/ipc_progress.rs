@@ -164,6 +164,7 @@ pub(crate) fn request(
         WorkerRequest::ExecuteBatch { .. } => "execute_batch",
         WorkerRequest::Evaluate { .. } => "evaluate",
         WorkerRequest::PollContextEvents => "poll_context_events",
+        WorkerRequest::InternalFrames { .. } => "internal_frames",
         WorkerRequest::Close => "close",
         WorkerRequest::Oil { .. } => "oil",
         WorkerRequest::Initialize { .. } => "initialize",

@@ -779,6 +779,128 @@ pub(super) mod context_wake {
     }
 }
 
+/// Private command path for the parent's internal frame commands
+/// (`WorkerRequest::InternalFrames`, `PageHandle::internal_frame_command`).
+///
+/// A retained WebDriver script keeps later same-page commands in the root's
+/// bounded receiver. A navigation the script itself is waiting for is committed
+/// by the parent's queued-navigation job through two frame commands
+/// (`Inventory`, then `NavigateScriptWindow`); in the ordinary receiver they
+/// would wait for the script that waits for them. They travel here instead and
+/// are read where `paint_completions` is read, ahead of that barrier.
+///
+/// The channel is found by the identity of the root's ordinary command channel,
+/// so no receiver hand-off (direct reservation, related-root publication, blank
+/// prerender transfer) has to carry a second endpoint. Whichever side arrives
+/// first creates it: a requester may queue a command before the root exists,
+/// and the root then claims the receiver with that command in it.
+#[cfg(feature = "v8-host")]
+pub(super) mod internal_frames {
+    use super::{PageCommand, parent_internal_frame_command};
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    /// One job sends one command at a time and waits for its reply; a few jobs
+    /// can target the same page. A full channel makes the requester wait.
+    const CAPACITY: usize = 8;
+
+    struct Endpoint {
+        ordinary: mpsc::WeakSender<PageCommand>,
+        sender: mpsc::Sender<PageCommand>,
+        receiver: Option<mpsc::Receiver<PageCommand>>,
+    }
+    static ENDPOINTS: Mutex<Vec<Endpoint>> = Mutex::new(Vec::new());
+
+    /// Finds or creates the endpoint of `ordinary`'s channel. Endpoints whose
+    /// ordinary channel has no sender left are retired on every call; their
+    /// queued commands are dropped after the registry lock is released, which
+    /// completes each requester as closed.
+    fn with_endpoint<T>(
+        ordinary: &mpsc::Sender<PageCommand>,
+        use_endpoint: impl FnOnce(&mut Endpoint) -> T,
+    ) -> T {
+        let mut retired = Vec::new();
+        let mut endpoints = ENDPOINTS.lock().unwrap_or_else(|error| error.into_inner());
+        let mut found = None;
+        let mut index = 0;
+        while index < endpoints.len() {
+            match endpoints[index].ordinary.upgrade() {
+                Some(live) => {
+                    if live.same_channel(ordinary) {
+                        found = Some(index);
+                    }
+                    index += 1;
+                }
+                // Only entries at or after `index` move; `found` is before it.
+                None => retired.push(endpoints.swap_remove(index)),
+            }
+        }
+        let index = found.unwrap_or_else(|| {
+            let (sender, receiver) = mpsc::channel(CAPACITY);
+            endpoints.push(Endpoint {
+                ordinary: ordinary.downgrade(),
+                sender,
+                receiver: Some(receiver),
+            });
+            endpoints.len() - 1
+        });
+        let result = use_endpoint(&mut endpoints[index]);
+        drop(endpoints);
+        drop(retired);
+        result
+    }
+
+    /// Requester side. The returned sender reaches the root which owns (or will
+    /// own) the receiver of `ordinary`.
+    pub(crate) fn sender(ordinary: &mpsc::Sender<PageCommand>) -> mpsc::Sender<PageCommand> {
+        with_endpoint(ordinary, |endpoint| endpoint.sender.clone())
+    }
+
+    /// Root side, once per root. The returned sender is the root's own keepalive
+    /// (its receiver never reports disconnection before the root closes it).
+    pub(super) fn claim(
+        ordinary: &mpsc::WeakSender<PageCommand>,
+    ) -> (mpsc::Sender<PageCommand>, mpsc::Receiver<PageCommand>) {
+        let Some(ordinary) = ordinary.upgrade() else {
+            // No requester can exist for a queue without senders.
+            return mpsc::channel(CAPACITY);
+        };
+        with_endpoint(&ordinary, |endpoint| {
+            if let Some(receiver) = endpoint.receiver.take() {
+                return (endpoint.sender.clone(), receiver);
+            }
+            // A second root on the same queue supersedes the first one's path;
+            // the first root's receiver stays with it and is closed by it.
+            let (sender, receiver) = mpsc::channel(CAPACITY);
+            endpoint.sender = sender.clone();
+            (sender, receiver)
+        })
+    }
+
+    /// Only the two frame commands of the queued-navigation job may pass the
+    /// retained-command barrier. Everything else is refused here, so no script,
+    /// action or wait can reach a root's pending slot through this path.
+    pub(super) fn admit(command: PageCommand) -> Option<PageCommand> {
+        match command {
+            PageCommand::WebdriverFrames { command, reply }
+                if parent_internal_frame_command(&command) =>
+            {
+                Some(PageCommand::WebdriverFrames { command, reply })
+            }
+            PageCommand::WebdriverFrames { reply, .. } => {
+                let _ = reply.send(Err(crate::host::webdriver_script::ScriptError {
+                    code: "unsupported operation".into(),
+                    message: "frame command is not admitted on the internal path".into(),
+                }));
+                None
+            }
+            // Dropping the command drops its reply: the requester observes a
+            // closed page.
+            _ => None,
+        }
+    }
+}
+
 /// All root-local pending state stays together when an agent selects a root.
 /// No reply queue or receiver is carried implicitly by the previously active
 /// document. A shared actor can therefore rotate roots at task boundaries.
@@ -810,15 +932,25 @@ pub(super) struct Root {
     _paint_completion_owner: mpsc::Sender<PageCommand>,
     #[cfg(feature = "v8-host")]
     paint_completions: mpsc::Receiver<PageCommand>,
+    #[cfg(feature = "v8-host")]
+    _internal_frames_owner: mpsc::Sender<PageCommand>,
+    // Parent-internal frame commands; see `internal_frames`.
+    #[cfg(feature = "v8-host")]
+    internal_frames: mpsc::Receiver<PageCommand>,
 }
 impl Root {
+    /// `command_sender` must be a weak sender of `receiver`'s own channel: it
+    /// is the identity under which requesters find this root's private
+    /// internal-frame path.
     pub(super) fn new(
         state: PageState,
         receiver: mpsc::Receiver<PageCommand>,
-        #[cfg(feature = "v8-host")] _paint_completion_sender: mpsc::WeakSender<PageCommand>,
+        #[cfg(feature = "v8-host")] command_sender: mpsc::WeakSender<PageCommand>,
     ) -> Self {
         #[cfg(feature = "v8-host")]
         let (paint_completion_owner, paint_completions) = mpsc::channel(32);
+        #[cfg(feature = "v8-host")]
+        let (internal_frames_owner, internal_frames) = internal_frames::claim(&command_sender);
         #[cfg(feature = "v8-host")]
         let paint_completion_sender = paint_completion_owner.downgrade();
         Self {
@@ -849,12 +981,53 @@ impl Root {
             _paint_completion_owner: paint_completion_owner,
             #[cfg(feature = "v8-host")]
             paint_completions,
+            #[cfg(feature = "v8-host")]
+            _internal_frames_owner: internal_frames_owner,
+            #[cfg(feature = "v8-host")]
+            internal_frames,
         }
+    }
+    /// Whether a parent-internal frame command may be dispatched now. With no
+    /// retained command it is an ordinary turn. Of the retained commands only a
+    /// running script admits it: a wait, a retained action command, input
+    /// actions and unsettled terminal cleanup keep the private path closed, and
+    /// its commands stay queued until they finish.
+    #[cfg(feature = "v8-host")]
+    fn admits_internal_frames(&self) -> bool {
+        self.pending_wait.is_none()
+            && self.pending_action_command.is_none()
+            && self.terminal_cleanup.is_empty()
+            && self
+                .pending_webdriver
+                .as_ref()
+                .is_none_or(|pending| pending.admits_internal_frames())
+    }
+    #[cfg(feature = "v8-host")]
+    fn try_internal_frames(&mut self) -> Option<PageCommand> {
+        if !self.admits_internal_frames() {
+            return None;
+        }
+        while let Ok(command) = self.internal_frames.try_recv() {
+            if let Some(command) = internal_frames::admit(command) {
+                return Some(command);
+            }
+        }
+        None
+    }
+    /// Buffered internal frame commands are dropped, so each requester observes
+    /// a closed page instead of waiting for a root which will not serve it.
+    #[cfg(feature = "v8-host")]
+    fn reject_internal_frames(&mut self) {
+        while self.internal_frames.try_recv().is_ok() {}
     }
     fn try_actor_command(&mut self) -> Result<PageCommand, tokio::sync::mpsc::error::TryRecvError> {
         #[cfg(feature = "v8-host")]
         if let Ok(completion) = self.paint_completions.try_recv() {
             return Ok(completion);
+        }
+        #[cfg(feature = "v8-host")]
+        if let Some(command) = self.try_internal_frames() {
+            return Ok(command);
         }
         if self.has_pending_command() {
             if self.receiver.is_closed() && self.receiver.is_empty() {
@@ -1019,12 +1192,18 @@ impl Root {
         if let Ok(completion) = self.paint_completions.try_recv() {
             return Some(completion);
         }
+        #[cfg(feature = "v8-host")]
+        if let Some(command) = self.try_internal_frames() {
+            return Some(command);
+        }
         if self.has_pending_command() {
             if self.receiver.is_closed() && self.receiver.is_empty() {
                 return None;
             }
             // Keep later same-page commands in the bounded receiver. Only the
             // retained command advances; related roots still get actor turns.
+            // A parent-internal frame command was already taken above when the
+            // retained command is a running script.
             let delay = self
                 .pending_command_delay()
                 .unwrap_or(Duration::from_millis(1));
@@ -1054,6 +1233,13 @@ impl Root {
                         let command = tokio::select! {
                             biased;
                             completion = self.paint_completions.recv() => completion,
+                            // No command is retained in this branch, so the
+                            // private path is open. A refused command still
+                            // ends the wait with an ordinary poll turn.
+                            internal = self.internal_frames.recv() => internal.map(|command| {
+                                internal_frames::admit(command)
+                                    .unwrap_or(PageCommand::PollContextEvents)
+                            }),
                             command = self.receiver.recv() => command,
                             _ = tokio::time::sleep(delay) => Some(PageCommand::PollContextEvents),
                         };
@@ -1088,6 +1274,10 @@ impl Root {
                         tokio::select! {
                             biased;
                             completion = self.paint_completions.recv() => completion,
+                            internal = self.internal_frames.recv() => internal.map(|command| {
+                                internal_frames::admit(command)
+                                    .unwrap_or(PageCommand::PollContextEvents)
+                            }),
                             command = self.receiver.recv() => command,
                         }
                     })
@@ -1332,9 +1522,18 @@ impl Root {
         {
             self.terminal_cleanup.push(cleanup);
         }
+        #[cfg(feature = "v8-host")]
+        self.reject_internal_frames();
     }
     fn shutdown(&mut self) {
         self.cancel_pending_commands();
+        #[cfg(feature = "v8-host")]
+        {
+            // Close before the final drain: a command sent after it fails at
+            // the sender, one sent before it is dropped here.
+            self.internal_frames.close();
+            self.reject_internal_frames();
+        }
         #[cfg(feature = "v8-host")]
         {
             self.paint_completions.close();
@@ -3082,6 +3281,186 @@ mod retained_command_mailbox_tests {
             root.try_actor_command(),
             Ok(PageCommand::Capabilities { .. })
         ));
+    }
+    fn inventory() -> (
+        PageCommand,
+        oneshot::Receiver<
+            Result<
+                crate::host::webdriver_script::FrameResponse,
+                crate::host::webdriver_script::ScriptError,
+            >,
+        >,
+    ) {
+        let (reply, result) = oneshot::channel();
+        (
+            PageCommand::WebdriverFrames {
+                command: crate::host::webdriver_script::FrameCommand::Inventory,
+                reply,
+            },
+            result,
+        )
+    }
+    fn asynchronous_script() -> (
+        PageCommand,
+        oneshot::Receiver<
+            Result<
+                crate::host::webdriver_script::ScriptValue,
+                crate::host::webdriver_script::ScriptError,
+            >,
+        >,
+    ) {
+        let (reply, result) = oneshot::channel();
+        (
+            PageCommand::WebdriverScript {
+                request: crate::host::webdriver_script::ScriptRequest {
+                    body: "void 0;".encode_utf16().collect(),
+                    args: Vec::new(),
+                    asynchronous: true,
+                    timeout_ms: None,
+                },
+                context: Default::default(),
+                cancellation: None,
+                reply,
+            },
+            result,
+        )
+    }
+    #[test]
+    fn internal_frame_command_passes_a_pending_script_but_user_fifo_does_not() {
+        let (mut root, ordinary) = idle_root();
+        root.state
+            .load_document(
+                "https://scheduler.test/".into(),
+                "<body>internal</body>",
+                None,
+                None,
+                HistoryUpdate::Push,
+                &BTreeMap::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let (script, _script_result) = asynchronous_script();
+        root.pending_webdriver =
+            webdriver_fairness::Pending::from_command(&mut Some(script), &root.state);
+        assert!(root.pending_webdriver.is_some());
+        // The same frame command in the ordinary queue stays behind the script.
+        let (queued, mut queued_result) = inventory();
+        ordinary.try_send(queued).unwrap();
+        let internal = internal_frames::sender(&ordinary);
+        let (private, mut private_result) = inventory();
+        internal.try_send(private).unwrap();
+        let message = root.try_actor_command().unwrap();
+        assert!(matches!(message, PageCommand::WebdriverFrames { .. }));
+        let context = Browser::in_process_with_config(Default::default()).new_context();
+        root.dispatch(message, &context);
+        assert!(
+            private_result.try_recv().is_ok(),
+            "the private frame command is answered while the script is pending"
+        );
+        assert!(root.pending_webdriver.is_some());
+        assert!(matches!(
+            root.try_actor_command(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            queued_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        // Nothing but the two admitted frame commands passes: another frame
+        // command is refused, and a second script never reaches the pending slot.
+        let (reply, mut refused) = oneshot::channel();
+        internal
+            .try_send(PageCommand::WebdriverFrames {
+                command: crate::host::webdriver_script::FrameCommand::NamedInventory,
+                reply,
+            })
+            .unwrap();
+        let (second, mut second_result) = asynchronous_script();
+        internal.try_send(second).unwrap();
+        assert!(matches!(
+            root.try_actor_command(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            refused.try_recv(),
+            Ok(Err(error)) if error.code == "unsupported operation"
+        ));
+        assert!(matches!(
+            second_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(root.pending_webdriver.is_some());
+        // The fallback actor's blocking intake takes the private command too.
+        let (private, _private_result) = inventory();
+        internal.try_send(private).unwrap();
+        assert!(matches!(
+            root.next_command(&None),
+            Some(PageCommand::WebdriverFrames { .. })
+        ));
+    }
+    #[test]
+    fn internal_frame_command_waits_behind_a_retained_wait() {
+        let (mut root, ordinary) = idle_root();
+        let (reply, waiting) = oneshot::channel();
+        root.pending_wait = wait_fairness::Pending::from_command(
+            &mut Some(PageCommand::WaitForUntil {
+                predicate: WaitPredicate::Lifecycle(LifecycleState::NetworkIdle),
+                timeout: None,
+                reply,
+            }),
+            &root.state,
+        );
+        let (private, _private_result) = inventory();
+        internal_frames::sender(&ordinary)
+            .try_send(private)
+            .unwrap();
+        assert!(matches!(
+            root.try_actor_command(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(waiting);
+        let context = Browser::in_process_with_config(Default::default()).new_context();
+        root.dispatch(PageCommand::PollContextEvents, &context);
+        assert!(matches!(
+            root.try_actor_command(),
+            Ok(PageCommand::WebdriverFrames { .. })
+        ));
+    }
+    #[test]
+    fn internal_frame_path_is_claimed_by_a_later_root_and_closed_by_shutdown() {
+        let (ordinary, receiver) = mpsc::channel(4);
+        // A requester may arrive before the actor has constructed the root.
+        let internal = internal_frames::sender(&ordinary);
+        let (early, _early_result) = inventory();
+        internal.try_send(early).unwrap();
+        let mut state = PageState::new(
+            PageId(591),
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            #[cfg(unix)]
+            None,
+        );
+        state.network_quiet_since = None;
+        let mut root = Root::new(state, receiver, ordinary.downgrade());
+        assert!(matches!(
+            root.try_actor_command(),
+            Ok(PageCommand::WebdriverFrames { .. })
+        ));
+        let (buffered, mut buffered_result) = inventory();
+        internal.try_send(buffered).unwrap();
+        root.shutdown();
+        assert!(matches!(
+            buffered_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let (late, _late_result) = inventory();
+        assert!(matches!(
+            internal.try_send(late),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+        assert!(root.internal_frames.is_closed());
     }
     #[test]
     fn shutdown_completes_buffered_private_reply_before_root_drop() {
