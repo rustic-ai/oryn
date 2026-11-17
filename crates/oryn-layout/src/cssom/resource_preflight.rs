@@ -8,6 +8,7 @@ const MAX_NESTING: usize = 64;
 enum Purpose {
     Resources,
     Fonts,
+    CounterStyles,
 }
 
 pub(super) fn may_require_resources(source: &str) -> bool {
@@ -26,6 +27,18 @@ pub(super) fn may_have_font_faces(source: &str) -> bool {
     scan_source(source, Purpose::Fonts)
 }
 
+/// Whether the sheet can contain an `@counter-style` rule at any nesting
+/// depth. Only an at-keyword token names such a rule, and every at-keyword
+/// starts with a literal `@`, so a source without one is answered without
+/// tokenizing. Escaped spellings are compared after the tokenizer unescapes
+/// them. A positive answer is conservative; the caller still parses the sheet.
+pub(crate) fn may_have_counter_styles(source: &str) -> bool {
+    if !source.contains('@') {
+        return false;
+    }
+    scan_source(source, Purpose::CounterStyles)
+}
+
 fn scan_source(source: &str, purpose: Purpose) -> bool {
     let mut input = ParserInput::new(source);
     let mut parser = Parser::new(&mut input);
@@ -39,8 +52,11 @@ fn scan(parser: &mut Parser<'_, '_>, purpose: Purpose, depth: usize) -> bool {
             // quoted @namespace URI). Keep all at-rules on the existing resource
             // parser path rather than predicting each native serialization.
             Token::AtKeyword(name)
-                if matches!(purpose, Purpose::Resources)
-                    || name.eq_ignore_ascii_case("font-face") =>
+                if match purpose {
+                    Purpose::Resources => true,
+                    Purpose::Fonts => name.eq_ignore_ascii_case("font-face"),
+                    Purpose::CounterStyles => name.eq_ignore_ascii_case("counter-style"),
+                } =>
             {
                 return true;
             }
@@ -91,6 +107,35 @@ mod tests {
         let css = "/* @font-face{src:url(no)} */ input::before { content: '@import url(no) image-set(no)'; border: 1px solid }".repeat(8193);
         assert!(!stylesheet_requires_resources(&css, BASE).unwrap());
         assert!(!stylesheet_has_font_sources(&css, BASE).unwrap());
+    }
+
+    #[test]
+    fn counter_style_preflight_is_negative_only_without_the_rule() {
+        // Exact rule count and text from css-cascade/tons-of-declarations-crash.html.
+        let css = "input { border: 1px solid }".repeat(2 << 16);
+        assert!(!super::may_have_counter_styles(&css));
+        for css in [
+            "/* @counter-style a {} */ li::marker { content: '@counter-style b {}' }",
+            "@media screen { li { list-style-type: decimal } }",
+            "@layer base, theme; @font-face { font-family: Demo; src: local('Demo') }",
+        ] {
+            assert!(!super::may_have_counter_styles(css), "{css}");
+        }
+        for css in [
+            "@counter-style dots { system: cyclic; symbols: '.' }",
+            "@COUNTER-STYLE dots { system: cyclic; symbols: '.' }",
+            r"@\63ounter-style dots { system: cyclic; symbols: '.' }",
+            "@media screen { @supports (display: block) { @layer a { @counter-style dots { system: cyclic; symbols: '.' } } } }",
+        ] {
+            assert!(super::may_have_counter_styles(css), "{css}");
+        }
+        // At the traversal bound the scan must defer to the parser.
+        let deep = format!(
+            "{}li {{ color: green }}{}",
+            "@media all {".repeat(70),
+            "}".repeat(70)
+        );
+        assert!(super::may_have_counter_styles(&deep));
     }
 
     #[test]

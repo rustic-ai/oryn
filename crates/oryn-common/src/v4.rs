@@ -341,6 +341,15 @@ impl<K, V> From<BTreeMap<K, V>> for SharedMap<K, V> {
     }
 }
 
+/// Adopt an already shared map without copying its entries. A layout output
+/// keeps one computed style map per distinct style; a paint node built from
+/// that map shares it instead of owning a private copy.
+impl<K, V> From<std::sync::Arc<BTreeMap<K, V>>> for SharedMap<K, V> {
+    fn from(map: std::sync::Arc<BTreeMap<K, V>>) -> Self {
+        Self(map)
+    }
+}
+
 impl<K: Ord, V> FromIterator<(K, V)> for SharedMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
         Self::from(entries.into_iter().collect::<BTreeMap<K, V>>())
@@ -909,7 +918,10 @@ pub struct PaintNodeSnapshot {
     pub geometry: NodeGeometry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection: Option<PaintProjection>,
-    pub style: BTreeMap<String, String>,
+    /// Computed style of the node. Copy-on-write: nodes with equal styles, and
+    /// every copy of one node (layout output, binding projection, scenes),
+    /// share one map instead of each owning several hundred strings.
+    pub style: SharedMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text: Vec<PaintTextFragment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

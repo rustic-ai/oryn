@@ -492,6 +492,17 @@ pub enum MessageRequest {
     PortPending {
         port: PortToken,
     },
+    /// Sender half of a MessagePort transfer between two pages hosted by one
+    /// worker connection. Only the parent's placement check admits it; the
+    /// hub refuses it on every generic path. Appended: wire order is kept.
+    OfferTransfer {
+        recipient_page: u64,
+        ports: Vec<PortToken>,
+    },
+    /// Recipient half: binds ports that are offered to the calling page.
+    ClaimTransfer {
+        ports: Vec<PortToken>,
+    },
 }
 impl MessageRequest {
     /// Executable Window IPC must wrap these operations in native InDocument.
@@ -507,7 +518,9 @@ impl MessageRequest {
             | Self::PollWindow { .. }
             | Self::BroadcastOpen { .. }
             | Self::BroadcastPost { .. }
-            | Self::BroadcastPoll { .. } => true,
+            | Self::BroadcastPoll { .. }
+            | Self::OfferTransfer { .. }
+            | Self::ClaimTransfer { .. } => true,
             Self::InDocument { .. }
             | Self::RegisterRootDocument { .. }
             | Self::RetireRootDocument { .. }
@@ -559,6 +572,20 @@ pub enum MessageResponse {
 }
 pub trait MessageTransport: Send + Sync {
     fn request(&self, request: MessageRequest) -> Result<MessageResponse, String>;
+    /// Page this transport is routed as, when it is a Window page route.
+    /// An address for `OfferTransfer` only, never authority: the parent
+    /// authenticates every request by the route it arrived on.
+    fn window_page(&self) -> Option<u64> {
+        None
+    }
+}
+/// Exact sending or claiming document of a cross-page port transfer, checked
+/// like `InDocument`. Built by the parent from the scoped request it admitted.
+pub struct TransferScope<'a> {
+    pub page: u64,
+    pub target: &'a WindowTarget,
+    pub document_generation: u64,
+    pub stream_epoch: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Principal {
@@ -593,6 +620,12 @@ struct BroadcastSubscription {
 enum Owner {
     Bound(Principal),
     Transit(Principal),
+    /// Addressed transit between two co-hosted pages. Neither page can use
+    /// the endpoint: the recipient may claim it, the sender may discard it.
+    Offered {
+        sender: Principal,
+        recipient: Principal,
+    },
     Queued,
     Bridge,
 }
@@ -1869,9 +1902,16 @@ impl MessageHub {
             MessageRequest::CreateChannel => Ok(MessageResponse::Channel(
                 self.create_entangled(caller, caller)?,
             )),
+            MessageRequest::OfferTransfer { .. } | MessageRequest::ClaimTransfer { .. } => {
+                Err("cross-page MessagePort transfer requires parent placement authority".into())
+            }
             MessageRequest::DiscardTransfers { ports } => {
                 for token in &ports {
-                    self.endpoint(caller, token, true)?;
+                    // The sender of an unclaimed offer keeps the same cleanup
+                    // right it has over its ordinary transit tokens.
+                    if !self.offered_by(caller, token) {
+                        self.endpoint(caller, token, true)?;
+                    }
                 }
                 for token in ports {
                     self.close_id(token.id)
@@ -2089,7 +2129,13 @@ impl MessageHub {
             .iter()
             .filter_map(|(id, p)| {
                 (p.owner == Owner::Bound(Principal::Window(page))
-                    || p.owner == Owner::Transit(Principal::Window(page)))
+                    || p.owner == Owner::Transit(Principal::Window(page))
+                    || matches!(
+                        p.owner,
+                        Owner::Offered { sender, recipient }
+                            if sender == Principal::Window(page)
+                                || recipient == Principal::Window(page)
+                    ))
                 .then_some(*id)
             })
             .collect::<Vec<_>>();
@@ -2114,6 +2160,170 @@ impl MessageHub {
         self.broadcasts
             .retain(|_, channel| channel.owner != Principal::Window(page));
         self.partitions.remove(&Principal::Window(page));
+    }
+}
+
+/// MessagePort ownership transfer between two pages that one worker
+/// connection hosts. A message posted between such pages never crosses the
+/// hub, so the sender offers the endpoint to one named page and that page
+/// claims it. Parent-only entry points: the caller has authenticated `page`
+/// by its route and has established that both pages are served by the same
+/// worker connection. `handle` refuses both requests on every other path.
+impl MessageHub {
+    fn transfer_scope_authority(&self, scope: &TransferScope<'_>) -> Result<(), String> {
+        match scope.target {
+            WindowTarget::Root => self.root_document_authority(
+                scope.page,
+                scope.document_generation,
+                scope.stream_epoch,
+            ),
+            WindowTarget::Frame(frame) => self
+                .frame_document_authority(
+                    scope.page,
+                    frame,
+                    scope.document_generation,
+                    scope.stream_epoch,
+                )
+                .map(|_| ()),
+        }
+    }
+    fn offered_by(&self, sender: Principal, token: &PortToken) -> bool {
+        self.ports.get(&token.id).is_some_and(|endpoint| {
+            !endpoint.closed
+                && endpoint.secret == token.secret
+                && matches!(endpoint.owner, Owner::Offered { sender: offered, .. } if offered == sender)
+        })
+    }
+    /// Sending page of a live offer addressed to `recipient`; `None` for every
+    /// other endpoint state, a foreign capability or another addressee.
+    pub fn offered_transfer_sender(&self, recipient: u64, token: &PortToken) -> Option<u64> {
+        let endpoint = self.ports.get(&token.id)?;
+        if endpoint.closed || endpoint.secret != token.secret {
+            return None;
+        }
+        match endpoint.owner {
+            Owner::Offered {
+                sender: Principal::Window(sender),
+                recipient: Principal::Window(addressed),
+            } if addressed == recipient => Some(sender),
+            _ => None,
+        }
+    }
+    /// Close every listed endpoint that is offered by or to `page` under the
+    /// presented capability. Anything else is left untouched.
+    pub fn discard_offered_transfers(&mut self, page: u64, ports: &[PortToken]) {
+        let page = Principal::Window(page);
+        let owned = ports
+            .iter()
+            .filter(|token| {
+                self.ports.get(&token.id).is_some_and(|endpoint| {
+                    endpoint.secret == token.secret
+                        && matches!(
+                            endpoint.owner,
+                            Owner::Offered { sender, recipient }
+                                if sender == page || recipient == page
+                        )
+                })
+            })
+            .map(|token| token.id)
+            .collect::<Vec<_>>();
+        for id in owned {
+            self.close_id(id)
+        }
+    }
+    /// Atomic: either every port becomes an offer to `recipient` under a
+    /// rotated capability, or nothing changes.
+    pub fn offer_transfer(
+        &mut self,
+        scope: TransferScope<'_>,
+        recipient: u64,
+        ports: Vec<PortToken>,
+        live_windows: &BTreeMap<u64, String>,
+    ) -> Result<MessageResponse, String> {
+        if !live_windows.contains_key(&scope.page) {
+            return Err("message source page is retired".into());
+        }
+        self.transfer_scope_authority(&scope)?;
+        if recipient == scope.page || !live_windows.contains_key(&recipient) {
+            return Err("MessagePort transfer recipient is retired or is the sender".into());
+        }
+        if ports.is_empty() {
+            return Err("MessagePort transfer names no port".into());
+        }
+        let sender = Principal::Window(scope.page);
+        let mut seen = BTreeSet::new();
+        for token in &ports {
+            self.endpoint(sender, token, false)?;
+            if !seen.insert(token.id) {
+                return Err("duplicate transferred port".into());
+            }
+        }
+        let secrets = ports
+            .iter()
+            .map(|_| secret())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut result = Vec::new();
+        for (mut token, secret) in ports.into_iter().zip(secrets) {
+            let endpoint = self.ports.get_mut(&token.id).unwrap();
+            endpoint.owner = Owner::Offered {
+                sender,
+                recipient: Principal::Window(recipient),
+            };
+            endpoint.secret = secret;
+            token.secret = secret;
+            result.push(token)
+        }
+        Ok(MessageResponse::Transferred(result))
+    }
+    fn claim_admission(
+        &self,
+        scope: &TransferScope<'_>,
+        ports: &[PortToken],
+        live_windows: &BTreeMap<u64, String>,
+    ) -> Result<Vec<[u8; 32]>, String> {
+        if !live_windows.contains_key(&scope.page) {
+            return Err("message source page is retired".into());
+        }
+        self.transfer_scope_authority(scope)?;
+        if ports.is_empty() {
+            return Err("MessagePort transfer names no port".into());
+        }
+        let mut seen = BTreeSet::new();
+        for token in ports {
+            if self.offered_transfer_sender(scope.page, token).is_none() {
+                return Err("MessagePort transfer is not addressed to this page".into());
+            }
+            if !seen.insert(token.id) {
+                return Err("duplicate transferred port".into());
+            }
+        }
+        // Rotate all capabilities before publishing any to the destination.
+        ports.iter().map(|_| secret()).collect()
+    }
+    /// Binds ports offered to `scope.page`. A refused claim discards the
+    /// claimant's own offers named in it; it never leaves them in transit.
+    pub fn claim_transfer(
+        &mut self,
+        scope: TransferScope<'_>,
+        ports: Vec<PortToken>,
+        live_windows: &BTreeMap<u64, String>,
+    ) -> Result<MessageResponse, String> {
+        let secrets = match self.claim_admission(&scope, &ports, live_windows) {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                self.discard_offered_transfers(scope.page, &ports);
+                return Err(error);
+            }
+        };
+        let mut result = Vec::new();
+        for (mut token, secret) in ports.into_iter().zip(secrets) {
+            let endpoint = self.ports.get_mut(&token.id).unwrap();
+            endpoint.owner = Owner::Bound(Principal::Window(scope.page));
+            endpoint.secret = secret;
+            token.secret = secret;
+            result.push(token)
+        }
+        Ok(MessageResponse::Transferred(result))
     }
 }
 
@@ -2556,6 +2766,270 @@ mod tests {
         ));
         hub.retire_page(1);
         assert!(hub.ports.is_empty());
+    }
+    #[test]
+    fn offered_transfer_binds_only_the_addressed_page_and_failures_discard_it() {
+        static ROOT: WindowTarget = WindowTarget::Root;
+        fn scope(page: u64) -> TransferScope<'static> {
+            TransferScope {
+                page,
+                target: &ROOT,
+                document_generation: page,
+                stream_epoch: 0,
+            }
+        }
+        fn scoped(page: u64, request: MessageRequest) -> MessageRequest {
+            MessageRequest::InDocument {
+                target: WindowTarget::Root,
+                document_generation: page,
+                stream_epoch: 0,
+                request: Box::new(request),
+            }
+        }
+        fn token(response: Result<MessageResponse, String>) -> PortToken {
+            let MessageResponse::Transferred(mut ports) = response.unwrap() else {
+                panic!()
+            };
+            assert_eq!(ports.len(), 1);
+            ports.remove(0)
+        }
+        let live = pages();
+        let mut hub = MessageHub::default();
+        for page in [1, 2, 3] {
+            hub.handle(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: page,
+                    stream_epoch: 0,
+                },
+                &live,
+            )
+            .unwrap();
+        }
+
+        // The generic entry point never performs either half, scoped or not.
+        let [a, b] = channel(&mut hub, 1);
+        for request in [
+            MessageRequest::OfferTransfer {
+                recipient_page: 2,
+                ports: vec![b.clone()],
+            },
+            MessageRequest::ClaimTransfer {
+                ports: vec![b.clone()],
+            },
+        ] {
+            assert!(request.requires_window_document_scope());
+            assert!(hub.handle(1, request.clone(), &live).is_err());
+            assert!(hub.handle(1, scoped(1, request.clone()), &live).is_err());
+            assert!(hub.handle(2, scoped(2, request), &live).is_err());
+        }
+
+        // Offers are atomic and need the sender's exact live document, a
+        // capability the sender holds, and another live page as addressee.
+        let [_, foreign] = channel(&mut hub, 2);
+        assert!(
+            hub.offer_transfer(scope(1), 2, vec![b.clone(), b.clone()], &live)
+                .is_err()
+        );
+        assert!(
+            hub.offer_transfer(scope(1), 2, vec![b.clone(), foreign.clone()], &live)
+                .is_err()
+        );
+        assert!(
+            hub.offer_transfer(scope(1), 1, vec![b.clone()], &live)
+                .is_err()
+        );
+        assert!(
+            hub.offer_transfer(scope(1), 999, vec![b.clone()], &live)
+                .is_err()
+        );
+        assert!(
+            hub.offer_transfer(
+                TransferScope {
+                    document_generation: 7,
+                    ..scope(1)
+                },
+                2,
+                vec![b.clone()],
+                &live
+            )
+            .is_err()
+        );
+        assert!(hub.offer_transfer(scope(1), 2, vec![], &live).is_err());
+        hub.handle(1, MessageRequest::PortPending { port: b.clone() }, &live)
+            .unwrap();
+
+        let offered = token(hub.offer_transfer(scope(1), 2, vec![b.clone()], &live));
+        assert_ne!(offered.secret, b.secret);
+        assert_eq!(hub.offered_transfer_sender(2, &offered), Some(1));
+        assert_eq!(hub.offered_transfer_sender(3, &offered), None);
+        assert_eq!(hub.offered_transfer_sender(1, &offered), None);
+        assert_eq!(hub.offered_transfer_sender(2, &b), None);
+        // In transit neither page can use the endpoint, with either capability.
+        for page in [1, 2, 3] {
+            for port in [b.clone(), offered.clone()] {
+                assert!(
+                    hub.handle(page, MessageRequest::PollPort { port, max: 1 }, &live)
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            hub.handle(
+                1,
+                MessageRequest::PostPort {
+                    port: a.clone(),
+                    payload: value(vec![offered.clone()]),
+                },
+                &live
+            )
+            .is_err()
+        );
+        // A message sent meanwhile follows the endpoint.
+        hub.handle(
+            1,
+            MessageRequest::PostPort {
+                port: a.clone(),
+                payload: value(vec![]),
+            },
+            &live,
+        )
+        .unwrap();
+        assert!(!hub.pending_pages().contains(&2));
+
+        // Another page cannot claim or discard it, and its attempt changes nothing.
+        assert!(
+            hub.claim_transfer(scope(3), vec![offered.clone()], &live)
+                .is_err()
+        );
+        assert!(
+            hub.handle(
+                3,
+                MessageRequest::DiscardTransfers {
+                    ports: vec![offered.clone()]
+                },
+                &live
+            )
+            .is_err()
+        );
+        assert!(
+            hub.handle(
+                2,
+                MessageRequest::DiscardTransfers {
+                    ports: vec![offered.clone()]
+                },
+                &live
+            )
+            .is_err()
+        );
+        hub.discard_offered_transfers(3, std::slice::from_ref(&offered));
+        assert_eq!(hub.offered_transfer_sender(2, &offered), Some(1));
+
+        // The addressed page claims it under a rotated capability.
+        let claimed = token(hub.claim_transfer(scope(2), vec![offered.clone()], &live));
+        assert_ne!(claimed.secret, offered.secret);
+        assert_eq!(hub.offered_transfer_sender(2, &offered), None);
+        assert_eq!(hub.offered_transfer_sender(2, &claimed), None);
+        assert!(
+            hub.claim_transfer(scope(2), vec![offered.clone()], &live)
+                .is_err()
+        );
+        assert!(hub.pending_pages().contains(&2));
+        assert!(
+            hub.handle(
+                1,
+                MessageRequest::PollPort {
+                    port: offered.clone(),
+                    max: 1
+                },
+                &live
+            )
+            .is_err()
+        );
+        let MessageResponse::PortMessages { messages, .. } = hub
+            .handle(
+                2,
+                scoped(
+                    2,
+                    MessageRequest::PollPort {
+                        port: claimed.clone(),
+                        max: 1,
+                    },
+                ),
+                &live,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(messages.len(), 1);
+        // Closing the sender's port reaches the claimed one.
+        hub.handle(1, MessageRequest::ClosePort { port: a }, &live)
+            .unwrap();
+        assert!(matches!(
+            hub.handle(
+                2,
+                MessageRequest::PollPort {
+                    port: claimed,
+                    max: 1
+                },
+                &live
+            )
+            .unwrap(),
+            MessageResponse::PortMessages {
+                peer_closed: true,
+                ..
+            }
+        ));
+
+        // A claim refused for a stale claiming document discards the offer.
+        let [c, d] = channel(&mut hub, 1);
+        let offered = token(hub.offer_transfer(scope(1), 2, vec![d], &live));
+        assert!(
+            hub.claim_transfer(
+                TransferScope {
+                    document_generation: 9,
+                    ..scope(2)
+                },
+                vec![offered.clone()],
+                &live
+            )
+            .is_err()
+        );
+        assert_eq!(hub.offered_transfer_sender(2, &offered), None);
+        assert!(hub.claim_transfer(scope(2), vec![offered], &live).is_err());
+        assert!(matches!(
+            hub.handle(1, MessageRequest::PollPort { port: c, max: 1 }, &live)
+                .unwrap(),
+            MessageResponse::PortMessages {
+                peer_closed: true,
+                ..
+            }
+        ));
+
+        // The sender may discard an unclaimed offer; retiring either page closes it.
+        let [e, f] = channel(&mut hub, 1);
+        let offered = token(hub.offer_transfer(scope(1), 2, vec![f], &live));
+        hub.handle(
+            1,
+            MessageRequest::DiscardTransfers {
+                ports: vec![offered.clone()],
+            },
+            &live,
+        )
+        .unwrap();
+        assert!(hub.claim_transfer(scope(2), vec![offered], &live).is_err());
+        hub.handle(1, MessageRequest::ClosePort { port: e }, &live)
+            .unwrap();
+        let [_, h] = channel(&mut hub, 1);
+        let offered = token(hub.offer_transfer(scope(1), 2, vec![h], &live));
+        hub.retire_page(2);
+        assert_eq!(hub.offered_transfer_sender(2, &offered), None);
+        let [_, j] = channel(&mut hub, 1);
+        let offered = token(hub.offer_transfer(scope(1), 3, vec![j], &live));
+        hub.retire_page(1);
+        assert_eq!(hub.offered_transfer_sender(3, &offered), None);
+        assert!(hub.claim_transfer(scope(3), vec![offered], &live).is_err());
     }
 }
 

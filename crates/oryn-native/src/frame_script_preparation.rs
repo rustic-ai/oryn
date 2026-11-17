@@ -3362,7 +3362,21 @@ impl RustExecutableDocument {
                         self.refresh_embedded_intrinsics()?;
                         self.agent.host.set_current_script(None)?;
                         self.agent.host.prepare_document_images_for_lifecycle()?;
-                        self.agent.host.drain_async_fetches(false)?;
+                        // Deliver ready completions only, as the page-owned
+                        // checkpoint does. Without the page owner an empty
+                        // probe falls back to pumping control and posted
+                        // message tasks of every realm, so a reply to a message
+                        // sent by this document's last script reached it before
+                        // DOMContentLoaded and load. The document was then not
+                        // completely loaded and a navigation started by that
+                        // reply replaced its history entry. Posted messages
+                        // stay queued for the page's ordinary task turn, after
+                        // this document's load is queued below. Executables
+                        // without a page owner keep the standalone pump.
+                        let terminal = self.page_terminal_control.clone();
+                        self.agent
+                            .host
+                            .drain_async_fetches_with_terminal_control(false, terminal.as_deref())?;
                         if self.agent.host.automation_realm_identity(load.realm)
                             == Some(load.identity)
                         {

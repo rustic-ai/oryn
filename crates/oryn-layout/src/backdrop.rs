@@ -104,7 +104,7 @@ pub(super) fn append_reserved(
                 tag: "oryn-native-backdrop".into(),
                 geometry,
                 projection: layout.paint_projections.get(&id).cloned(),
-                style: (*style).clone(),
+                style: oryn_common::v4::SharedMap::from(style.clone()),
                 text: Vec::new(),
                 image_resource: None,
             },

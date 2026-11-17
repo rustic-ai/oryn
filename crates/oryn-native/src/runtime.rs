@@ -1194,6 +1194,36 @@ struct WorkerPage {
     worker_pool: Arc<WorkerPool>,
 }
 
+/// Parent placement fact for a cross-page MessagePort transfer: both pages
+/// are live, distinct and attached to the same worker process session. Read
+/// only from the parent's page registry; nothing a worker sends is consulted.
+#[cfg(unix)]
+fn pages_share_worker_session(
+    pages: &BTreeMap<PageId, PageRecord>,
+    first: PageId,
+    second: PageId,
+) -> bool {
+    let attachment = |page: PageId| {
+        pages
+            .get(&page)
+            .filter(|record| record.is_live())
+            .and_then(|record| record.handle.worker.as_ref())
+            .filter(|worker| !worker.retired.load(Ordering::Acquire))
+            .and_then(|worker| {
+                worker
+                    .attachment
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+            })
+    };
+    first != second
+        && match (attachment(first), attachment(second)) {
+            (Some(first), Some(second)) => first.same_session(&second),
+            _ => false,
+        }
+}
+
 #[cfg(unix)]
 struct WorkerPool {
     lifecycle: WorkerLifecycle,
@@ -6508,11 +6538,15 @@ impl BrowserContext {
             loop {
                 // Internal event-loop progress is not raw user inspection and
                 // must remain available even when `evaluate` is policy-denied.
-                let _ =
-                    runtime.block_on(page.worker_request(crate::worker::WorkerRequest::Evaluate {
-                        source: "__oryn_drain(false);''".into(),
-                    }));
-                // Coalesce events which arrived while the worker was draining.
+                // The request is answered at the worker actor's next task
+                // boundary and carries no page work: an `Evaluate` here waited
+                // behind every sibling root's queued turn and then charged its
+                // own checkpoint, layout and snapshot to the command wall. The
+                // wall still applies, so an actor stuck inside one turn is
+                // killed exactly as before.
+                let _ = runtime
+                    .block_on(page.worker_request(crate::worker::WorkerRequest::PollContextEvents));
+                // Coalesce events which arrived while the request was in flight.
                 // The zero transition lets a racing event elect a new leader,
                 // so no wakeup can be stranded between iterations.
                 let observed = worker.context_wakeups.swap(0, Ordering::AcqRel);
@@ -8623,6 +8657,54 @@ impl BrowserContext {
             _ => {}
         }
         drop(policies);
+        // MessagePort ownership moves between two pages only when this
+        // registry shows both on one worker connection. The hub refuses both
+        // requests on every other path (unscoped, prerender, agent), so this
+        // is the only admission. The sender names a recipient; the claimant
+        // must be that recipient, checked by the hub against this route's
+        // page. A refused claim discards the claimant's offers.
+        if let oryn_js::message_wire::MessageRequest::InDocument {
+            target,
+            document_generation,
+            stream_epoch,
+            request: operation,
+        } = &request
+        {
+            let scope = oryn_js::message_wire::TransferScope {
+                page: source.0,
+                target,
+                document_generation: *document_generation,
+                stream_epoch: *stream_epoch,
+            };
+            match operation.as_ref() {
+                oryn_js::message_wire::MessageRequest::OfferTransfer {
+                    recipient_page,
+                    ports,
+                } => {
+                    let recipient = PageId(*recipient_page);
+                    return if pages_share_worker_session(&pages, source, recipient) {
+                        hub.offer_transfer(scope, recipient.0, ports.clone(), &live)
+                    } else {
+                        Err("MessagePort transfer recipient is on another worker connection".into())
+                    };
+                }
+                oryn_js::message_wire::MessageRequest::ClaimTransfer { ports } => {
+                    let colocated = ports.iter().all(|token| {
+                        hub.offered_transfer_sender(source.0, token)
+                            .is_some_and(|sender| {
+                                pages_share_worker_session(&pages, PageId(sender), source)
+                            })
+                    });
+                    return if colocated {
+                        hub.claim_transfer(scope, ports.clone(), &live)
+                    } else {
+                        hub.discard_offered_transfers(source.0, ports);
+                        Err("MessagePort transfer is not claimable by this page".into())
+                    };
+                }
+                _ => {}
+            }
+        }
         for (id, _) in pages.iter().filter(|(_, record)| record.is_live()) {
             if let Some(origin) = origins.get(id) {
                 hub.set_partition(
@@ -13196,6 +13278,37 @@ impl PageHandle {
             code: "no such window".into(),
             message: "page retired during script execution".into(),
         })?
+    }
+
+    /// Worker side of `WorkerRequest::PollContextEvents`: wake this page's
+    /// actor for a context-event poll and return once the thread which owns it
+    /// has reached a task boundary. No page work runs inside the request.
+    ///
+    /// The poll itself is the actor's ordinary `PollContextEvents` turn. It is
+    /// queued only when the command queue is empty; a non-empty queue already
+    /// makes the actor run, and an installed document is polled on the actor's
+    /// own cadence. Events stay in the parent journal until a poll reads them.
+    ///
+    /// The acknowledgement comes from the actor thread only. An actor stuck in
+    /// one turn never sends it, and the caller's unchanged command wall then
+    /// retires the worker.
+    pub(crate) async fn acknowledge_context_wake(&self) -> Result<(), RuntimeError> {
+        let sender = self.local_sender()?;
+        let (_registration, acknowledged) = page_actor_turn::context_wake::register(self.page_id());
+        if sender.capacity() == sender.max_capacity() {
+            if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                sender.try_send(PageCommand::PollContextEvents)
+            {
+                return Err(RuntimeError::Closed);
+            }
+        } else if sender.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        tokio::select! {
+            biased;
+            result = acknowledged => result.map_err(|_| RuntimeError::Closed),
+            _ = sender.closed() => Err(RuntimeError::Closed),
+        }
     }
 
     pub async fn evaluate(&self, source: impl Into<String>) -> Result<String, RuntimeError> {
@@ -22878,7 +22991,7 @@ impl PageState {
                 node_id,
                 tag: name.local.to_string(),
                 geometry,
-                style: (*style).clone(),
+                style: oryn_common::v4::SharedMap::from(style.clone()),
                 // SVG text is part of the captured image tree, including its
                 // glyph positioning. Do not paint layout text a second time.
                 text: if image_resource.is_some() {
@@ -23348,7 +23461,7 @@ impl PageState {
                     tag: source.tag.clone(),
                     geometry: geometry.clone(),
                     projection: local.paint_projections.get(&source.id).cloned(),
-                    style: (**style).clone(),
+                    style: oryn_common::v4::SharedMap::from(std::sync::Arc::clone(style)),
                     text: if image_resource.is_some() {
                         Vec::new()
                     } else {
@@ -37430,6 +37543,27 @@ mod tests {
                         assert_eq!(page.evaluate("(() => {const w=document.getElementById('child').contentWindow;return [w.location.pathname,w.history.state.key,w.document.getElementById('marker')===w.originalMarker].join('|')})()").await.unwrap(), "/changed|7|true");
                         page.evaluate("document.getElementById('child').contentWindow.navigateFromHere();'requested'").await.unwrap();
                     }
+                    // The command which starts a frame navigation returns
+                    // before that navigation commits (as a driver's script
+                    // command does). Wait for the destination document rather
+                    // than depend on how long the starting turn lasted.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if page
+                                .evaluate(
+                                    "typeof document.getElementById('child').contentWindow.originalMarker",
+                                )
+                                .await
+                                .unwrap()
+                                == "undefined"
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("script-started frame navigation must commit");
                     assert_eq!(
                         page.evaluate("document.getElementById('child').contentDocument.referrer")
                             .await
@@ -43886,7 +44020,7 @@ fn complete_print_snapshot(
             node.backdrop_style = node
                 .backdrop
                 .as_ref()
-                .map(|backdrop| backdrop.style.clone());
+                .map(|backdrop| (*backdrop.style).clone());
             node.projection = page.paint_projections.get(&node.node_id).cloned();
             node.text = page
                 .text_fragments

@@ -761,7 +761,7 @@ fn margin_nodes(
                 diagnostic: None,
             },
             projection: Some(projection),
-            style,
+            style: style.into(),
             text,
             image_resource: None,
         });

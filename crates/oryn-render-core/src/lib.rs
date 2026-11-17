@@ -354,7 +354,7 @@ pub fn build_display_list(
     let canvas_source = backgrounds::canvas_source(snapshot);
     let canvas_style = canvas_source
         .and_then(|(_, source)| snapshot.nodes.iter().find(|node| node.node_id == source))
-        .map(|node| &node.style);
+        .map(|node| &*node.style);
     let option_highlights = controls::option_highlights(snapshot);
     let mut own_commands = std::collections::BTreeMap::new();
     let mut outlines = std::collections::BTreeMap::new();
@@ -400,9 +400,9 @@ pub fn build_display_list(
         let promoted =
             canvas_source.is_some_and(|(root, source)| root != source && source == node.node_id);
         let background_style = if canvas {
-            canvas_style.unwrap_or(&node.style)
+            canvas_style.unwrap_or(&*node.style)
         } else {
-            &node.style
+            &*node.style
         };
         let canvas_bounds = if canvas {
             backgrounds::canvas_rect(node, snapshot.viewport)
@@ -1399,7 +1399,7 @@ mod tests {
                 text: Vec::new(),
                 clips: Vec::new(),
             }),
-            style: std::collections::BTreeMap::new(),
+            style: Default::default(),
             text: Vec::new(),
             image_resource: None,
         }
@@ -1749,7 +1749,10 @@ mod tests {
                     clip_y: true,
                 }],
             }),
-            style: std::collections::BTreeMap::from([("background-color".into(), "red".into())]),
+            style: oryn_common::v4::SharedMap::from_iter([(
+                "background-color".into(),
+                "red".into(),
+            )]),
             text: vec![],
             image_resource: None,
         });
@@ -2052,7 +2055,7 @@ mod tests {
                     interactable: true,
                     diagnostic: None,
                 },
-                style: std::collections::BTreeMap::from([(
+                style: oryn_common::v4::SharedMap::from_iter([(
                     "background-color".into(),
                     color.into(),
                 )]),
@@ -2116,7 +2119,7 @@ mod tests {
                     interactable: true,
                     diagnostic: None,
                 },
-                style,
+                style: style.into(),
                 text: Vec::new(),
                 image_resource: None,
             });
@@ -2344,7 +2347,7 @@ mod tests {
                     interactable: true,
                     diagnostic: None,
                 },
-                style: std::collections::BTreeMap::from([
+                style: oryn_common::v4::SharedMap::from_iter([
                     ("background-color".into(), color.into()),
                     ("opacity".into(), alpha.into()),
                 ]),
@@ -2549,7 +2552,7 @@ mod tests {
                     clip_y: true,
                 }],
             }),
-            style: std::collections::BTreeMap::from([
+            style: oryn_common::v4::SharedMap::from_iter([
                 ("background-color".into(), "red".into()),
                 ("image-rendering".into(), "pixelated".into()),
             ]),
@@ -2637,7 +2640,7 @@ mod tests {
                 interactable: true,
                 diagnostic: None,
             },
-            style: std::collections::BTreeMap::from([
+            style: oryn_common::v4::SharedMap::from_iter([
                 ("background-color".into(), "#123456".into()),
                 ("border-color".into(), "black".into()),
                 ("opacity".into(), "1".into()),
@@ -2819,7 +2822,7 @@ mod tests {
                 interactable: false,
                 diagnostic: None,
             },
-            style: std::collections::BTreeMap::from([(
+            style: oryn_common::v4::SharedMap::from_iter([(
                 "background-image".into(),
                 "paint(unavailable-painter)".into(),
             )]),

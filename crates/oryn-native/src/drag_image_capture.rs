@@ -279,7 +279,7 @@ pub(super) fn capture_filtered(
             tag,
             geometry,
             projection,
-            style: (**style).clone(),
+            style: oryn_common::v4::SharedMap::from(std::sync::Arc::clone(style)),
             text: if image.is_some() {
                 Vec::new()
             } else {
@@ -883,7 +883,7 @@ fn capture_svg_subtree(
                 tag: source.tag.clone(),
                 geometry: geometry.clone(),
                 projection: local.paint_projections.get(&source.id).cloned(),
-                style: (**style).clone(),
+                style: oryn_common::v4::SharedMap::from(std::sync::Arc::clone(style)),
                 text: if image_resource.is_some() {
                     Vec::new()
                 } else {

@@ -7,6 +7,10 @@ pub(super) type Port = Rc<RefCell<Endpoint>>;
 struct RemoteEndpoint {
     transport: std::sync::Arc<dyn crate::message_wire::MessageTransport>,
     token: crate::message_wire::PortToken,
+    /// The parent holds this endpoint as an offer to another page of this
+    /// isolate: `token` only supports that page's claim, or a discard sent
+    /// on `transport` (the offering page).
+    offered: bool,
 }
 pub(super) struct Endpoint {
     remote: Option<RemoteEndpoint>,
@@ -94,11 +98,114 @@ pub(super) fn detach(state: &V8BindingState, id: u64, port: &Port) {
     endpoint.scheduled = 0;
 }
 
+/// Sender half of a transfer between two pages hosted by this isolate. The
+/// parent binds an endpoint to one page, so an endpoint of the sending page
+/// that is posted to a Window of another page is offered to that page here
+/// and claimed by it in `receive`. Returns false after throwing.
+pub(super) fn offer_to_page(
+    scope: &mut v8::PinScope,
+    source: &V8BindingState,
+    target: &V8BindingState,
+    ports: &[Port],
+) -> bool {
+    let Some(transport) = source.message_transport.borrow().clone() else {
+        return true;
+    };
+    let Some(sender) = transport.window_page() else {
+        return true;
+    };
+    let recipient = target
+        .message_transport
+        .borrow()
+        .as_ref()
+        .and_then(|transport| transport.window_page());
+    let Some(recipient) = recipient.filter(|recipient| *recipient != sender) else {
+        return true;
+    };
+    // Only endpoints the sending page itself holds can be offered in its
+    // document scope; any other endpoint keeps its current parent owner.
+    let offered = ports
+        .iter()
+        .filter_map(|port| {
+            let remote = port.borrow().remote.clone()?;
+            (!remote.offered && remote.transport.window_page() == Some(sender))
+                .then(|| (port.clone(), remote.token))
+        })
+        .collect::<Vec<_>>();
+    if offered.is_empty() {
+        return true;
+    }
+    let response = source
+        .scoped_message_request(crate::message_wire::MessageRequest::OfferTransfer {
+            recipient_page: recipient,
+            ports: offered.iter().map(|(_, token)| token.clone()).collect(),
+        })
+        .ok()
+        .and_then(|request| transport.request(request).ok());
+    match response {
+        Some(crate::message_wire::MessageResponse::Transferred(tokens))
+            if tokens.len() == offered.len() =>
+        {
+            for ((port, _), token) in offered.iter().zip(tokens) {
+                if let Some(remote) = port.borrow_mut().remote.as_mut() {
+                    remote.token = token;
+                    remote.offered = true;
+                }
+            }
+            true
+        }
+        _ => {
+            if let Ok(error) = dom_exception_value(scope, "DataCloneError") {
+                scope.throw_exception(error);
+            }
+            false
+        }
+    }
+}
+
+/// Recipient half: bind an offered endpoint to the receiving page and route
+/// it on that page's transport. A refused claim discards the offer and
+/// delivers a closed port; it never fails the receiving realm.
+fn claim_offered(state: &V8BindingState, port: &Port) {
+    let remote = port.borrow().remote.clone();
+    let Some(remote) = remote.filter(|remote| remote.offered) else {
+        return;
+    };
+    let transport = state.message_transport.borrow().clone();
+    let claimed = transport.and_then(|transport| {
+        let request = state
+            .scoped_message_request(crate::message_wire::MessageRequest::ClaimTransfer {
+                ports: vec![remote.token.clone()],
+            })
+            .ok()?;
+        match transport.request(request) {
+            Ok(crate::message_wire::MessageResponse::Transferred(mut tokens))
+                if tokens.len() == 1 =>
+            {
+                Some((transport, tokens.remove(0)))
+            }
+            _ => None,
+        }
+    });
+    match claimed {
+        Some((transport, token)) => {
+            port.borrow_mut().remote = Some(RemoteEndpoint {
+                transport,
+                token,
+                offered: false,
+            });
+        }
+        // `disentangle` discards the offer on the offering page's transport.
+        None => disentangle(port, true),
+    }
+}
+
 pub(super) fn receive<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &Rc<V8BindingState>,
     port: Port,
 ) -> Option<v8::Local<'s, v8::Object>> {
+    claim_offered(state, &port);
     let id = register_platform_object(state, PlatformObjectRecord::MessagePort(port.clone()));
     {
         let mut endpoint = port.borrow_mut();
@@ -154,10 +261,12 @@ pub(super) fn channel(state: &Rc<V8BindingState>) -> Result<(u64, u64), V8Bindin
         first.borrow_mut().remote = Some(RemoteEndpoint {
             transport: transport.clone(),
             token: a,
+            offered: false,
         });
         second.borrow_mut().remote = Some(RemoteEndpoint {
             transport,
             token: b,
+            offered: false,
         });
     }
     Ok((a, b))
@@ -210,9 +319,16 @@ fn disentangle(port: &Port, discard: bool) {
     let remote = port.borrow_mut().remote.take();
     let native = remote.is_some();
     if let Some(remote) = remote {
-        let _ = remote
-            .transport
-            .request(crate::message_wire::MessageRequest::ClosePort { port: remote.token });
+        // An offer that was never claimed is not bound to any page: only its
+        // sender may dispose of it, as a discarded transfer.
+        let request = if remote.offered {
+            crate::message_wire::MessageRequest::DiscardTransfers {
+                ports: vec![remote.token],
+            }
+        } else {
+            crate::message_wire::MessageRequest::ClosePort { port: remote.token }
+        };
+        let _ = remote.transport.request(request);
     }
     let (peer, discarded) = {
         let mut endpoint = port.borrow_mut();
@@ -572,7 +688,11 @@ pub(super) fn import_token(
 ) -> Option<Port> {
     let transport = state.message_transport.borrow().clone()?;
     Some(Rc::new(RefCell::new(Endpoint {
-        remote: Some(RemoteEndpoint { transport, token }),
+        remote: Some(RemoteEndpoint {
+            transport,
+            token,
+            offered: false,
+        }),
         owner: RcWeak::new(),
         id: 0,
         peer: RcWeak::new(),

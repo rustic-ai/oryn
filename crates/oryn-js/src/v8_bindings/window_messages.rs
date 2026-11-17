@@ -204,6 +204,15 @@ fn enqueue(
     if target.execution_retired() {
         return Ok(());
     }
+    // The target can belong to another page hosted by this isolate (opener
+    // and popup). The parent binds a MessagePort to one page, so ownership is
+    // offered to the target's page before the task is queued. A payload that
+    // is dropped undelivered discards the offer with its endpoints.
+    if let Some(source) = source
+        && !message_ports::offer_to_page(scope, source, target, payload.transferred_ports())
+    {
+        return Ok(());
+    }
     let source = source
         .filter(|state| state.binding_global == BindingGlobal::Window)
         .and_then(|state| state.global_object.to_local(scope))

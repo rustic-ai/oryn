@@ -716,7 +716,7 @@ pub(super) fn prepare(
                                     .join(", ");
                             }
                         }
-                        style
+                        style.into()
                     },
                     text: if nested_images.contains_key(&source_node.id) {
                         Vec::new()

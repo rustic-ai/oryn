@@ -652,7 +652,7 @@ mod tests {
                 diagnostic: None,
             },
             projection: None,
-            style: std::collections::BTreeMap::from([(
+            style: oryn_common::v4::SharedMap::from_iter([(
                 "background-color".into(),
                 "rgb(0, 255, 0)".into(),
             )]),

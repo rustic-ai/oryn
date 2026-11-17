@@ -17,6 +17,7 @@ pub use font_faces::{
 };
 mod media_lists;
 mod resource_preflight;
+pub(crate) use resource_preflight::may_have_counter_styles;
 mod resource_urls;
 mod rule_mutations;
 pub use resource_urls::{

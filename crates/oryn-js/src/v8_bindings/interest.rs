@@ -850,7 +850,7 @@ mod tests {
                 diagnostic: None,
             },
             projection: None,
-            style: BTreeMap::new(),
+            style: Default::default(),
             text: Vec::new(),
             image_resource: None,
         };

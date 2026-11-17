@@ -415,6 +415,10 @@ pub(super) fn materialize_for_media(
     let mut images = BTreeMap::new();
     let mut builtin_images = BTreeMap::new();
     let mut requests = BTreeSet::new();
+    // One hidden variant per distinct checkmark style. Every unselected option
+    // of a select shares it instead of owning a private copy of the whole
+    // computed map. The source handle is kept so its address stays unique.
+    let mut hidden_checkmarks = BTreeMap::<usize, (ComputedStyle, ComputedStyle)>::new();
     let mut pending = projected
         .nodes
         .iter()
@@ -700,7 +704,20 @@ pub(super) fn materialize_for_media(
                     .checked
                     .unwrap_or_else(|| source.attributes.contains_key("selected"))
             {
-                Arc::make_mut(&mut style).insert("visibility".into(), "hidden".into());
+                let key = Arc::as_ptr(&style) as usize;
+                let cached = hidden_checkmarks
+                    .get(&key)
+                    .map(|(_, hidden)| hidden.clone());
+                let hidden = match cached {
+                    Some(hidden) => hidden,
+                    None => {
+                        let mut hidden = style.clone();
+                        Arc::make_mut(&mut hidden).insert("visibility".into(), "hidden".into());
+                        hidden_checkmarks.insert(key, (style.clone(), hidden.clone()));
+                        hidden
+                    }
+                };
+                style = hidden;
             }
             if name == "permission-icon"
                 && matches!(
@@ -1012,7 +1029,7 @@ pub(super) fn finish(generated: &Materialized, output: &mut LayoutOutput) {
             style: output
                 .computed_styles
                 .get(id)
-                .map(|style| (**style).clone())
+                .map(|style| oryn_common::v4::SharedMap::from(Arc::clone(style)))
                 .unwrap_or_default(),
             text: output.text_fragments.get(id).cloned().unwrap_or_default(),
             image_resource: None,

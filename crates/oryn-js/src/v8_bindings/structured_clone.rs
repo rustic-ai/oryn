@@ -104,6 +104,10 @@ impl Drop for WirePortGuard {
 }
 
 impl SerializedValue {
+    /// Endpoints this payload owns until a destination realm receives them.
+    pub(super) fn transferred_ports(&self) -> &[message_ports::Port] {
+        &self.ports
+    }
     pub(super) fn user_activation(&self) -> Option<[bool; 2]> {
         self.hosts.iter().find_map(|host| {
             if let HostData::UserActivation(value) = host {

@@ -24,6 +24,11 @@ async fn worker_redirect_csp_event_control(production_worker: bool) {
         while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // BSD/macOS accepted sockets inherit the listener's
+                    // O_NONBLOCK. Without this, a connection accepted before
+                    // its request bytes arrive reads WouldBlock, which the
+                    // header loop below would take for end of input.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -145,6 +150,11 @@ async fn streamed_child_load_control(navigate: bool, late_encoding: bool, blocki
         while !server_stop.load(std::sync::atomic::Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // BSD/macOS accepted sockets inherit the listener's
+                    // O_NONBLOCK. Without this, a connection accepted before
+                    // its request bytes arrive reads WouldBlock, which the
+                    // header loop below would take for end of input.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -158,6 +168,12 @@ async fn streamed_child_load_control(navigate: bool, late_encoding: bool, blocki
                             break;
                         }
                         header.push(byte[0]);
+                    }
+                    if !header.ends_with(b"\r\n\r\n") {
+                        // Never route an incomplete request to the child
+                        // fallback: that would commit the child markup as
+                        // the top-level /parent document.
+                        continue;
                     }
                     if header.starts_with(b"GET /parent ") {
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{server_parent}", server_parent.len());
@@ -242,7 +258,10 @@ async fn streamed_child_load_control(navigate: bool, late_encoding: bool, blocki
         observed.is_ok(),
         "load completion: {observed:?}; counts: {counts:?}"
     );
-    assert_eq!(counts.unwrap(), "[2048,2048]", "navigate={navigate},late_encoding={late_encoding},blocking_script={blocking_script}");
+    let counts = counts.unwrap_or_else(|error| {
+        panic!("counts (navigate={navigate},late_encoding={late_encoding},blocking_script={blocking_script}): {error:?}")
+    });
+    assert_eq!(counts, "[2048,2048]", "navigate={navigate},late_encoding={late_encoding},blocking_script={blocking_script}");
 }
 
 struct ExecutorFixture {

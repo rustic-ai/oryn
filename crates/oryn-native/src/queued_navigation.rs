@@ -95,14 +95,23 @@ impl Custody {
     pub(crate) fn retire(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.retired = true;
-        for (token, (id, target, _)) in std::mem::take(&mut state.receipts) {
+        for (token, (id, target, claimed)) in std::mem::take(&mut state.receipts) {
+            // Same leading text as before; the suffix says how far the receipt
+            // got. Unclaimed: issued by the parent job, but the page's worker
+            // never asked to execute it. Claimed: execution started and its
+            // terminal settlement had not arrived.
+            let message = if claimed {
+                "navigation page retired before execution settlement (receipt claimed by the page worker; no terminal settlement arrived)"
+            } else {
+                "navigation page retired before execution settlement (receipt issued but never claimed by the page worker)"
+            };
             settle_record(
                 &mut state,
                 token,
                 id,
                 target,
                 NavigationExecutionOutcome::Failed {
-                    message: "navigation page retired before execution settlement".into(),
+                    message: message.into(),
                 },
                 true,
             );

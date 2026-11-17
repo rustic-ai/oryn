@@ -140,6 +140,22 @@ impl Registry {
                 AllowImportRules, Origin, Stylesheet, StylesheetInDocument, UrlExtraData,
             },
         };
+        // Counter style names come only from `@counter-style` rules, and layer
+        // order matters here only between such rules. When no sheet of this
+        // tree can hold one the registry is empty, so do not parse every
+        // document stylesheet a second time on each layout computation.
+        // The media text is spliced into the parsed source below; keep any
+        // at-keyword in it on the parsing path.
+        if !input.stylesheets.iter().enumerate().any(|(index, source)| {
+            input.shadow_trees.stylesheet_scopes.get(&index).copied() == scope
+                && (crate::cssom::may_have_counter_styles(source.as_str())
+                    || input
+                        .stylesheet_media
+                        .get(&index)
+                        .is_some_and(|media| media.contains('@')))
+        }) {
+            return Ok(Self::default());
+        }
         let viewport = BlitzViewport::new(
             input.viewport.width.max(1.) as u32,
             input.viewport.height.max(1.) as u32,
@@ -163,6 +179,16 @@ impl Registry {
         let mut registry = Self::default();
         for (index, source) in input.stylesheets.iter().enumerate() {
             if input.shadow_trees.stylesheet_scopes.get(&index).copied() != scope {
+                continue;
+            }
+            // A sheet without any at-keyword holds only style rules: it can
+            // neither define a counter style nor declare a cascade layer.
+            if !source.contains('@')
+                && !input
+                    .stylesheet_media
+                    .get(&index)
+                    .is_some_and(|media| media.contains('@'))
+            {
                 continue;
             }
             let source = if let Some(media) = input.stylesheet_media.get(&index) {

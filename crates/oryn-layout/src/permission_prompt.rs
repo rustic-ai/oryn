@@ -169,7 +169,7 @@ pub(super) fn append(
                 style: layout
                     .computed_styles
                     .get(&node.id)
-                    .map(|style| (**style).clone())
+                    .map(|style| oryn_common::v4::SharedMap::from(Arc::clone(style)))
                     .unwrap_or_default(),
                 text: layout
                     .text_fragments

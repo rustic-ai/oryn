@@ -60,7 +60,7 @@ pub(super) fn layers(
     }
     let mut layers = Vec::new();
     for (index, image) in images.into_iter().enumerate().rev() {
-        let mut style = node.style.clone();
+        let mut style = (*node.style).clone();
         style.insert("background-image".into(), image.into());
         style.insert("background-attachment".into(), "scroll".into());
         let no_clip = item(&node.style, "mask-clip", "border-box", index)? == "no-clip";

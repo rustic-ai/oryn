@@ -685,6 +685,100 @@ fn finish_turn(
     }
 }
 
+/// Task-boundary acknowledgement for the parent's context-event wake
+/// (`WorkerRequest::PollContextEvents`).
+///
+/// The worker's command reader registers a waiter for a page and the thread
+/// that owns that page's root acknowledges it between turns: at every
+/// `Root::dispatch`, and for every root of a shared actor at the top of each
+/// scheduler iteration. The second site matters because a shared actor serves
+/// its roots in rotation, so the woken root's own next turn can be many
+/// sibling turns away while the thread itself is demonstrably making progress.
+/// Nothing but the owning actor thread acknowledges, so a thread stuck inside
+/// one turn leaves the waiter unanswered and the request to its wall limit.
+pub(super) mod context_wake {
+    use oryn_common::v3::PageId;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct Waiter {
+        token: u64,
+        page: PageId,
+        reply: oneshot::Sender<()>,
+    }
+    static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
+    // Mirrors `WAITERS.len()` so an actor with nothing to acknowledge pays one
+    // atomic load per task boundary and never touches the lock.
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+    /// Removes its waiter when the request ends without an acknowledgement.
+    pub(crate) struct Registration(u64);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut waiters = WAITERS.lock().unwrap_or_else(|error| error.into_inner());
+            waiters.retain(|waiter| waiter.token != self.0);
+            WAITING.store(waiters.len(), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn register(page: PageId) -> (Registration, oneshot::Receiver<()>) {
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let (reply, acknowledged) = oneshot::channel();
+        let mut waiters = WAITERS.lock().unwrap_or_else(|error| error.into_inner());
+        waiters.push(Waiter { token, page, reply });
+        WAITING.store(waiters.len(), Ordering::Release);
+        drop(waiters);
+        (Registration(token), acknowledged)
+    }
+
+    /// Called by an actor thread between turns for the pages it owns.
+    pub(crate) fn acknowledge(mut owns: impl FnMut(PageId) -> bool) {
+        if WAITING.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut waiters = WAITERS.lock().unwrap_or_else(|error| error.into_inner());
+        let mut index = 0;
+        while index < waiters.len() {
+            if owns(waiters[index].page) {
+                let waiter = waiters.swap_remove(index);
+                let _ = waiter.reply.send(());
+            } else {
+                index += 1;
+            }
+        }
+        WAITING.store(waiters.len(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_owning_actor_acknowledges_and_an_abandoned_waiter_is_removed() {
+            // Page identifiers far outside any other test's range: the registry
+            // is process-wide and other tests' actors acknowledge their own pages.
+            let owned = PageId(u64::MAX - 11);
+            let foreign = PageId(u64::MAX - 12);
+            let (registration, mut acknowledged) = register(owned);
+            acknowledge(|page| page == foreign);
+            assert!(acknowledged.try_recv().is_err());
+            acknowledge(|page| page == owned);
+            assert!(acknowledged.try_recv().is_ok());
+            drop(registration);
+
+            let (registration, mut abandoned) = register(owned);
+            drop(registration);
+            acknowledge(|page| page == owned);
+            assert!(matches!(
+                abandoned.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+}
+
 /// All root-local pending state stays together when an agent selects a root.
 /// No reply queue or receiver is carried implicitly by the previously active
 /// document. A shared actor can therefore rotate roots at task boundaries.
@@ -1033,6 +1127,8 @@ impl Root {
         command: PageCommand,
         context: &BrowserContext,
     ) -> Option<oneshot::Sender<()>> {
+        // Entering a turn is a task boundary of the thread which owns this root.
+        context_wake::acknowledge(|page| page == self.state.page_id);
         #[cfg(feature = "v8-host")]
         if self.state.page_task_terminal_control.controller().is_none() {
             match context.page_prompt_controller(self.state.page_id) {
@@ -2106,6 +2202,12 @@ mod related_actor {
                     entry.reserved_sender.take();
                 }
             }
+            // Every iteration is a task boundary for all roots on this thread.
+            // Answer a pending context-event wake for any of them now instead
+            // of after the rotation has served every sibling's queued turn.
+            context_wake::acknowledge(|page| {
+                entries.iter().any(|entry| entry.root.state.page_id == page)
+            });
             if entries.is_empty() {
                 let mut index = 0;
                 while index < blank_transfers.len() {

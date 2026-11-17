@@ -3832,6 +3832,9 @@ impl oryn_js::message_wire::MessageTransport for NativeMessageBackend {
             Err(error) => Err(error.to_string()),
         }
     }
+    fn window_page(&self) -> Option<u64> {
+        Some(self.page_id.0)
+    }
 }
 #[cfg(feature = "v8-host")]
 impl NativePromptBackend {

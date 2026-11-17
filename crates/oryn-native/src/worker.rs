@@ -195,6 +195,11 @@ pub enum WorkerRequest {
         context: crate::host::webdriver_script::ScriptContext,
     },
     PollScript { ticket: u64 },
+    /// The parent's internal context-event wake. It is answered at the page
+    /// actor's next task boundary and runs no page work inside the request:
+    /// delivery stays with the actor's own polling. It is under the ordinary
+    /// command wall like every other request.
+    PollContextEvents,
     WebdriverActions {
         #[serde(rename = "operation")]
         command: crate::webdriver_actions::ActionCommand,
@@ -1186,6 +1191,10 @@ async fn dispatch(
         },
         WorkerRequest::Evaluate { source } => match session.page.evaluate(source).await {
             Ok(value) => WorkerResponse::Value { value },
+            Err(value) => error(value),
+        },
+        WorkerRequest::PollContextEvents => match session.page.acknowledge_context_wake().await {
+            Ok(()) => WorkerResponse::Satisfied,
             Err(value) => error(value),
         },
         WorkerRequest::ScriptCloseHistory => match session.page.script_close_history().await {

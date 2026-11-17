@@ -15,7 +15,7 @@ pub(crate) fn commands(
         let Some(style) = node
             .backdrop
             .as_ref()
-            .map(|backdrop| &backdrop.style)
+            .map(|backdrop| &*backdrop.style)
             .or(node.backdrop_style.as_ref())
         else {
             continue;
@@ -67,7 +67,7 @@ pub(crate) fn commands(
             backdrop.backdrop_style = None;
             backdrop.control = None;
             backdrop.tag = "oryn-native-backdrop".into();
-            backdrop.style = style.clone();
+            backdrop.style = style.clone().into();
             backdrop.image_resource = None;
             backdrop.text.clear();
             backdrop.projection = None;

@@ -7823,7 +7823,11 @@ mod tests {
             document_generation: 2,
             stream_epoch: 0,
         };
-        let crate::context_service::ContextServiceResponse::HttpStreamChunk { body_base64, .. } =
+        let crate::context_service::ContextServiceResponse::HttpStreamChunk {
+            body_base64,
+            done: frame_body_done,
+            ..
+        } =
             client
                 .request(
                     crate::context_service::ContextServiceRequest::HttpStreamRead {
@@ -7843,23 +7847,30 @@ mod tests {
             b"native-frame-body",
             "native frame stream dispatches service worker navigation fetch"
         );
-        let frame_eof = client
-            .request(
-                crate::context_service::ContextServiceRequest::HttpStreamRead {
-                    page_id: page.page_id(),
-                    stream_id: frame_stream,
-                    creator: Some(frame_creator),
-                    max_bytes: 4096,
-                },
-            )
-            .unwrap();
-        assert!(
-            matches!(
-                frame_eof,
-                crate::context_service::ContextServiceResponse::HttpStreamChunk { done: true, .. }
-            ),
-            "release terminal frame response custody before client retirement"
-        );
+        // A frame body read takes a promptly delivered terminal event into the
+        // same reply, so the end of the response may already have been reported.
+        if !frame_body_done {
+            let frame_eof = client
+                .request(
+                    crate::context_service::ContextServiceRequest::HttpStreamRead {
+                        page_id: page.page_id(),
+                        stream_id: frame_stream,
+                        creator: Some(frame_creator),
+                        max_bytes: 4096,
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    frame_eof,
+                    crate::context_service::ContextServiceResponse::HttpStreamChunk {
+                        done: true,
+                        ..
+                    }
+                ),
+                "release terminal frame response custody before client retirement"
+            );
+        }
 
         let start = client
             .request(

@@ -209,9 +209,16 @@ pub(super) fn append(
         }
         for node in &picker.nodes {
             if let Some(style) = styles.get_mut(&node.id) {
+                // Most picker nodes carry neither key. Leave their shared map
+                // alone: unsharing it here gives every option, option text and
+                // checkmark a private copy of the whole computed style.
+                let metadata = style.get(text_pseudos::PICKER_KEY).cloned();
+                if style.get(text_pseudos::KEY) == metadata.as_ref() {
+                    continue;
+                }
                 let style = Arc::make_mut(style);
                 style.remove(text_pseudos::KEY);
-                if let Some(metadata) = style.get(text_pseudos::PICKER_KEY).cloned() {
+                if let Some(metadata) = metadata {
                     style.insert(text_pseudos::KEY.into(), metadata);
                 }
             }
@@ -527,7 +534,7 @@ pub(super) fn append(
             style: layout
                 .computed_styles
                 .get(&id)
-                .map(|style| (**style).clone())
+                .map(|style| oryn_common::v4::SharedMap::from(Arc::clone(style)))
                 .unwrap_or_default(),
             text: Vec::new(),
             image_resource: None,

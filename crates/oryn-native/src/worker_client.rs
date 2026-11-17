@@ -1995,6 +1995,12 @@ pub(crate) struct WorkerAttachment {
     process_id: u32,
 }
 impl WorkerAttachment {
+    /// Both attachments use one worker process session, i.e. the same
+    /// request/response stream. Identity of the session object, not a PID.
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.template.session, &other.template.session)
+    }
+
     pub(crate) fn refresh_navigation_cleanup(&self) -> Result<(), RuntimeError> {
         self.template
             .router
@@ -2273,14 +2279,11 @@ fn native_owns_response_deadline(request: &WorkerRequest) -> bool {
     }
 }
 
-/// The parent's own context-event wake (`BrowserContext::wake_context_events`
-/// in runtime.rs) is an `Evaluate` of exactly this source. No driver command
-/// asked for it, so a wall-time kill during it is named as such. Keep this in
-/// step with that function; a mismatch only loses the more specific wording.
-const INTERNAL_CONTEXT_DRAIN_SOURCE: &str = "__oryn_drain(false);''";
-
 /// What a wall-time kill names as the request it was waiting for. Fixed text
 /// only, like `request_diagnostic_label`; the limit applied is unchanged.
+/// The parent's own context-event wake (`BrowserContext::wake_context_events`
+/// in runtime.rs) is `WorkerRequest::PollContextEvents`. No driver command
+/// asked for it, so a wall-time kill during it is named as such.
 fn wall_time_subject(request: &WorkerRequest) -> &'static str {
     let mut inner = request;
     while let WorkerRequest::Scoped {
@@ -2290,8 +2293,8 @@ fn wall_time_subject(request: &WorkerRequest) -> &'static str {
         inner = scoped;
     }
     match inner {
-        WorkerRequest::Evaluate { source } if source.as_str() == INTERNAL_CONTEXT_DRAIN_SOURCE => {
-            "the parent's internal context-event drain (not a driver command)"
+        WorkerRequest::PollContextEvents => {
+            "the parent's internal context-event wake (not a driver command)"
         }
         _ => request_diagnostic_label(request),
     }
@@ -2319,6 +2322,7 @@ fn request_diagnostic_label(request: &WorkerRequest) -> &'static str {
         WorkerRequest::Evaluate { .. } => "evaluate",
         WorkerRequest::WebdriverScript { .. } => "webdriver_script",
         WorkerRequest::PollScript { .. } => "poll_script",
+        WorkerRequest::PollContextEvents => "poll_context_events",
         WorkerRequest::WebdriverActions { .. } => "webdriver_actions",
         WorkerRequest::WebdriverFrames { .. } => "webdriver_frames",
         WorkerRequest::Oil { .. } => "oil",
@@ -4323,6 +4327,19 @@ mod tests {
             source: "1".into()
         }));
         assert!(!native_owns_response_deadline(&WorkerRequest::Close));
+        // The internal context-event wake stays under the ordinary command wall.
+        assert!(!native_owns_response_deadline(
+            &WorkerRequest::PollContextEvents
+        ));
+        let limits = WorkerLimits::default();
+        assert_eq!(
+            request_timeout(&WorkerRequest::PollContextEvents, &limits),
+            Duration::from_millis(limits.command_wall_ms)
+        );
+        assert_eq!(
+            serde_json::to_value(WorkerRequest::PollContextEvents).unwrap(),
+            serde_json::json!({ "command": "poll_context_events" })
+        );
     }
 
     #[test]
