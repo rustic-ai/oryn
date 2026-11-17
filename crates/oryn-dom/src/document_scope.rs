@@ -14,9 +14,13 @@ impl DomArena {
         for source in &self.slots {
             checkpoint()?;
             let mut slot = source.clone();
+            // As in `Clone`: copy only a record that names this arena.
             if let Some(record) = slot.node.as_mut()
-                && let Some(parser) = record.script_parser_document.as_mut()
-                && parser.arena == self.id
+                && record
+                    .script_parser_document
+                    .as_ref()
+                    .is_some_and(|parser| parser.arena == self.id)
+                && let Some(parser) = Arc::make_mut(record).script_parser_document.as_mut()
             {
                 parser.arena = id;
             }
@@ -261,34 +265,56 @@ impl DomArena {
                     generation: slot.generation,
                 };
                 if retained.contains(&id) {
-                    let mut node = slot.node.clone().expect("retained live slot");
-                    node.parent = node.parent.filter(|id| retained.contains(id));
-                    node.owner_document = node.owner_document.filter(|id| documents.contains(id));
-                    let mut children = Vec::new();
-                    for &id in &node.children {
+                    let source = slot.node.as_ref().expect("retained live slot");
+                    // Scoping edits only a record with an edge that leaves the
+                    // selected documents. Every other record is shared with
+                    // the source arena instead of being copied.
+                    let mut scoped = source.parent.is_some_and(|id| !retained.contains(&id))
+                        || source
+                            .owner_document
+                            .is_some_and(|id| !documents.contains(&id))
+                        || source
+                            .associated_inert_document
+                            .is_some_and(|id| !documents.contains(&id))
+                        || source
+                            .template_content
+                            .is_some_and(|id| !retained.contains(&id))
+                        || source
+                            .template_host
+                            .is_some_and(|id| !retained.contains(&id))
+                        || matches!(
+                            &source.kind,
+                            NodeKind::Attribute { owner: Some(owner), .. }
+                                if !retained.contains(owner)
+                        );
+                    for child in &source.children {
                         checkpoint()?;
-                        if retained.contains(&id) {
-                            children.push(id);
-                        }
+                        scoped |= !retained.contains(child);
                     }
-                    node.children = children;
-                    let mut sheets = Vec::new();
-                    for &id in &node.adopted_stylesheets {
+                    for sheet in &source.adopted_stylesheets {
                         checkpoint()?;
-                        if retained.contains(&id) {
-                            sheets.push(id);
+                        scoped |= !retained.contains(sheet);
+                    }
+                    let node = if scoped {
+                        let mut node = Node::clone(source);
+                        node.parent = node.parent.filter(|id| retained.contains(id));
+                        node.owner_document =
+                            node.owner_document.filter(|id| documents.contains(id));
+                        node.children.retain(|id| retained.contains(id));
+                        node.adopted_stylesheets.retain(|id| retained.contains(id));
+                        node.associated_inert_document = node
+                            .associated_inert_document
+                            .filter(|id| documents.contains(id));
+                        node.template_content =
+                            node.template_content.filter(|id| retained.contains(id));
+                        node.template_host = node.template_host.filter(|id| retained.contains(id));
+                        if let NodeKind::Attribute { owner, .. } = &mut node.kind {
+                            *owner = owner.filter(|id| retained.contains(id));
                         }
-                    }
-                    node.adopted_stylesheets = sheets;
-                    node.associated_inert_document = node
-                        .associated_inert_document
-                        .filter(|id| documents.contains(id));
-                    node.template_content =
-                        node.template_content.filter(|id| retained.contains(id));
-                    node.template_host = node.template_host.filter(|id| retained.contains(id));
-                    if let NodeKind::Attribute { owner, .. } = &mut node.kind {
-                        *owner = owner.filter(|id| retained.contains(id));
-                    }
+                        Arc::new(node)
+                    } else {
+                        Arc::clone(source)
+                    };
                     Ok(Slot {
                         generation: slot.generation,
                         node: Some(node),

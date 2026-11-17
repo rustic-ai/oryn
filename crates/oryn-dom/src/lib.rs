@@ -475,7 +475,12 @@ struct Slot {
     generation: u32,
     // Scoped snapshots preserve slot identity even when a node is omitted.
     // Do not reserve a full Node payload for every tombstone or spare slot.
-    node: Option<Box<Node>>,
+    //
+    // The record is shared copy-on-write between an arena and its snapshots:
+    // cloning a slot shares it, and the first mutable access through a shared
+    // handle (`DomArena::get_mut`) copies it. A snapshot therefore still
+    // evolves independently, but no longer duplicates every unchanged record.
+    node: Option<Arc<Node>>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -593,9 +598,14 @@ impl Clone for DomArena {
         let id = ArenaId::fresh();
         let mut slots = self.slots.clone();
         for slot in &mut slots {
+            // Only a record that names this arena is copied; all others stay
+            // shared with the source until either side mutates them.
             if let Some(record) = slot.node.as_mut()
-                && let Some(parser) = record.script_parser_document.as_mut()
-                && parser.arena == self.id
+                && record
+                    .script_parser_document
+                    .as_ref()
+                    .is_some_and(|parser| parser.arena == self.id)
+                && let Some(parser) = Arc::make_mut(record).script_parser_document.as_mut()
             {
                 parser.arena = id;
             }
@@ -809,7 +819,7 @@ impl DomArena {
         if slot.node.is_some() {
             return Err(DomError::StaleNode(id));
         }
-        slot.node = Some(Box::new(new_node(kind)));
+        slot.node = Some(Arc::new(new_node(kind)));
         self.initialize_node_document(id);
         if let NodeKind::Attribute {
             owner: Some(owner),
@@ -831,7 +841,7 @@ impl DomArena {
             } => Some((*owner, data.key())),
             _ => None,
         };
-        let node = Box::new(new_node(kind));
+        let node = Arc::new(new_node(kind));
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
@@ -916,8 +926,9 @@ impl DomArena {
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> Result<&mut Node, DomError> {
+        // A record still shared with a snapshot is copied here, once.
         self.slot_mut(id)
-            .and_then(|slot| slot.node.as_deref_mut())
+            .and_then(|slot| slot.node.as_mut().map(Arc::make_mut))
             .ok_or(DomError::StaleNode(id))
     }
 
@@ -1042,7 +1053,7 @@ impl DomArena {
                 self.attribute_nodes.remove(&key);
             }
         }
-        Ok(*node)
+        Ok(Arc::unwrap_or_clone(node))
     }
 
     pub fn existing_attribute_node(&self, element: NodeId, name: &str) -> Option<NodeId> {

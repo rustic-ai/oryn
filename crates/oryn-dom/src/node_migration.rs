@@ -337,7 +337,10 @@ impl DomRuntime {
                 .arena
                 .slot_mut(*old)
                 .expect("validated migration slot");
-            let mut record = slot.node.take().expect("validated migration record");
+            let mut owned = slot.node.take().expect("validated migration record");
+            // The moved record is edited below; one still shared with a
+            // snapshot is copied first and the snapshot keeps the original.
+            let record = Arc::make_mut(&mut owned);
             if let Some(generation) = slot.generation.checked_add(1) {
                 slot.generation = generation;
                 source.arena.free.push(old.slot);
@@ -416,15 +419,35 @@ impl DomRuntime {
                     }
                 }
             }
-            destination.arena.slots[new.slot as usize].node = Some(record);
+            destination.arena.slots[new.slot as usize].node = Some(owned);
         }
         // References owned by nodes that stay in the source also need their
         // complete ordering preserved. Never leave stale source IDs in the
         // native reachability graph after moving their targets.
         for (index, slot) in source.arena.slots.iter_mut().enumerate() {
-            let Some(record) = slot.node.as_mut() else {
+            let Some(shared) = slot.node.as_mut() else {
                 continue;
             };
+            // Records may be shared with snapshots. Take a mutable (copying)
+            // handle only for a record this pass edits: one whose template
+            // content or accessibility references name a moved node.
+            if !(shared
+                .template_content
+                .is_some_and(|old| nodes.contains_key(&old))
+                || [
+                    &shared.default_accessibility_references,
+                    &shared.explicit_accessibility_references,
+                ]
+                .into_iter()
+                .any(|references| {
+                    references
+                        .values()
+                        .any(|ids| ids.iter().any(|id| nodes.contains_key(id)))
+                }))
+            {
+                continue;
+            }
+            let record = Arc::make_mut(shared);
             let owner = NodeRef {
                 arena: plan.source_arena,
                 node: NodeId {

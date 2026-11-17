@@ -1363,6 +1363,11 @@ mod raw_v8 {
                 Some(&HOST_NETWORK_STARTS)
             } else if matches!(&request, PlatformHostRequest::HttpRead { .. }) {
                 Some(&HOST_NETWORK_READS)
+            } else if matches!(&request, PlatformHostRequest::HttpAbort { .. }) {
+                // A collection can release many response bodies at once. Their
+                // aborts queue like starts and reads instead of taking every
+                // context-IPC slot of the worker in one burst.
+                Some(&HOST_NETWORK_ABORTS)
             } else {
                 None
             };
@@ -1653,14 +1658,23 @@ mod raw_v8 {
     /// order, so page fan-out never exhausts the slots that navigation
     /// milestones, event polls and cleanup acknowledgements need. Starts and
     /// reads are bounded separately: idle body reads cannot hold back starts.
+    /// Stream aborts are short, but a garbage collection can release dozens of
+    /// unread response bodies in one checkpoint; unbounded, that burst alone
+    /// fills the table (and the parent's unacknowledged-response table, which
+    /// closes the channel). They get a small cohort of their own, so starts,
+    /// reads and aborts together stay below the 32 slots.
     #[cfg(unix)]
     const HOST_NETWORK_START_LIMIT: usize = 12;
     #[cfg(unix)]
     const HOST_NETWORK_READ_LIMIT: usize = 12;
     #[cfg(unix)]
+    const HOST_NETWORK_ABORT_LIMIT: usize = 2;
+    #[cfg(unix)]
     static HOST_NETWORK_STARTS: HostNetworkGate = HostNetworkGate::new(HOST_NETWORK_START_LIMIT);
     #[cfg(unix)]
     static HOST_NETWORK_READS: HostNetworkGate = HostNetworkGate::new(HOST_NETWORK_READ_LIMIT);
+    #[cfg(unix)]
+    static HOST_NETWORK_ABORTS: HostNetworkGate = HostNetworkGate::new(HOST_NETWORK_ABORT_LIMIT);
 
     #[cfg(unix)]
     struct HostNetworkGateState {
