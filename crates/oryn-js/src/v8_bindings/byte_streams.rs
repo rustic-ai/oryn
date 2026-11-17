@@ -851,7 +851,7 @@ fn request_host_read(state: &V8BindingState, stream: u64) -> Result<(), V8Bindin
             state,
             PlatformHostRequest::HttpRead {
                 stream_id: host,
-                max_bytes: 64 * 1024,
+                max_bytes: readable_streams::HOST_BODY_READ_BYTES,
             },
             PendingPlatformOperation::BodyRead {
                 stream_object_id: stream,

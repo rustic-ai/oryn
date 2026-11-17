@@ -245,6 +245,7 @@ impl PageState {
         };
         #[cfg(test)]
         semantic_sync_faults::check(semantic_sync_faults::Stage::Snapshot)?;
+        let snapshot_stage = crate::native_timing::stage("page.semantic_sync.snapshot");
         let document = executable.semantic_snapshot().map_err(|error| {
             if crate::page_terminal_control::retired(Some(&self.page_task_terminal_control)) {
                 RuntimeError::PageTaskYield
@@ -268,7 +269,13 @@ impl PageState {
             error => RuntimeError::Semantic(error.to_string()),
         };
         check().map_err(map_error)?;
+        drop(snapshot_stage);
         let batch = executable.semantic_mutations();
+        crate::native_timing::count("page.semantic_sync.mutations", batch.mutations.len() as u64);
+        if batch.truncated {
+            crate::native_timing::count("page.semantic_sync.full_resets", 1);
+        }
+        let project_stage = crate::native_timing::stage("page.semantic_sync.project");
         let graph_source = &self.semantic_graph;
         let generation = self.document_generation;
         let mut graph = self
@@ -300,9 +307,11 @@ impl PageState {
                     }
                 }
             })?;
+        drop(project_stage);
         let executable = self.executable.as_ref().unwrap();
         #[cfg(test)]
         semantic_sync_faults::check(semantic_sync_faults::Stage::Controls)?;
+        let _controls_stage = crate::native_timing::stage("page.semantic_sync.controls");
         executable
             .populate_semantic_control_state(&mut graph)
             .map_err(|error| {

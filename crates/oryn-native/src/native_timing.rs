@@ -903,9 +903,15 @@ pub(crate) fn worker_identity(
         "worker_kernel_birth":worker_pid.and_then(birth),"role":role})
 }
 
-const MAX_OPERATIONS: usize = 64;
+// Stage and counter names of one scope. The busiest recorded turns already
+// used 59 of the former 64 rows; a name past the bound is dropped and marks
+// the whole table incomplete.
+const MAX_OPERATIONS: usize = 96;
 const MAX_STAGE_DEPTH: usize = 64;
 const MAX_OPERATION_NAME: usize = 64;
+/// Pacing of `long_scope_progress`: no snapshot before a scope has run this
+/// long, and at most one per this interval afterwards.
+const PROGRESS_INTERVAL_NS: u64 = 2_000_000_000;
 
 #[derive(Default)]
 struct Operation {
@@ -934,6 +940,7 @@ struct Operations {
     nesting_errors: u64,
     unclosed_stages: u64,
     saturated: bool,
+    next_progress_ns: u64,
 }
 
 fn add_timing(total: &mut u64, value: u64, saturated: &mut bool) {
@@ -959,7 +966,42 @@ impl Operations {
             nesting_errors: 0,
             unclosed_stages: 0,
             saturated: false,
+            next_progress_ns: PROGRESS_INTERVAL_NS,
         }
+    }
+
+    /// The stage table as it stands while the scope is still open. A scope
+    /// that is killed before it returns never reaches `summary`, so its rows
+    /// are otherwise lost. Rows hold completed stages only; the stages still
+    /// open are listed with the time they have been open. Nothing is closed.
+    fn progress(&mut self, now: u64) -> Option<Value> {
+        if now < self.next_progress_ns {
+            return None;
+        }
+        self.next_progress_ns = now.saturating_add(PROGRESS_INTERVAL_NS);
+        let rows: Vec<Value> = self
+            .rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name":row.name,"calls":row.calls,"inclusive_ns":row.inclusive_ns,
+                    "exclusive_ns":row.exclusive_ns,"count":row.count,
+                })
+            })
+            .collect();
+        let open: Vec<Value> = self
+            .stack
+            .iter()
+            .map(|frame| {
+                json!({
+                    "name":self.rows[frame.operation].name,
+                    "open_ns":now.saturating_sub(frame.started_ns),
+                    "children_ns":frame.children_ns,
+                })
+            })
+            .collect();
+        Some(json!({"version":1,"scope":self.scope,"scope_elapsed_ns":now,
+            "partial":true,"complete":false,"operations":rows,"open_stages":open}))
     }
 
     fn now(&mut self) -> u64 {
@@ -1135,6 +1177,28 @@ impl Drop for Stage {
                 operations.end(token, now);
             }
         });
+    }
+}
+
+/// Publish the open scope's partial stage table once it has run for a long
+/// time (see `PROGRESS_INTERVAL_NS`). A turn that the wall limit kills never
+/// emits its aggregate; this is the only attribution such a turn leaves.
+/// One clock read when nothing is due; no effect outside an enabled scope.
+pub fn long_scope_progress() {
+    if !enabled() {
+        return;
+    }
+    let snapshot = OPERATIONS
+        .try_with(|cell| {
+            let mut current = cell.try_borrow_mut().ok()?;
+            let operations = current.as_mut()?;
+            let now = operations.now();
+            operations.progress(now)
+        })
+        .ok()
+        .flatten();
+    if let Some(identity) = snapshot {
+        point("native_scope_progress", identity);
     }
 }
 
@@ -1849,6 +1913,33 @@ mod tests {
         assert_eq!(operation(&summary, "decode")["exclusive_ns"], 15);
         assert_eq!(operation(&summary, "bytes")["count"], 40);
         assert_eq!(operation(&summary, "bytes")["calls"], 0);
+    }
+
+    #[test]
+    fn open_scope_progress_is_paced_and_reports_closed_and_open_stages() {
+        let mut operations = Operations::new(9);
+        let outer = operations.begin("outer", 0).unwrap();
+        let inner = operations.begin("inner", 10).unwrap();
+        operations.end(inner, 40);
+        assert!(operations.progress(PROGRESS_INTERVAL_NS - 1).is_none());
+        let first = operations.progress(PROGRESS_INTERVAL_NS).unwrap();
+        assert_eq!(first["partial"], true);
+        assert_eq!(operation(&first, "inner")["inclusive_ns"], 30);
+        assert_eq!(operation(&first, "outer")["calls"], 1);
+        assert_eq!(operation(&first, "outer")["inclusive_ns"], 0);
+        assert_eq!(first["open_stages"][0]["name"], "outer");
+        assert_eq!(first["open_stages"][0]["open_ns"], PROGRESS_INTERVAL_NS);
+        assert_eq!(first["open_stages"][0]["children_ns"], 30);
+        assert!(operations.progress(PROGRESS_INTERVAL_NS + 1).is_none());
+        assert!(operations.progress(2 * PROGRESS_INTERVAL_NS).is_some());
+        // A snapshot closes nothing: the scope still completes exactly.
+        operations.end(outer, 2 * PROGRESS_INTERVAL_NS + 5);
+        let summary = operations.summary(2 * PROGRESS_INTERVAL_NS + 5);
+        assert_eq!(summary["complete"], true);
+        assert_eq!(
+            operation(&summary, "outer")["inclusive_ns"],
+            2 * PROGRESS_INTERVAL_NS + 5
+        );
     }
 
     #[test]

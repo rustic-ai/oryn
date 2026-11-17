@@ -4,7 +4,7 @@ impl Node {
     pub fn accessibility_attribute(&self, name: &str) -> Option<&String> {
         self.attributes
             .get_null(name)
-            .or_else(|| self.default_accessibility.get(name))
+            .or_else(|| self.accessibility.default.get(name))
             .or_else(|| {
                 if name == "role" {
                     self.submit_behavior.as_ref().map(|behavior| &behavior.role)
@@ -14,14 +14,14 @@ impl Node {
             })
     }
     pub fn default_accessibility_attribute(&self, name: &str) -> Option<&String> {
-        self.default_accessibility.get(name)
+        self.accessibility.default.get(name)
     }
     pub fn accessibility_attributes(&self) -> std::borrow::Cow<'_, AttributeList> {
-        if self.default_accessibility.is_empty() && self.submit_behavior.is_none() {
+        if self.accessibility.default.is_empty() && self.submit_behavior.is_none() {
             return std::borrow::Cow::Borrowed(&self.attributes);
         }
         let mut attributes = self.attributes.clone();
-        for (name, value) in &self.default_accessibility {
+        for (name, value) in &self.accessibility.default {
             if !attributes.contains_null(name) {
                 attributes.insert(Arc::new(ContentAttribute {
                     namespace: None,
@@ -53,7 +53,18 @@ impl DomRuntime {
         name: &str,
         value: Option<String>,
     ) -> Result<(), DomError> {
-        let values = &mut self.arena.get_mut(node)?.default_accessibility;
+        if value.is_none()
+            && !self
+                .arena
+                .get(node)?
+                .accessibility
+                .default
+                .contains_key(name)
+        {
+            // Nothing to remove; do not copy or allocate state for the node.
+            return Ok(());
+        }
+        let values = &mut self.arena.get_mut(node)?.accessibility.default;
         let changed = match value {
             Some(value) => {
                 if values.get(name) == Some(&value) {
@@ -66,9 +77,8 @@ impl DomRuntime {
             None => values.remove(name).is_some(),
         };
         if changed {
-            let record = self.arena.get_mut(node)?;
-            record.accessibility_reference_revision =
-                record.accessibility_reference_revision.wrapping_add(1);
+            let state: &mut NodeAccessibility = &mut self.arena.get_mut(node)?.accessibility;
+            state.reference_revision = state.reference_revision.wrapping_add(1);
             self.mutations.push(Mutation::FormState { node });
         }
         Ok(())
@@ -118,15 +128,17 @@ mod tests {
 
 impl Node {
     pub fn accessibility_reference_revision(&self) -> u64 {
-        self.accessibility_reference_revision
+        self.accessibility.reference_revision
     }
     pub fn default_accessibility_references(&self, name: &str) -> Option<&[NodeId]> {
-        self.default_accessibility_references
+        self.accessibility
+            .default_references
             .get(name)
             .map(Vec::as_slice)
     }
     pub fn explicit_accessibility_references(&self, name: &str) -> Option<&[NodeId]> {
-        self.explicit_accessibility_references
+        self.accessibility
+            .explicit_references
             .get(name)
             .map(Vec::as_slice)
     }
@@ -394,13 +406,12 @@ impl DomRuntime {
                     self.remove_attribute(node, name)?;
                 }
             }
-            let record = self.arena.get_mut(node)?;
-            record.accessibility_reference_revision =
-                record.accessibility_reference_revision.wrapping_add(1);
+            let state: &mut NodeAccessibility = &mut self.arena.get_mut(node)?.accessibility;
+            state.reference_revision = state.reference_revision.wrapping_add(1);
             let map = if internals {
-                &mut record.default_accessibility_references
+                &mut state.default_references
             } else {
-                &mut record.explicit_accessibility_references
+                &mut state.explicit_references
             };
             let previous = if let Some(targets) = targets {
                 self.internal_targets.extend(targets.iter().copied());
@@ -428,11 +439,18 @@ impl DomRuntime {
         node: NodeId,
         name: &str,
     ) -> Result<(), DomError> {
-        let record = self.arena.get_mut(node)?;
-        let previous = record.explicit_accessibility_references.remove(name);
+        // A node without stored accessibility state has nothing to clear.
+        let previous = match self.arena.get_mut(node)?.accessibility.allocated_mut() {
+            Some(state) => {
+                let previous = state.explicit_references.remove(name);
+                if previous.is_some() {
+                    state.reference_revision = state.reference_revision.wrapping_add(1);
+                }
+                previous
+            }
+            None => None,
+        };
         if previous.is_some() {
-            record.accessibility_reference_revision =
-                record.accessibility_reference_revision.wrapping_add(1);
             self.mutations.push(Mutation::FormState { node });
         }
         for target in previous.into_iter().flatten() {
@@ -629,7 +647,7 @@ impl Node {
         }
         // Iteration rather than an unchecked tree key comparison also checks
         // arbitrarily long default attribute names.
-        for (key, value) in &self.default_accessibility {
+        for (key, value) in &self.accessibility.default {
             check()?;
             let mut equal = key.len() == name.len();
             if equal {
@@ -663,14 +681,15 @@ mod effective_attribute_checkpoint_tests {
         let mut dom = DomRuntime::new();
         let id = dom.create_element("button");
         let node = dom.arena.get_mut(id).unwrap();
-        node.submit_behavior = Some(SubmitButtonBehavior::default());
+        node.submit_behavior = Some(Box::new(SubmitButtonBehavior::default()));
         assert_eq!(
             node.accessibility_attribute_with_checkpoint("role", &mut || Ok::<_, &str>(()))
                 .unwrap()
                 .map(String::as_str),
             Some("button")
         );
-        node.default_accessibility
+        node.accessibility
+            .default
             .insert("role".into(), "checkbox".into());
         assert_eq!(
             node.accessibility_attribute_with_checkpoint("role", &mut || Ok::<_, &str>(()))
@@ -802,8 +821,9 @@ mod effective_allocation_controls {
         let mut dom = DomRuntime::new();
         let id = dom.create_element("button");
         let node = dom.arena.get_mut(id).unwrap();
-        node.submit_behavior = Some(SubmitButtonBehavior::default());
-        node.default_accessibility
+        node.submit_behavior = Some(Box::new(SubmitButtonBehavior::default()));
+        node.accessibility
+            .default
             .insert("aria-label".into(), "value".repeat(1024));
         for (author, default, expected) in [
             (false, false, "button"),
@@ -811,7 +831,8 @@ mod effective_allocation_controls {
             (true, true, "switch"),
         ] {
             if default {
-                node.default_accessibility
+                node.accessibility
+                    .default
                     .insert("role".into(), "checkbox".into());
             }
             if author {

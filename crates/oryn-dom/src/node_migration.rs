@@ -366,7 +366,11 @@ impl DomRuntime {
                 .template_content
                 .and_then(|id| nodes.get(&id).copied());
             record.template_host = record.template_host.and_then(|id| nodes.get(&id).copied());
-            if let Some(assigned) = record.native_resolved_slot_nodes.as_mut() {
+            if let Some(assigned) = record
+                .rare
+                .allocated_mut()
+                .and_then(|rare| rare.native_resolved_slot_nodes.as_mut())
+            {
                 *assigned = assigned
                     .iter()
                     .filter_map(|id| nodes.get(id).copied())
@@ -384,9 +388,15 @@ impl DomRuntime {
             if let NodeKind::Attribute { owner, .. } = &mut record.kind {
                 *owner = owner.and_then(|id| nodes.get(&id).copied());
             }
+            // Remap in place without allocating state for a record that has none.
+            let mut no_accessibility = NodeAccessibility::default();
+            let accessibility = record
+                .accessibility
+                .allocated_mut()
+                .unwrap_or(&mut no_accessibility);
             for (explicit, references) in [
-                (false, &mut record.default_accessibility_references),
-                (true, &mut record.explicit_accessibility_references),
+                (false, &mut accessibility.default_references),
+                (true, &mut accessibility.explicit_references),
             ] {
                 for (name, ids) in references {
                     if ids.iter().any(|id| !nodes.contains_key(id)) {
@@ -435,8 +445,8 @@ impl DomRuntime {
                 .template_content
                 .is_some_and(|old| nodes.contains_key(&old))
                 || [
-                    &shared.default_accessibility_references,
-                    &shared.explicit_accessibility_references,
+                    &shared.accessibility.default_references,
+                    &shared.accessibility.explicit_references,
                 ]
                 .into_iter()
                 .any(|references| {
@@ -471,9 +481,15 @@ impl DomRuntime {
                 }
                 record.template_content = None;
             }
+            // Remap in place without allocating state for a record that has none.
+            let mut no_accessibility = NodeAccessibility::default();
+            let accessibility = record
+                .accessibility
+                .allocated_mut()
+                .unwrap_or(&mut no_accessibility);
             for (explicit, references) in [
-                (false, &mut record.default_accessibility_references),
-                (true, &mut record.explicit_accessibility_references),
+                (false, &mut accessibility.default_references),
+                (true, &mut accessibility.explicit_references),
             ] {
                 for (name, ids) in references {
                     if ids.iter().any(|id| nodes.contains_key(id)) {
@@ -640,7 +656,10 @@ impl DomRuntime {
         let source_slots = source.slot_elements.iter().copied().collect::<Vec<_>>();
         for slot in source_slots {
             if let Ok(record) = source.arena.get_mut(slot)
-                && let Some(assigned) = record.native_resolved_slot_nodes.as_mut()
+                && let Some(assigned) = record
+                    .rare
+                    .allocated_mut()
+                    .and_then(|rare| rare.native_resolved_slot_nodes.as_mut())
             {
                 assigned.retain(|id| !nodes.contains_key(id));
             }
@@ -1046,6 +1065,7 @@ mod tests {
                 .arena
                 .get(moved.nodes[&slot])
                 .unwrap()
+                .rare
                 .native_resolved_slot_nodes,
             Some(vec![moved.nodes[&child]])
         );
@@ -1481,14 +1501,16 @@ mod tests {
             .arena
             .get_mut(root)
             .unwrap()
-            .explicit_accessibility_references
+            .accessibility
+            .explicit_references
             .insert("aria-labelledby".into(), vec![child, outside, root]);
         source
             .borrow_mut()
             .arena
             .get_mut(outside)
             .unwrap()
-            .default_accessibility_references
+            .accessibility
+            .default_references
             .insert("aria-controls".into(), vec![outside, child, root]);
         let source_arena = source.borrow().arena.id;
         let destination_arena = destination.borrow().arena.id;
@@ -1527,7 +1549,8 @@ mod tests {
                 .arena
                 .get(outside)
                 .unwrap()
-                .default_accessibility_references["aria-controls"],
+                .accessibility
+                .default_references["aria-controls"],
             vec![outside]
         );
         assert_eq!(
@@ -1536,7 +1559,8 @@ mod tests {
                 .arena
                 .get(moved.root)
                 .unwrap()
-                .explicit_accessibility_references["aria-labelledby"],
+                .accessibility
+                .explicit_references["aria-labelledby"],
             vec![moved.nodes[&child], moved.root]
         );
         drop(prepared);

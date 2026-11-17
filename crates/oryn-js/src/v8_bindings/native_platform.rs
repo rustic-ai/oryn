@@ -2211,6 +2211,21 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
                 // The parent provider currently returns a terminal observation in
                 // its response; a zero timeout must not start that acquisition.
                 let observation = if permission != PermissionState::Granted {
+                    // A document whose Permissions Policy disables geolocation is
+                    // answered Denied above and never reaches the provider request
+                    // that reports other violations. Queue its enforce report here,
+                    // once: a denied task is retired by this observation. A user or
+                    // secure-context denial, and an opaque origin, report nothing.
+                    if permission == PermissionState::Denied
+                        && state
+                            .native_permissions_policy_snapshot()
+                            .is_ok_and(|snapshot| {
+                                url::Url::parse(&snapshot.origin).is_ok()
+                                    && !snapshot.allows("geolocation", None)
+                            })
+                    {
+                        reporting::permission_native(state, "geolocation", "enforce");
+                    }
                     Err(crate::platform_control::PositionError {
                         code: 1,
                         message: "Geolocation permission is not granted".into(),
@@ -4468,6 +4483,57 @@ mod tests {
         assert!(eval(scope, "positions.length===2&&positions[1][0]===51").is_true());
         eval(scope, "navigator.geolocation.clearWatch(watch)");
         assert!(state.native_platform.borrow().positions.is_empty());
+    }
+    #[test]
+    fn policy_disabled_geolocation_queues_one_enforce_report_and_user_denial_none() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        context.set_slot(Rc::new(crate::realm::SecureContextState(true)));
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.set_message_transport(Arc::new(Messages));
+        state.set_worker_transport(Arc::new(Messages), None, None);
+        state.set_native_platform_backend(Arc::new(TestBackend(Mutex::new((
+            PermissionState::Denied,
+            false,
+            1,
+        )))));
+        for disabled in [false, true] {
+            let headers: Vec<(String, String)> = if disabled {
+                vec![("permissions-policy".into(), "geolocation=()".into())]
+            } else {
+                Vec::new()
+            };
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: "https://a.test".into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: "https://a.test".into(),
+                        headers: headers.clone(),
+                    }],
+                })
+            }));
+            eval(
+                scope,
+                "globalThis.received=[];globalThis.observer=new ReportingObserver(batch=>received.push(...batch),{types:['permissions-policy-violation']});observer.observe();globalThis.code=0;navigator.geolocation.getCurrentPosition(()=>{code=-1},error=>{code=error.code})",
+            );
+            poll(scope, &state).unwrap();
+            assert!(eval(scope, "code===1").is_true());
+            assert!(state.native_platform.borrow().positions.is_empty());
+            // The report is a later task than the error callback's poll stage.
+            poll(scope, &state).unwrap();
+            poll(scope, &state).unwrap();
+            assert!(eval(scope,if disabled{"received.length===1&&received[0].type==='permissions-policy-violation'&&received[0].body.featureId==='geolocation'&&received[0].body.disposition==='enforce'&&received[0].body.lineNumber===0&&received[0].body.columnNumber===0&&received[0].body.sourceFile===received[0].url"}else{"received.length===0"}).is_true());
+            eval(scope, "observer.disconnect()");
+        }
     }
     #[test]
     fn clear_watch_discards_acquired_unpublished_position() {

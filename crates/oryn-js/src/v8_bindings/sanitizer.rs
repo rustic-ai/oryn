@@ -1523,7 +1523,7 @@ pub(super) fn set_html<'s>(
     let children = target_owner
         .dom
         .borrow_mut()
-        .import_fragment_children(target, &fragment, root)?;
+        .import_owned_fragment_children(target, fragment, root)?;
     for child in &children {
         custom_elements::initialize_fragment_registry_from(&target_owner, *child, &owner, node)?;
         if !options.run_scripts {
@@ -1628,7 +1628,7 @@ pub(super) fn set_legacy_html<'s>(
     let children = target_owner
         .dom
         .borrow_mut()
-        .import_fragment_children(target, &fragment, root)?;
+        .import_owned_fragment_children(target, fragment, root)?;
     let context_node = if outer { target } else { node };
     for &child in &children {
         custom_elements::initialize_fragment_registry_from(

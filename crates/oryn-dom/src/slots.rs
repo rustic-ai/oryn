@@ -227,7 +227,7 @@ impl DomRuntime {
                 .slot_assignment_snapshots
                 .get(&slot)
                 .map_or(!assigned.is_empty(), |previous| previous != &assigned);
-            self.arena.get_mut(slot)?.native_resolved_slot_nodes = Some(assigned.clone());
+            self.arena.get_mut(slot)?.rare.native_resolved_slot_nodes = Some(assigned.clone());
             self.slot_assignment_snapshots.insert(slot, assigned);
             if changed {
                 // This is native projection state, not an authored attribute or

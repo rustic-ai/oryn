@@ -2050,7 +2050,7 @@ impl OrynTreeSink {
         if let Ok(source) = dom.arena().child_text_dom_string(*node, 8 * 1024 * 1024)
             && let Ok(record) = dom.arena_mut().get_mut(*node)
         {
-            record.script_trusted_text = source;
+            record.rare.script_trusted_text = source;
         }
         self.events.borrow_mut().push(ParserEvent::ScriptReady {
             node: *node,
@@ -2829,7 +2829,8 @@ impl TreeSink for OrynTreeSink {
             record.custom_element_registry = document_registry;
             record.declarative_shadow_root = true;
             record.shadow_serializable = attribute("shadowrootserializable").is_some();
-            record.shadow_adopted_stylesheet_specifiers = attribute("shadowrootadoptedstylesheets");
+            record.rare.shadow_adopted_stylesheet_specifiers =
+                attribute("shadowrootadoptedstylesheets");
             if attribute("shadowrootcustomelementregistry").is_some() {
                 record.custom_element_registry = Some(None);
                 record.custom_element_registry_keep_null = true;
@@ -2837,7 +2838,7 @@ impl TreeSink for OrynTreeSink {
             record.delegates_focus = attribute("shadowrootdelegatesfocus").is_some();
             record.manual_slot_assignment = attribute("shadowrootslotassignment")
                 .is_some_and(|value| value.eq_ignore_ascii_case("manual"));
-            record.shadow_reference_target = attribute("shadowrootreferencetarget");
+            record.rare.shadow_reference_target = attribute("shadowrootreferencetarget");
         }
         dom.append_child(host, root)
             .expect("declarative host is live");
@@ -3619,7 +3620,7 @@ mod parser_script_document_tests {
             .unwrap();
         let script = dom.find_by_id("s").unwrap();
         assert_eq!(
-            dom.arena().get(script).unwrap().script_trusted_text,
+            dom.arena().get(script).unwrap().rare.script_trusted_text,
             "original"
         );
         let clone = dom.clone_node(script, true).unwrap();
@@ -3627,6 +3628,7 @@ mod parser_script_document_tests {
             dom.arena()
                 .get(clone)
                 .unwrap()
+                .rare
                 .script_trusted_text
                 .is_empty()
         );
@@ -3637,7 +3639,7 @@ mod parser_script_document_tests {
         dom.set_text_content(script, "changed").unwrap();
         assert!(!dom.reject_moved_parser_script(script).unwrap());
         assert_eq!(
-            dom.arena().get(script).unwrap().script_trusted_text,
+            dom.arena().get(script).unwrap().rare.script_trusted_text,
             "original",
             "preparation does not bless post-parser mutation"
         );

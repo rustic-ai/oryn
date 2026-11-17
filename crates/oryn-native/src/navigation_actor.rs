@@ -3210,20 +3210,38 @@ impl PageState {
         &mut self,
         mut settlement: NavigationSettlement,
     ) -> Option<PendingNavigationReply> {
+        // The final acknowledgement can arrive after the committed document
+        // loaded and its own load listener replaced the stream with
+        // document.open. That navigation completed; only its stream epoch is
+        // foreign. Every other identity change still cancels.
+        let identity_changed = settlement.identity
+            != self
+                .executable
+                .as_ref()
+                .and_then(|page| page.form_history_root_identity())
+            && !self
+                .executable
+                .as_ref()
+                .is_some_and(|page| page.root_stream_replaced_after_load(settlement.identity));
+        // Window.stop from the committed document's own load listener advances
+        // the load epoch after that document became complete. As in
+        // `poll_navigation_reply`, that navigation is settled, not cancelled.
+        // Window.stop while the document is still loading keeps cancelling.
+        let stopped = settlement.load_epoch
+            != self
+                .executable
+                .as_ref()
+                .and_then(|page| page.native_navigation_load_epoch())
+            && !self
+                .executable
+                .as_ref()
+                .is_some_and(|page| page.document_load_stopped_after_complete());
         if settlement
             .result
             .as_ref()
             .is_ok_and(|result| result.document_generation != self.document_generation)
-            || settlement.identity
-                != self
-                    .executable
-                    .as_ref()
-                    .and_then(|page| page.form_history_root_identity())
-            || settlement.load_epoch
-                != self
-                    .executable
-                    .as_ref()
-                    .and_then(|page| page.native_navigation_load_epoch())
+            || identity_changed
+            || stopped
         {
             settlement.result = Err(RuntimeError::NavigationCancelled);
         }

@@ -257,6 +257,20 @@ impl RustExecutableDocument {
             if !loading {
                 return false;
             }
+            // HTML: an iframe delays its node document's load only until the
+            // content document is ready for post-load tasks. document.open()
+            // does not reset that. A child that released its own load barrier
+            // once and now only has an unclosed author stream (no queued load
+            // task) no longer holds its ancestors; a closed replacement stream
+            // with a queued load keeps the barrier as before.
+            if !self.pending_document_loads.contains_key(child)
+                && self
+                    .frame_realms
+                    .get(child)
+                    .is_some_and(|owner| owner.post_load_ready)
+            {
+                return false;
+            }
             let mut ancestor = *child;
             let mut visited = std::collections::BTreeSet::new();
             while visited.insert(ancestor) {
@@ -344,6 +358,7 @@ impl RustExecutableDocument {
                         continue;
                     }
                     if !self.document_publication_live(realm, &pending) {
+                        self.note_frame_load_stream_replacement(realm, &pending);
                         self.remove_document_publication(realm, &pending);
                         progressed = true;
                         continue;
@@ -419,6 +434,37 @@ impl RustExecutableDocument {
             }
         }
     }
+    /// HTML document.open(): "if document's iframe load in progress flag is
+    /// set, set document's mute iframe load flag". Stage 6 is the dispatch of
+    /// the container element's load event for this document. When the same
+    /// document's stream was replaced while that dispatch was in progress, the
+    /// container gets no load event for the replacement stream; otherwise a
+    /// container load listener that rewrites the frame with
+    /// document.write()/close() is called again for every rewrite.
+    fn note_frame_load_stream_replacement(
+        &mut self,
+        realm: RealmId,
+        pending: &PendingDocumentPublication,
+    ) {
+        if pending.stage.get() != 6
+            || !self.agent.host.realm_execution_live(realm)
+            || self
+                .agent
+                .host
+                .realm_descriptor(realm)
+                .is_none_or(|current| current.document_generation != pending.generation)
+            || self
+                .agent
+                .host
+                .document_stream_epoch(realm)
+                .is_none_or(|stream| stream == pending.stream)
+        {
+            return;
+        }
+        if let Some(owner) = self.frame_realms.get_mut(&realm) {
+            owner.load_muted = true;
+        }
+    }
     fn resume_document_publication(
         &mut self,
         realm: RealmId,
@@ -426,6 +472,7 @@ impl RustExecutableDocument {
     ) -> Result<bool, HostError> {
         loop {
             if !self.document_publication_live(realm, pending) {
+                self.note_frame_load_stream_replacement(realm, pending);
                 return Ok(true);
             }
             self.agent.host.activate_realm(realm)?;
@@ -466,12 +513,23 @@ impl RustExecutableDocument {
                     if self.document_load_barrier(realm) {
                         return Ok(false);
                     }
+                    // Nothing delays this document's load any more: it is
+                    // "ready for post-load tasks" from here on, also across
+                    // later document.open() streams of the same document.
+                    if let Some(owner) = self.frame_realms.get_mut(&realm) {
+                        owner.post_load_ready = true;
+                    }
                     pending.stage.set(3);
                 }
                 5 => {
                     let Some(owner) = self.frame_realms.get(&realm).cloned() else {
                         return Ok(true);
                     };
+                    // HTML iframe load event steps: a document whose mute
+                    // iframe load flag is set fires no load at its container.
+                    if owner.load_muted {
+                        return Ok(true);
+                    }
                     // A parent load callback can submit into a newly created
                     // frame while this publication is being drained. Let the
                     // accepted navigation reach the frame owner and settle its
@@ -536,6 +594,9 @@ impl RustExecutableDocument {
                         return Ok(false);
                     }
                     pending.receipt.set(None);
+                    // The container's load listeners have all run. One of
+                    // them may have replaced this document's stream.
+                    self.note_frame_load_stream_replacement(realm, pending);
                     return Ok(true);
                 }
                 _ => unreachable!(),

@@ -6,6 +6,16 @@ struct StylesheetSourceTree {
     imports: Vec<StylesheetSourceEdge>,
 }
 impl StylesheetSourceTree {
+    /// True when an `@import` anywhere below this sheet failed to load. A
+    /// refused (`supports()`) or cyclic occurrence is not a load failure.
+    /// Recursion is bounded by the import depth limit applied while walking.
+    fn has_failed_import(&self) -> bool {
+        self.imports.iter().any(|edge| match &edge.response {
+            StylesheetSourceOutcome::Failed { .. } => true,
+            StylesheetSourceOutcome::Loaded(child) => child.has_failed_import(),
+            StylesheetSourceOutcome::Refused | StylesheetSourceOutcome::Cycle => false,
+        })
+    }
     fn cancel_proofs(&self) {
         if let Some(guard) = &self.response.guard {
             guard.cancel();

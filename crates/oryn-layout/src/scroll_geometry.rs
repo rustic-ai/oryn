@@ -30,6 +30,16 @@ fn union(a: CssRect, b: CssRect) -> CssRect {
         height: a.bottom().max(b.bottom()) - y,
     }
 }
+/// Whether a finite overflow rectangle has an edge outside the native scroll
+/// domain, which is exactly when `clip_scroll_rect` moves an edge. Comparing the
+/// clamped rectangle with the original does not answer this: the clamp rebuilds
+/// width and height from the edges, and `(x + width) - x` is not always `width`
+/// in f64, so an in-domain rectangle with fractional edges compared unequal.
+fn exceeds_scroll_domain(rect: CssRect) -> bool {
+    let limit = oryn_common::layout_domain::MAX_SCROLL_COORDINATE;
+    finite(rect)
+        && (rect.x < -limit || rect.y < -limit || rect.right() > limit || rect.bottom() > limit)
+}
 type Point = [f64; 4];
 fn corners(rect: CssRect) -> [Point; 5] {
     [
@@ -315,8 +325,8 @@ pub(super) fn collect(
                 vertices.extend(points);
             }
         }
-        if let Some(clipped) = oryn_common::layout_domain::clip_scroll_rect(bounds)
-            && clipped != bounds
+        if exceeds_scroll_domain(bounds)
+            && let Some(clipped) = oryn_common::layout_domain::clip_scroll_rect(bounds)
         {
             diagnostics.push(format!(
                 "node {id}: padded scroll overflow saturated to native coordinate domain"
@@ -455,6 +465,53 @@ mod tests {
                 height: 200.
             }
         );
+    }
+    #[test]
+    fn in_domain_fractional_overflow_is_not_reported_as_saturated() {
+        use oryn_common::layout_domain::{MAX_SCROLL_COORDINATE, clip_scroll_rect};
+        // Rebuilding the width from the edges changes its last bit, so equality
+        // with the clamped rectangle cannot stand for "an edge was clamped".
+        let fractional = CssRect {
+            x: 0.1,
+            y: 0.,
+            width: 0.2,
+            height: 10.,
+        };
+        assert_ne!(clip_scroll_rect(fractional), Some(fractional));
+        assert!(!exceeds_scroll_domain(fractional));
+        assert!(!exceeds_scroll_domain(
+            oryn_common::layout_domain::SCROLL_DOMAIN
+        ));
+        for outside in [
+            CssRect {
+                x: -MAX_SCROLL_COORDINATE - 1.,
+                ..fractional
+            },
+            CssRect {
+                y: -MAX_SCROLL_COORDINATE - 1.,
+                ..fractional
+            },
+            CssRect {
+                width: 2. * MAX_SCROLL_COORDINATE,
+                ..fractional
+            },
+            CssRect {
+                height: 2. * MAX_SCROLL_COORDINATE,
+                ..fractional
+            },
+            CssRect {
+                x: MAX_SCROLL_COORDINATE + 1.,
+                ..fractional
+            },
+        ] {
+            assert!(exceeds_scroll_domain(outside));
+            let clipped = clip_scroll_rect(outside).unwrap();
+            assert!(!exceeds_scroll_domain(clipped));
+        }
+        assert!(!exceeds_scroll_domain(CssRect {
+            x: f64::NAN,
+            ..fractional
+        }));
     }
     #[test]
     fn overflow_union_ignores_nonfinite_projection() {

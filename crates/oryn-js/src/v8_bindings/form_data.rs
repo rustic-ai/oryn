@@ -313,7 +313,8 @@ fn construct_entry_list(
                 .arena()
                 .get(control)?
                 .submit_behavior
-                .clone();
+                .as_deref()
+                .cloned();
             if let Some(behavior) = behavior {
                 let eligible = {
                     let dom = state.dom.borrow();

@@ -921,6 +921,7 @@ mod tests {
                     .arena()
                     .get(script)
                     .unwrap()
+                    .rare
                     .script_trusted_text,
                 "original"
             );
@@ -936,6 +937,7 @@ mod tests {
                     .arena()
                     .get(script)
                     .unwrap()
+                    .rare
                     .script_trusted_text,
                 "original",
                 "parser completion must not bless later author mutation"

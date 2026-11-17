@@ -12,6 +12,34 @@ struct RetainedFontRequests {
     _snapshot: Option<oryn_layout::cssom::native_import_graph::NativeFontDemandSnapshot>,
     _allocation: Arc<dyn Send + Sync>,
 }
+/// The identity `ParserFetchContext::capture(host, dom, node)?.identity()`
+/// reports, read without building the fetch context. For a stylesheet owner
+/// the full capture seals the document source and captures the document
+/// policy with two synchronous parent requests; a caller that only compares
+/// identities uses neither result. No policy is read or cached here: every
+/// request that needs one still captures it at the time it is made.
+fn parser_document_identity(
+    host: &RawV8Host,
+    dom: &SharedDomRuntime,
+    node: NodeId,
+) -> Result<ParserDocumentIdentity, HostError> {
+    let realm = host.active_realm();
+    Ok(ParserDocumentIdentity {
+        realm,
+        stream_epoch: host
+            .document_stream_epoch(realm)
+            .ok_or_else(|| HostError::Execution("parser fetch stream is unavailable".into()))?,
+        document_generation: host
+            .realm_descriptor(realm)
+            .ok_or_else(|| HostError::Execution("parser fetch realm is unavailable".into()))?
+            .document_generation,
+        document: dom
+            .borrow()
+            .node_document(node)
+            .map_err(|error| HostError::Execution(error.to_string()))?
+            .ok_or_else(|| HostError::Execution("parser resource has no owner document".into()))?,
+    })
+}
 fn retained_font_requests(
     host: &mut RawV8Host,
     realm: RealmId,
@@ -19,7 +47,8 @@ fn retained_font_requests(
     dom: &SharedDomRuntime,
 ) -> Result<Option<RetainedFontRequests>, HostError> {
     use oryn_layout::cssom::native_import_graph::{NativeFontSource, NativeImport};
-    let identity = ParserFetchContext::capture(host, dom, batch.node)?.identity();
+    // Evaluated again for every admitted stylesheet after each DOM mutation.
+    let identity = parser_document_identity(host, dom, batch.node)?;
     if identity.realm != realm {
         return Err(HostError::CachedAuthorityExpired);
     }

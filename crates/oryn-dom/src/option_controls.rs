@@ -410,8 +410,8 @@ impl DomRuntime {
     }
 
     pub fn set_custom_validity(&mut self, node: NodeId, message: String) -> Result<(), DomError> {
-        if self.arena.get(node)?.custom_validity_message != message {
-            self.arena.get_mut(node)?.custom_validity_message = message;
+        if self.arena.get(node)?.rare.custom_validity_message != message {
+            self.arena.get_mut(node)?.rare.custom_validity_message = message;
             self.mutations.push(Mutation::FormState { node });
         }
         Ok(())
@@ -422,7 +422,7 @@ impl DomRuntime {
     }
 
     pub fn custom_validity_message(&self, node: NodeId) -> Result<&str, DomError> {
-        Ok(&self.arena.get(node)?.custom_validity_message)
+        Ok(&self.arena.get(node)?.rare.custom_validity_message)
     }
 
     /// Run the selectedness-setting algorithm only at its specified triggers;

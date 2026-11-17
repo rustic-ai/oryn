@@ -350,9 +350,15 @@ fn entries(state: &V8BindingState) -> BTreeMap<u64, Entry> {
                 readable_id,
                 readable_controller_id,
                 writable_id,
-            } => entry
-                .links
-                .extend([*readable_id, *readable_controller_id, *writable_id]),
+                readable_size,
+            } => {
+                entry
+                    .links
+                    .extend([*readable_id, *readable_controller_id, *writable_id]);
+                if let Some(size) = readable_size {
+                    entry.value(size);
+                }
+            }
             PlatformObjectRecord::TransformStream {
                 readable_id,
                 writable_id,

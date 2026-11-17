@@ -2639,7 +2639,10 @@ impl ContextTransport for IpcContextTransport {
             ContextServiceResponse::ResourceLoadFailed { failure } => Err(RuntimeError::StylesheetFailure(failure)),
             response => Ok(response),
         });
-        rpc.finished(result.is_ok());
+        match &result {
+            Ok(_) => rpc.finished(true),
+            Err(error) => rpc.failed(&error.to_string()),
+        }
         result
     }
 }

@@ -156,7 +156,7 @@ impl V8BindingState {
                     if name.local.as_ref() == "style" && matches!(name.ns.as_ref(), "http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg"));
                 if !sheet
                     && !record.attributes.contains_null("style")
-                    && record.cryptographic_nonce.is_none()
+                    && record.rare.cryptographic_nonce.is_none()
                     && !record.attributes.contains_null("nonce")
                 {
                     // Plain markup has no CSS policy input. Snapshot readiness

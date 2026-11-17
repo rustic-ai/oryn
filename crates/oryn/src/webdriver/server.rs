@@ -115,6 +115,9 @@ impl Driver {
             // This task belongs to the driver, not the HTTP connection. Dropping
             // a response receiver cannot detach untracked native work.
             let result = driver.command(&method, &path, &body).await;
+            if let Err(error) = &result {
+                record_rejected_command(&method, &path, error);
+            }
             if let Err(result) = reply.send(result) {
                 // A newly created session whose response was lost has no client
                 // owner. Revoke and drain it immediately instead of leaking it.
@@ -791,6 +794,33 @@ fn command_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
         },
         _ => None,
     }
+}
+
+/// The runner logs a refused command (for example a testdriver action)
+/// without the driver's reason. Put the reason in the diagnostic record
+/// stream, where the rest of a run's evidence is. The session and element
+/// identifiers of the path are left out; the text is what the HTTP client
+/// already received. Bounded per driver process.
+fn record_rejected_command(method: &str, path: &str, error: &CommandError) {
+    static RECORDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if RECORDED.fetch_add(1, Ordering::Relaxed) >= 256 {
+        return;
+    }
+    let command = path
+        .split('/')
+        .skip(3)
+        .filter(|part| part.len() < 32)
+        .collect::<Vec<_>>()
+        .join("/");
+    oryn_native::native_timing::point(
+        "webdriver_command_rejected",
+        json!({
+            "method": method,
+            "command": if command.is_empty() { "session" } else { command.as_str() },
+            "code": error.code,
+            "message": error.message.chars().take(512).collect::<String>(),
+        }),
+    );
 }
 
 fn unknown_command() -> CommandError {

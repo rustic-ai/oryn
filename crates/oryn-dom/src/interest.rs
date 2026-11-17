@@ -25,7 +25,7 @@ impl DomRuntime {
         if !matches!(record.kind, NodeKind::ShadowRoot { .. }) {
             return Err(DomError::NotAnElement(node));
         }
-        Ok(record.shadow_reference_target.as_deref())
+        Ok(record.rare.shadow_reference_target.as_deref())
     }
     pub fn set_shadow_reference_target(
         &mut self,
@@ -36,8 +36,8 @@ impl DomRuntime {
         if !matches!(record.kind, NodeKind::ShadowRoot { .. }) {
             return Err(DomError::NotAnElement(node));
         }
-        if record.shadow_reference_target != value {
-            record.shadow_reference_target = value;
+        if record.rare.shadow_reference_target != value {
+            record.rare.shadow_reference_target = value;
             self.mutations.push(Mutation::FormState { node });
         }
         Ok(())

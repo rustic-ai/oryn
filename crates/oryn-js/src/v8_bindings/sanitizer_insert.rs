@@ -119,7 +119,7 @@ pub(super) fn run<'s>(
     let inserted = target_owner
         .dom
         .borrow_mut()
-        .import_fragment_children(target, &fragment, root)?;
+        .import_owned_fragment_children(target, fragment, root)?;
     for &child in &inserted {
         target_owner.dom.borrow_mut().append_child(staging, child)?;
         custom_elements::initialize_fragment_registry_from(&target_owner, child, &owner, parent)?;

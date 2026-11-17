@@ -7997,6 +7997,58 @@ mod native_geolocation_policy_tests {
         );
     }
     #[test]
+    fn bluetooth_report_only_policy_of_a_root_document_reports_without_denying() {
+        let context = Browser::in_process_with_config(Default::default()).new_context_with_options(
+            ContextOptions {
+                media_devices: oryn_js::media_capture::DeviceConfiguration::None,
+                ..Default::default()
+            },
+        );
+        let page = context.new_page().page_id();
+        context
+            .commit_page_url(page, "https://top.test/".into())
+            .unwrap();
+        // The committed response path, not a test-only policy recorder.
+        context
+            .install_document_security(
+                page,
+                "https://top.test/".into(),
+                &[(
+                    "Permissions-Policy-Report-Only".into(),
+                    "bluetooth=()".into(),
+                )],
+            )
+            .unwrap();
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let owner = context
+            .window_worker_creator(page, &WindowTarget::Root, 1, 0)
+            .unwrap()
+            .0;
+        context.publish_worker_secure_context(owner, true).unwrap();
+        let response = context
+            .native_platform_query(
+                page,
+                Creator::Window {
+                    target: WindowTarget::Root,
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+                Request::BluetoothDevices,
+            )
+            .unwrap();
+        assert!(
+            matches!(response,Response::Bluetooth{allowed:true,reports,..}if reports==vec!["report"])
+        );
+    }
+    #[test]
     fn camera_prompt_and_install_eligibility_use_exact_native_features_and_committed_policy() {
         use oryn_js::platform_control::{PromptChoice, PromptKind};
         let (context, page, owner) = root("");

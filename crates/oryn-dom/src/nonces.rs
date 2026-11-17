@@ -32,12 +32,13 @@ impl DomRuntime {
     pub fn element_nonce(&self, node: NodeId) -> Result<Option<&str>, DomError> {
         let record = self.arena.get(node)?;
         Ok(record
+            .rare
             .cryptographic_nonce
             .as_deref()
             .or_else(|| record.attributes.get_null("nonce").map(String::as_str)))
     }
     pub fn set_element_nonce(&mut self, node: NodeId, value: String) -> Result<(), DomError> {
-        self.arena.get_mut(node)?.cryptographic_nonce = Some(value);
+        self.arena.get_mut(node)?.rare.cryptographic_nonce = Some(value);
         Ok(())
     }
     pub fn set_document_nonce_hiding(
@@ -109,7 +110,7 @@ impl DomRuntime {
         // before publishing either view, then commit both views and its one
         // attribute journal row under the same uninterrupted native borrow.
         self.arena.get_mut(node)?.attributes.insert(data.clone());
-        self.arena.get_mut(node)?.cryptographic_nonce = nonce;
+        self.arena.get_mut(node)?.rare.cryptographic_nonce = nonce;
         if let Some(attribute) = attribute
             && let NodeKind::Attribute { data: current, .. } =
                 &mut self.arena.get_mut(attribute)?.kind

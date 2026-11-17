@@ -1,6 +1,13 @@
 //! Native readable-stream terminal state and reader ownership.
 use super::*;
 
+/// Largest host read requested for a fetch response body stream. A host
+/// answers with what is promptly available up to this size (the page host
+/// caps a read at 64 KiB itself; an agent host coalesces prompt transport
+/// chunks). Three decoded 64 KiB chunks per read keep a full set of 32
+/// concurrent agent completions inside the agent completion queue budget.
+pub(super) const HOST_BODY_READ_BYTES: usize = 192 * 1024;
+
 pub(super) fn type_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     message: &str,

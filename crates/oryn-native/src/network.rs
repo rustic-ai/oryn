@@ -311,6 +311,46 @@ impl NetworkOperation {
         self.observe_event(&event);
         Ok(event)
     }
+    /// Waits up to `timeout` for the next event without entering an async
+    /// runtime. The sender wakes the waiting thread, so an event is taken as
+    /// soon as it is sent instead of at the next polling tick. `Empty` means
+    /// the wait elapsed; callers re-check their own cancellation between
+    /// bounded waits.
+    pub fn event_within(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<NetworkEvent, tokio::sync::mpsc::error::TryRecvError> {
+        use tokio::sync::mpsc::error::TryRecvError;
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        if let Some(event) = self.prefetched.pop_front() {
+            return Ok(event);
+        }
+        let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+        let mut context = std::task::Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.events.poll_recv(&mut context) {
+                std::task::Poll::Ready(Some(event)) => {
+                    self.observe_event(&event);
+                    return Ok(event);
+                }
+                std::task::Poll::Ready(None) => return Err(TryRecvError::Disconnected),
+                std::task::Poll::Pending => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(TryRecvError::Empty);
+                    }
+                    // A spurious or stale wake only repeats the poll.
+                    std::thread::park_timeout(deadline - now);
+                }
+            }
+        }
+    }
     pub fn blocking_event(&mut self) -> Option<NetworkEvent> {
         if let Some(event) = self.prefetched.pop_front() {
             return Some(event);
@@ -4499,6 +4539,45 @@ mod tests {
     };
 
     use super::*;
+    #[test]
+    fn event_within_is_woken_by_the_sender_and_reports_an_elapsed_wait() {
+        use tokio::sync::mpsc::error::TryRecvError;
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        let mut operation = NetworkOperation {
+            body_demand_pending: Default::default(),
+            prefetched: Default::default(),
+            request_id: 7,
+            events,
+            demand: None,
+        };
+        operation.body_demand_pending.set(true);
+        assert!(matches!(
+            operation.event_within(Duration::from_millis(5)),
+            Err(TryRecvError::Empty)
+        ));
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            sender
+                .try_send(NetworkEvent::Complete {
+                    encoded_body_size: None,
+                    request_id: 7,
+                })
+                .unwrap();
+            sender
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            operation.event_within(Duration::from_secs(10)),
+            Ok(NetworkEvent::Complete { request_id: 7, .. })
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!operation.body_demand_pending.get());
+        drop(producer.join().unwrap());
+        assert!(matches!(
+            operation.event_within(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected)
+        ));
+    }
     #[test]
     fn http_transport_last_owner_can_drop_inside_network_task() {
         // An operation may retain the final broker/transport after its page

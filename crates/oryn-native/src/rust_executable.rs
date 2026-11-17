@@ -1073,9 +1073,19 @@ impl LiveLayoutProvider {
         oryn_layout::LayoutError,
     > {
         let _label = crate::native_timing::label("deep.forced_layout_flush");
-        // A synchronous flush always computes. Only the page computation that
-        // follows it may be answered from the result it retains.
-        self.sample_layout_with_style_controlled(input, limits, None, false)
+        // A synchronous flush is answered from the engine's retained static
+        // layout when the input captured for it is the one that layout was
+        // computed from. Same-origin frame documents share their parent's
+        // arena, so `layout_revision` moves for every document of the arena
+        // whenever any one of them is mutated; the captured input is what
+        // tells a flush of an unchanged document from a flush of a changed
+        // one. The engine compares the complete input, the capture that
+        // precedes this call has republished any edited native cascade, and
+        // `sample_layout_with_style_controlled` drops the retained layout when
+        // native CSSOM storage is ahead of the published cascade. Whatever a
+        // page computation left behind while a frame document load was
+        // pending is not offered (see `compute_native_layout`).
+        self.sample_layout_with_style_controlled(input, limits, None, true)
     }
 
     /// `reuse_retained` false drops the engine's retained static layout before
@@ -7927,6 +7937,14 @@ struct FrameRealm {
     parent_realm: RealmId,
     frame: NodeId,
     committed_url: String,
+    /// HTML "ready for post-load tasks": this document released its own load
+    /// barrier once. A later document.open() stream of the same document does
+    /// not delay the container document's load again while it is unclosed.
+    post_load_ready: bool,
+    /// HTML "mute iframe load": document.open() replaced this document's
+    /// stream while the container element's load event was being dispatched.
+    /// The container gets no further load event for this document.
+    load_muted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -9115,6 +9133,8 @@ impl RustExecutableDocument {
                     parent_realm: top_realm,
                     frame,
                     committed_url,
+                    post_load_ready: false,
+                    load_muted: false,
                 },
             );
             host.set_document_referrer(loaded_frames.get(&frame).map_or_else(
@@ -13738,13 +13758,53 @@ impl RustExecutableDocument {
             .is_some_and(|metadata| metadata.ready_state == oryn_dom::DocumentReadyState::Complete)
     }
 
+    /// The root document's own load listener called document.open: the stream
+    /// the navigation created reached its load publication and was replaced
+    /// while that publication ran. The replacement stream is a new load of the
+    /// same Document (it may never be closed), so `document_interactive` and
+    /// `document_load_complete` describe that stream, not the navigation.
+    /// Navigation readiness treats the navigated stream as settled, as it does
+    /// for Window.stop from a load listener. A stream replaced while it was
+    /// still parsing is never recorded by the binding.
+    pub fn document_stream_replaced_after_load(&self) -> bool {
+        self.agent
+            .host
+            .document_stream_replaced_after_load(self.top_realm)
+            .is_some_and(|stream| {
+                self.agent.host.document_stream_epoch(self.top_realm) != Some(stream)
+            })
+    }
+
+    /// `expected` is a root identity (`form_history_root_identity`) captured by
+    /// a navigation waiter. True when the live root is the same realm and
+    /// document generation and differs only because the expected stream
+    /// completed its load and was then replaced by its own load listener.
+    pub(crate) fn root_stream_replaced_after_load(
+        &self,
+        expected: Option<(RealmId, u64, u64)>,
+    ) -> bool {
+        let (Some((realm, generation, stream)), Some((live_realm, live_generation, live_stream))) =
+            (expected, self.form_history_root_identity())
+        else {
+            return false;
+        };
+        realm == live_realm
+            && generation == live_generation
+            && stream != live_stream
+            && self.agent.host.document_stream_replaced_after_load(realm) == Some(stream)
+    }
+
     /// Readiness predicates for navigation waiters (WebDriver, action replies).
     pub fn navigation_document_interactive(&self) -> bool {
-        self.document_interactive() || self.document_load_stopped_after_complete()
+        self.document_interactive()
+            || self.document_load_stopped_after_complete()
+            || self.document_stream_replaced_after_load()
     }
 
     pub fn navigation_document_load_complete(&self) -> bool {
-        self.document_load_complete() || self.document_load_stopped_after_complete()
+        self.document_load_complete()
+            || self.document_load_stopped_after_complete()
+            || self.document_stream_replaced_after_load()
     }
 
     // The binding has already advanced cancellation ownership. Observing its
@@ -14825,12 +14885,16 @@ impl RustExecutableDocument {
                 Ok(())
             }
         };
-        graph
-            .apply_native_control_state_with_checkpoint(
-                &self.selected_dom()?.borrow(),
-                &mut checkpoint,
-            )
-            .map_err(|error| HostError::Execution(error.to_string()))
+        let result = graph.apply_native_control_state_with_checkpoint(
+            &self.selected_dom()?.borrow(),
+            &mut checkpoint,
+        );
+        result.map_err(|error| {
+            HostError::Execution(format!(
+                "{error}{}",
+                graph.stale_control_node_context(&error)
+            ))
+        })
     }
 
     pub(crate) fn populate_validation_states(
@@ -15025,7 +15089,18 @@ impl RustExecutableDocument {
         let cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>> = owner
             .map(|owner| Arc::new(move || owner.retired()) as Arc<dyn Fn() -> bool + Send + Sync>);
         let _label = crate::native_timing::label("deep.compute_native_layout");
-        backend.sample_layout_with_style_controlled(input, limits, cancelled, reuse_retained)
+        let computed =
+            backend.sample_layout_with_style_controlled(input, limits, cancelled, reuse_retained);
+        if !reuse_retained {
+            // Synchronous flushes may now be answered from a retained layout.
+            // A pass that had to compute because a frame document load is in
+            // flight keeps the turn it runs in at the work it has always done:
+            // the flush that follows it (layout installation) computes too.
+            if let Ok(mut engine) = backend.style_engine.try_borrow_mut() {
+                engine.discard_static_layout();
+            }
+        }
+        computed
     }
     pub fn install_layout(
         &mut self,
@@ -15311,6 +15386,7 @@ impl RustExecutableDocument {
         {
             let _close_phase =
                 crate::ipc_progress::close_admission::phase("checkpoint_frame_viewports");
+            let _stage = crate::native_timing::stage("executable.checkpoint.frame_viewports");
             self.sync_frame_viewports()?;
         }
         if Self::page_task_retired(terminal_control) {
@@ -15329,6 +15405,7 @@ impl RustExecutableDocument {
                 return Ok(());
             }
             crate::native_timing::count("executable.checkpoint_passes", 1);
+            crate::native_timing::long_scope_progress();
             let before = self.agent.host.executable_checkpoint_witness();
             if !self.document_load_stopped
                 && self.agent.host.realm_document_load_stopped(self.top_realm)
@@ -15411,6 +15488,7 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_dynamic_frames");
+                let _stage = crate::native_timing::stage("executable.checkpoint.dynamic_frames");
                 self.drain_dynamic_frames()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15427,6 +15505,7 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_dynamic_scripts");
+                let _stage = crate::native_timing::stage("executable.checkpoint.dynamic_scripts");
                 self.drain_dynamic_scripts()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15436,6 +15515,8 @@ impl RustExecutableDocument {
                 let _close_phase = crate::ipc_progress::close_admission::phase(
                     "checkpoint_frame_script_preparations",
                 );
+                let _stage =
+                    crate::native_timing::stage("executable.checkpoint.frame_scripts");
                 self.poll_frame_script_preparations()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15470,6 +15551,7 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_embedded_intrinsics");
+                let _stage = crate::native_timing::stage("executable.checkpoint.embedded_intrinsics");
                 self.refresh_embedded_intrinsics()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15478,6 +15560,7 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_document_loads");
+                let _stage = crate::native_timing::stage("executable.checkpoint.document_loads");
                 self.flush_document_loads()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15501,6 +15584,12 @@ impl RustExecutableDocument {
             if Self::page_task_retired(terminal_control) {
                 return Ok(());
             }
+            // `process_binding_releases` walks every realm's binding state and
+            // asks for a full collection when any wrapper root was released. It
+            // does not read the active realm, so running it once per realm of
+            // this loop repeated the same all-realm sweep R times per pass.
+            // It now runs once, after the last realm that reached it.
+            let mut binding_releases_due = false;
             for realm in self.agent.host.active_root_realm_ids() {
                 if Self::page_task_retired(terminal_control) {
                     return Ok(());
@@ -15508,9 +15597,13 @@ impl RustExecutableDocument {
                 if !self.agent.host.realm_execution_live(realm) {
                     continue;
                 }
+                crate::native_timing::count("executable.checkpoint_realm_steps", 1);
+                crate::native_timing::long_scope_progress();
                 {
                     let _close_phase =
                         crate::ipc_progress::close_admission::phase("checkpoint_realm_activation");
+                    let _stage =
+                        crate::native_timing::stage("executable.checkpoint.realm_activation");
                     self.agent.host.activate_realm(realm)?;
                 }
                 if Self::page_task_retired(terminal_control) {
@@ -15531,6 +15624,8 @@ impl RustExecutableDocument {
                     let _close_phase = crate::ipc_progress::close_admission::phase(
                         "checkpoint_custom_element_reactions",
                     );
+                    let _stage =
+                        crate::native_timing::stage("executable.checkpoint.custom_elements");
                     self.agent.host.run_custom_element_reactions()?;
                 }
                 if Self::page_task_retired(terminal_control) {
@@ -15554,6 +15649,9 @@ impl RustExecutableDocument {
                             "unhandled promise rejection: {rejection}"
                         ))));
                 }
+                binding_releases_due = true;
+            }
+            if binding_releases_due {
                 {
                     let _close_phase =
                         crate::ipc_progress::close_admission::phase("checkpoint_binding_releases");
@@ -15615,6 +15713,19 @@ impl RustExecutableDocument {
             }
             if pending {
                 crate::native_timing::count("executable.checkpoint_pending_local", 1);
+                if crate::native_timing::enabled() {
+                    // Which queue kept this pass from being the last one.
+                    crate::native_timing::count(
+                        if self.pending_frame_form_history.is_some() {
+                            "executable.checkpoint_pending.frame_form_history"
+                        } else {
+                            self.agent
+                                .host
+                                .pending_executable_checkpoint_work_reason(self.top_realm)
+                        },
+                        1,
+                    );
+                }
             }
             if !unchanged {
                 crate::native_timing::count(
@@ -15716,6 +15827,7 @@ impl RustExecutableDocument {
             if !self.agent.host.has_location_navigation()
                 && let Some(task) = self.agent.host.take_history_traversal()?
             {
+                let history_task_delta = task.delta();
                 if self
                     .action_frame_navigation
                     .as_ref()
@@ -15732,6 +15844,21 @@ impl RustExecutableDocument {
                 } else {
                     self.agent.host.run_history_task(task, None)?;
                 }
+                // One record per script traversal task of a frame document:
+                // whether it produced a cross-document request for this frame.
+                crate::native_timing::point(
+                    "frame_history_task",
+                    serde_json::json!({
+                        "realm": realm.0,
+                        "delta": history_task_delta,
+                        "queued_navigation": self.agent.host.has_location_navigation(),
+                        "parent_load_stopped": self
+                            .agent
+                            .host
+                            .realm_document_load_stopped(owner.parent_realm),
+                        "completion_inferred": false
+                    }),
+                );
             }
             let Some(mut request) = self.agent.host.take_location_navigation() else {
                 continue;
@@ -17459,6 +17586,23 @@ impl RustExecutableDocument {
                     .as_ref()
                     .and_then(|completion| completion.response.as_ref().err())
                 {
+                    crate::native_timing::point(
+                        "frame_navigation_fetch_failed",
+                        serde_json::json!({
+                            "parent_realm": scheduled_realm.0,
+                            "history": navigation_context
+                                .as_ref()
+                                .is_some_and(|context| context.destination.is_some()),
+                            "reload": navigation_context
+                                .as_ref()
+                                .is_some_and(|context| context.reload),
+                            "script_authority": navigation_context
+                                .as_ref()
+                                .is_some_and(|context| context.script_authority.is_some()),
+                            "error": error.chars().take(120).collect::<String>(),
+                            "completion_inferred": false
+                        }),
+                    );
                     if let Some(destination) = navigation_context
                         .as_ref()
                         .and_then(|context| context.destination.as_ref())
@@ -17610,8 +17754,18 @@ impl RustExecutableDocument {
                                         } else {
                                             None
                                         },
+                                        // A script-initiated traversal or reload
+                                        // carries the authority issued for the
+                                        // frame's own document. The parent refuses
+                                        // saved request provenance next to such an
+                                        // authority ("request provenance requires
+                                        // frame history navigation"), which turned
+                                        // every History.back()/go() to a fetched
+                                        // frame entry into a network error. The
+                                        // authority alone defines that request.
                                         request_state: navigation_context
                                             .as_ref()
+                                            .filter(|context| context.script_authority.is_none())
                                             .and_then(FrameNavigationContext::saved_request_state),
                                         navigation: navigation_context.as_ref().map_or_else(
                                             Default::default,
@@ -18613,6 +18767,8 @@ impl RustExecutableDocument {
                         parent_realm,
                         frame,
                         committed_url,
+                        post_load_ready: false,
+                        load_muted: false,
                     },
                 );
                 self.bind_pending_frame_history_owners()?;
@@ -33079,6 +33235,44 @@ mod tests {
         assert!(page.navigation_document_load_complete());
     }
 
+    #[test]
+    fn root_open_from_load_listener_settles_navigation_readiness() {
+        let mut page = RustExecutableDocument::load(
+            "<body><script>addEventListener('load',()=>document.open(),{once:true})</script></body>",
+        )
+        .unwrap();
+        for _ in 0..16 {
+            if page.document_stream_replaced_after_load() {
+                break;
+            }
+            page.checkpoint().unwrap();
+        }
+        let (realm, generation, stream) = page.form_history_root_identity().unwrap();
+        let loaded = page
+            .agent
+            .host
+            .document_stream_replaced_after_load(page.top_realm)
+            .expect("the load listener replaced the loaded stream");
+        assert_ne!(loaded, stream);
+        // The replacement stream is open: the document predicates describe it ...
+        assert!(!page.document_load_complete());
+        // ... while a waiter for the navigated stream sees a settled document.
+        assert!(page.document_stream_replaced_after_load());
+        assert!(page.navigation_document_interactive());
+        assert!(page.navigation_document_load_complete());
+        assert!(page.root_stream_replaced_after_load(Some((realm, generation, loaded))));
+        // Only that exact stream of that document is settled.
+        assert!(!page.root_stream_replaced_after_load(Some((realm, generation, stream))));
+        assert!(!page.root_stream_replaced_after_load(Some((realm, generation + 1, loaded))));
+        assert!(!page.root_stream_replaced_after_load(None));
+        // A stream replaced again without having loaded stays unsettled.
+        page.agent.host.execute("document.open()").unwrap();
+        let (_, _, reopened) = page.form_history_root_identity().unwrap();
+        assert_ne!(reopened, stream);
+        assert!(!page.root_stream_replaced_after_load(Some((realm, generation, stream))));
+        assert!(page.root_stream_replaced_after_load(Some((realm, generation, loaded))));
+    }
+
     #[cfg(unix)]
     #[test]
     fn root_stop_observation_preserves_scripts_prepared_after_native_stop() {
@@ -41271,6 +41465,65 @@ mod retained_print_scope_tests {
             assert!(!output.geometry.is_empty());
             assert!(admission.reserve(1).is_err(), "native layout must release its owning scope");
         }
+    }
+
+    /// The state of the top document's retained static layout for the input a
+    /// synchronous flush would capture now: `Some(true)` when that flush would
+    /// find its own input retained. Capturing runs the same cascade
+    /// synchronization a flush runs first.
+    fn retained_flush_layout(page: &mut RustExecutableDocument) -> Option<bool> {
+        let realm = page.automation_realm();
+        let _admission = page.agent.host.native_retained_admission_for_realm(realm).unwrap();
+        let _scope = page.agent.host.retained_allocation_scope(realm).unwrap();
+        let provider = page.agent.host.native_layout_provider_in_realm(realm).unwrap();
+        let backend = provider.native_backend().unwrap().downcast_ref::<LiveLayoutProvider>().unwrap();
+        let captured = backend
+            .capture_layout_input(None, &BTreeMap::new(), (0., 0.), &BTreeMap::new())
+            .unwrap();
+        backend
+            .style_engine
+            .borrow()
+            .static_layout_reuse_diagnostic(&captured.input, &oryn_layout::LayoutLimits::default())
+    }
+
+    fn arena_mutation_cursor(page: &RustExecutableDocument) -> u64 {
+        let provider = page.agent.host.native_layout_provider_in_realm(page.top_realm).unwrap();
+        let backend = provider.native_backend().unwrap().downcast_ref::<LiveLayoutProvider>().unwrap();
+        backend.dom.borrow().mutation_cursor().0
+    }
+
+    #[test]
+    fn synchronous_flush_layout_survives_mutations_of_another_document_only() {
+        let mut page = RustExecutableDocument::load(
+            "<!doctype html><style>#b{width:40px;height:20px}</style><div id=b></div><iframe id=f></iframe>",
+        ).unwrap();
+        let width = "String(document.getElementById('b').getBoundingClientRect().width)";
+        assert_eq!(page.evaluate(width).unwrap(), "40");
+        assert_eq!(retained_flush_layout(&mut page), Some(true));
+
+        // The frame document lives in the parent's arena: mutating it moves
+        // the shared cursor, and with it the parent's layout revision, but not
+        // the parent's layout input.
+        let before = arena_mutation_cursor(&page);
+        page.execute("(()=>{const d=document.getElementById('f').contentDocument;d.body.appendChild(d.createElement('p')).textContent='child'})()").unwrap();
+        assert_ne!(arena_mutation_cursor(&page), before);
+        assert_eq!(retained_flush_layout(&mut page), Some(true));
+        assert_eq!(page.evaluate(width).unwrap(), "40");
+        assert_eq!(retained_flush_layout(&mut page), Some(true));
+
+        // A change of the document itself is computed.
+        page.execute("document.getElementById('b').setAttribute('style','width:70px')").unwrap();
+        assert_eq!(page.evaluate(width).unwrap(), "70");
+        page.execute("document.getElementById('b').removeAttribute('style')").unwrap();
+        assert_eq!(page.evaluate(width).unwrap(), "40");
+
+        // A rule edited in place changes neither the layout input nor the
+        // sheet allocation; the flush must still see it, with and without a
+        // mutation of the other document in between.
+        page.execute("document.styleSheets[0].cssRules[0].style.width='55px'").unwrap();
+        assert_eq!(page.evaluate(width).unwrap(), "55");
+        page.execute("(()=>{const d=document.getElementById('f').contentDocument;d.body.appendChild(d.createElement('p'));document.styleSheets[0].cssRules[0].style.width='66px'})()").unwrap();
+        assert_eq!(page.evaluate(width).unwrap(), "66");
     }
 
     #[test]

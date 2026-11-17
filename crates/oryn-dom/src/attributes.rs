@@ -354,13 +354,13 @@ pub(crate) fn shared_effective_attributes<'a, C, A>(
     check: &mut impl FnMut() -> Result<(), C>,
 ) -> Result<std::borrow::Cow<'a, AttributeList>, ProducerFailure<C, A>> {
     check().map_err(ProducerFailure::Checkpoint)?;
-    if node.default_accessibility.is_empty() && node.submit_behavior.is_none() {
+    if node.accessibility.default.is_empty() && node.submit_behavior.is_none() {
         check().map_err(ProducerFailure::Checkpoint)?;
         return Ok(std::borrow::Cow::Borrowed(&node.attributes));
     }
     let mut attributes =
         shared_attribute_entries(&node.attributes, reserve, allocation_error, check)?;
-    for (key, value) in &node.default_accessibility {
+    for (key, value) in &node.accessibility.default {
         check().map_err(ProducerFailure::Checkpoint)?;
         if !attributes
             .contains_null_with_checkpoint(key, check)

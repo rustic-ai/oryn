@@ -21836,6 +21836,77 @@ mod tests {
     }
 
     #[test]
+    fn retained_cascade_identity_names_only_the_same_published_sheets() {
+        struct Admission;
+        impl cssom::native_import_graph::ImportAdmission for Admission {
+            fn checkpoint(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn reserve(&self, _: usize) -> Result<Arc<dyn Send + Sync>, String> {
+                Ok(Arc::new(()))
+            }
+        }
+        let lock = cssom::new_native_style_lock();
+        let parse = |source: &str| {
+            cssom::ImportGraph::parse(
+                source,
+                "https://oryn.invalid/sheet.css",
+                false,
+                8,
+                lock.clone(),
+                &Admission,
+            )
+            .unwrap()
+        };
+        let first = parse("div>div{width:30px;height:10px}");
+        // Equal text, another allocation: identity, not content, is compared.
+        let second = parse("div>div{width:30px;height:10px}");
+        let cascade = |sheets: &[(usize, &cssom::ImportGraph)], revision: u64| {
+            RetainedCascadeSheets::new(
+                lock.clone(),
+                sheets
+                    .iter()
+                    .map(|(index, graph)| (*index, graph.root()))
+                    .collect(),
+                revision,
+                Arc::new(()),
+            )
+        };
+        let input = column_fixture(
+            "div>div{width:30px;height:10px}",
+            vec![node(2, Some(1), "div", "")],
+        );
+        let limits = LayoutLimits::default();
+        let mut engine = StyleEngine::default();
+        // Nothing published yet: no candidate is the published cascade.
+        assert!(!engine.publishes_retained_stylesheets(&cascade(&[(7, &first)], 1)));
+        // Index 7 names no stylesheet of this input, so the computation below
+        // cascades from the input's own source text.
+        engine.replace_retained_stylesheets(Some(cascade(&[(7, &first)], 1)));
+        engine.compute_at(&input, &limits, 0.).unwrap();
+        assert!(engine.static_layout.is_some());
+
+        // A rebuilt cascade over the same allocations is the published one,
+        // and recognizing it leaves the retained layout alone.
+        assert!(engine.publishes_retained_stylesheets(&cascade(&[(7, &first)], 1)));
+        assert!(engine.static_layout.is_some());
+
+        // Another graph revision, index, allocation or sheet count is not.
+        assert!(!engine.publishes_retained_stylesheets(&cascade(&[(7, &first)], 2)));
+        assert!(!engine.publishes_retained_stylesheets(&cascade(&[(8, &first)], 1)));
+        assert!(!engine.publishes_retained_stylesheets(&cascade(&[(7, &second)], 1)));
+        assert!(
+            !engine.publishes_retained_stylesheets(&cascade(&[(7, &first), (8, &second)], 1))
+        );
+        assert!(!engine.publishes_retained_stylesheets(&cascade(&[], 1)));
+
+        // Publishing, even of the same sheets, still discards: only the owner
+        // can know that no rule was edited in place.
+        drop(engine.swap_retained_stylesheets(Some(cascade(&[(7, &first)], 1))));
+        assert!(engine.static_layout.is_none());
+    }
+
+    #[test]
     fn zero_duration_infinite_css_animation_has_finite_terminal_snapshot() {
         // column_fixture also has a div root; animate only its intended child.
         let input = column_fixture(

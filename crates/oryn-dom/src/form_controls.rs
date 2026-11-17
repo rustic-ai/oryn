@@ -337,9 +337,9 @@ impl DomRuntime {
         flags: BTreeSet<String>,
         message: String,
     ) -> Result<(), DomError> {
-        let changed = self.arena.get(node)?.custom_validity_message != message
+        let changed = self.arena.get(node)?.rare.custom_validity_message != message
             || self.custom_element_validity.get(&node) != Some(&flags);
-        self.arena.get_mut(node)?.custom_validity_message = message;
+        self.arena.get_mut(node)?.rare.custom_validity_message = message;
         self.custom_element_validity.insert(node, flags);
         if changed {
             self.mutations.push(Mutation::FormState { node });

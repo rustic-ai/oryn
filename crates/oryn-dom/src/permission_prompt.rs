@@ -50,14 +50,14 @@ impl DomRuntime {
         for old in old {
             self.remove_from_top_layer(old);
         }
-        self.arena.get_mut(node)?.permission_prompt = Some(prompt);
+        self.arena.get_mut(node)?.permission_prompt = Some(Box::new(prompt));
         self.add_to_top_layer(node, TopLayerKind::PermissionPrompt)
     }
     pub fn permission_prompt_snapshot(
         &self,
         node: NodeId,
     ) -> Result<Option<PermissionPrompt>, DomError> {
-        Ok(self.arena.get(node)?.permission_prompt.clone())
+        Ok(self.arena.get(node)?.permission_prompt.as_deref().cloned())
     }
     pub fn move_permission_prompt(&mut self, node: NodeId, delta: i32) -> Result<(), DomError> {
         if let Some(prompt) = self.arena.get_mut(node)?.permission_prompt.as_mut() {

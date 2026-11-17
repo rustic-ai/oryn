@@ -34,8 +34,8 @@ impl DomRuntime {
         value: SubmitButtonBehavior,
     ) -> Result<(), DomError> {
         let record = self.arena.get_mut(node)?;
-        if record.submit_behavior.as_ref() != Some(&value) {
-            record.submit_behavior = Some(value);
+        if record.submit_behavior.as_deref() != Some(&value) {
+            record.submit_behavior = Some(Box::new(value));
             self.mutations.push(Mutation::FormState { node });
         }
         Ok(())

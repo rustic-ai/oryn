@@ -2151,7 +2151,7 @@ impl WorkerPage {
             // wakes. `_gate` and `_pending` stay held, so no other command is
             // admitted and the page still counts as busy.
             drop(client);
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(crate::worker_client::SCRIPT_POLL_GAP);
             client = self
                 .client
                 .lock()
@@ -9718,6 +9718,7 @@ impl BrowserContext {
                 .iter()
                 .filter(|(name, _)| {
                     name.eq_ignore_ascii_case("permissions-policy")
+                        || name.eq_ignore_ascii_case("permissions-policy-report-only")
                         || name.eq_ignore_ascii_case("origin-agent-cluster")
                 })
                 .cloned()
@@ -11134,6 +11135,7 @@ impl BrowserContext {
                     .iter()
                     .filter(|(name, _)| {
                         name.eq_ignore_ascii_case("permissions-policy")
+                            || name.eq_ignore_ascii_case("permissions-policy-report-only")
                             || name.eq_ignore_ascii_case("origin-agent-cluster")
                     })
                     .cloned()
@@ -15434,6 +15436,53 @@ impl PaintImageTarget {
             node.image_resource = Some(image);
         }
     }
+    fn node_id(self, snapshot: &PaintSnapshot) -> Option<u64> {
+        match self {
+            Self::Page(index) => snapshot.nodes.get(index),
+            Self::ForeignObject { object, node } => snapshot
+                .svg_foreign_objects
+                .get(object)
+                .and_then(|object| object.nodes.get(node)),
+        }
+        .map(|node| node.node_id)
+    }
+}
+
+/// Painted nodes whose pending image is a blob: URL, with that URL.
+#[cfg(feature = "v8-host")]
+fn pending_blob_image_nodes(
+    pending: &[(Url, Vec<PaintImageTarget>)],
+    node_id: impl Fn(PaintImageTarget) -> Option<u64>,
+) -> BTreeMap<u64, String> {
+    let mut nodes = BTreeMap::new();
+    for (url, targets) in pending {
+        if url.scheme() != "blob" {
+            continue;
+        }
+        for target in targets {
+            if let Some(node) = node_id(*target) {
+                nodes.insert(node, url.to_string());
+            }
+        }
+    }
+    nodes
+}
+
+/// Drops the blob: targets that already carry their element's decoded image.
+/// An entry stays while any of its targets is unpainted; an entry without
+/// targets (a CSS image) is never dropped here.
+#[cfg(feature = "v8-host")]
+fn retire_painted_blob_targets(
+    pending: &mut Vec<(Url, Vec<PaintImageTarget>)>,
+    painted: impl Fn(PaintImageTarget) -> bool,
+) {
+    pending.retain_mut(|(url, targets)| {
+        if url.scheme() != "blob" || targets.is_empty() {
+            return true;
+        }
+        targets.retain(|target| !painted(*target));
+        !targets.is_empty()
+    });
 }
 
 #[cfg(feature = "v8-host")]
@@ -19012,9 +19061,18 @@ impl PageState {
             .executable
             .as_ref()
             .and_then(|page| page.form_history_root_identity());
+        // document.open from the destination's own load listener replaces the
+        // input stream after that stream completed its load, so the identity
+        // differs in its stream epoch only. That document is settled, not
+        // cancelled. A stream replaced before its load (document.open while
+        // parsing) is not recorded by the binding and stays cancelled.
         let owns_document = pending.generation == self.document_generation
             && pending.identity.is_some()
-            && pending.identity == identity;
+            && (pending.identity == identity
+                || self
+                    .executable
+                    .as_ref()
+                    .is_some_and(|page| page.root_stream_replaced_after_load(pending.identity)));
         let load_epoch = self
             .executable
             .as_ref()
@@ -22413,12 +22471,24 @@ impl PageState {
             .as_mut()
             .ok_or_else(|| RuntimeError::PaintUnavailable("frame executable unavailable".into()))?;
         let resources = executable.document_paint_images().map_err(map_host_error)?;
+        // A blob: URL is resolved when its element fetches it. Paint never
+        // asks the blob store: such an image paints the pixels its element
+        // already decoded for that URL, also after the URL was revoked.
+        let blob_nodes =
+            pending_blob_image_nodes(&plan.pending, |target| target.node_id(&plan.snapshot));
+        let mut blob_painted = BTreeSet::new();
         let mut by_url = BTreeMap::new();
         let mut bytes = plan.snapshot.images.iter().fold(0usize, |bytes, image| {
             bytes.saturating_add(image.bytes.len())
         });
         for resource in resources {
             let key = (u64::from(resource.node.generation) << 32) | u64::from(resource.node.slot);
+            let blob_image = blob_nodes.get(&key).is_some_and(|url| {
+                resource.url == *url || resource.url_aliases.iter().any(|alias| alias == url)
+            });
+            if blob_image {
+                blob_painted.insert(key);
+            }
             let referenced =
                 plan.snapshot
                     .nodes
@@ -22429,7 +22499,7 @@ impl PageState {
                             node.node_id == key && (selected_frame || node.tag == "object")
                         })
                     });
-            if !referenced {
+            if !referenced && !blob_image {
                 continue;
             }
             if let Some(custody) = resource.native_custody {
@@ -22480,6 +22550,14 @@ impl PageState {
                     }
                 }
             }
+        }
+        if !blob_painted.is_empty() {
+            let snapshot = &plan.snapshot;
+            retire_painted_blob_targets(&mut plan.pending, |target| {
+                target
+                    .node_id(snapshot)
+                    .is_some_and(|node| blob_painted.contains(&node))
+            });
         }
         Ok((by_url, bytes))
     }
@@ -23824,6 +23902,13 @@ impl PageState {
                     .to_ascii_lowercase(),
                 bytes,
             });
+        }
+        if url.scheme() == "blob" {
+            // Reached only when the element holds no decoded image for this
+            // URL (still loading, failed, or revoked before its fetch).
+            return Err(RuntimeError::PaintUnavailable(
+                "blob image is not decoded by its element".into(),
+            ));
         }
         if !matches!(url.scheme(), "http" | "https") {
             return Err(RuntimeError::PaintUnavailable(format!(
@@ -33478,6 +33563,167 @@ mod tests {
         }
     }
 
+    // WPT dom/ranges/Range-insertNode-multiple-document-children-crash.html:
+    // the navigated document's load listener calls document.open(). The
+    // navigation completed its load before the stream was replaced, so its
+    // waiters settle. document.open() while parsing is covered above and
+    // still cancels.
+    #[cfg(feature = "v8-host")]
+    #[test]
+    fn navigation_reply_settles_when_load_listener_replaces_the_stream() {
+        for listener in [
+            // Replacement stream written and closed in the same listener.
+            "onload=()=%3E%7Bdocument.open();document.write(%27%3Cp%3Ereplacement%3C/p%3E%27);document.close()%7D",
+            // Replacement stream left open: it never completes a load.
+            "onload=()=%3Edocument.open()",
+        ] {
+            let mut page = PageState::new(
+                PageId(223),
+                None,
+                BrowserConfig::default(),
+                ContextOptions::default(),
+                None,
+                #[cfg(unix)]
+                None,
+            );
+            page.bind_direct_fixture_terminal_owner();
+            let (reply, mut received) = oneshot::channel();
+            let url = format!(
+                "data:text/html,%3Ctitle%3EOpened%3C/title%3E%3Cscript%3E{listener}%3C/script%3E"
+            );
+            assert!(
+                page.dispatch_navigation_reply(reply, |page| page.begin_browser_navigation(
+                    url.as_str().into(),
+                    HistoryUpdate::Push,
+                    None,
+                    None,
+                    None
+                ))
+                .is_none()
+            );
+            let pending = loop {
+                if let Some(pending) = page.poll_navigation_transaction() {
+                    break pending;
+                }
+            };
+            assert!(matches!(
+                received.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            let identity = pending.identity;
+            let load_epoch = pending.load_epoch;
+            let deadline = pending.deadline;
+            assert!(identity.is_some());
+            let mut pending = Some(pending);
+            for _ in 0..64 {
+                page.poll_page_tasks().unwrap();
+                pending = pending.and_then(|pending| page.poll_navigation_reply(pending));
+                if pending.is_none() {
+                    break;
+                }
+            }
+            assert!(pending.is_none(), "{listener}");
+            let result = received
+                .try_recv()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{listener}: {error}"));
+            assert_eq!(result.document_generation, page.document_generation);
+            assert!(page.lifecycle.contains(&LifecycleState::Load), "{listener}");
+            // The listener did replace the stream the waiter was created for.
+            let executable = page.executable.as_ref().unwrap();
+            assert_ne!(executable.form_history_root_identity(), identity);
+            assert!(executable.root_stream_replaced_after_load(identity));
+            // A final acknowledgement that arrives only now (the controlled
+            // WebDriver navigation) is delivered against the same identity.
+            let (reply, mut received) = oneshot::channel();
+            let late = page.deliver_navigation_settlement(NavigationSettlement {
+                result: Ok(result.clone()),
+                reply: Some(NavigationReply::Navigation(reply)),
+                source_generation: result.document_generation.saturating_sub(1),
+                deadline,
+                identity,
+                load_epoch,
+                ack: None,
+            });
+            if let Some(late) = late {
+                assert!(page.poll_navigation_reply(late).is_none(), "{listener}");
+            }
+            assert!(
+                matches!(received.try_recv(), Ok(Ok(_))),
+                "{listener}: late settlement must not be cancelled"
+            );
+        }
+    }
+
+    // Window.stop() from the navigated document's own load listener advances
+    // the load-cancellation epoch after the document became complete. A final
+    // acknowledgement delivered afterwards must not cancel that navigation.
+    #[cfg(feature = "v8-host")]
+    #[test]
+    fn navigation_settlement_survives_stop_from_load_listener() {
+        let mut page = PageState::new(
+            PageId(224),
+            None,
+            BrowserConfig::default(),
+            ContextOptions::default(),
+            None,
+            #[cfg(unix)]
+            None,
+        );
+        page.bind_direct_fixture_terminal_owner();
+        let (reply, mut received) = oneshot::channel();
+        let url = "data:text/html,%3Ctitle%3EStopped%3C/title%3E%3Cscript%3Eonload=()=%3Estop()%3C/script%3E";
+        assert!(
+            page.dispatch_navigation_reply(reply, |page| page.begin_browser_navigation(
+                url.into(),
+                HistoryUpdate::Push,
+                None,
+                None,
+                None
+            ))
+            .is_none()
+        );
+        let pending = loop {
+            if let Some(pending) = page.poll_navigation_transaction() {
+                break pending;
+            }
+        };
+        let identity = pending.identity;
+        let load_epoch = pending.load_epoch;
+        let deadline = pending.deadline;
+        let mut pending = Some(pending);
+        for _ in 0..64 {
+            page.poll_page_tasks().unwrap();
+            pending = pending.and_then(|pending| page.poll_navigation_reply(pending));
+            if pending.is_none() {
+                break;
+            }
+        }
+        assert!(pending.is_none());
+        let result = received.try_recv().unwrap().unwrap();
+        let executable = page.executable.as_ref().unwrap();
+        assert!(executable.document_load_stopped_after_complete());
+        assert_eq!(executable.form_history_root_identity(), identity);
+        assert_ne!(executable.native_navigation_load_epoch(), load_epoch);
+        let (reply, mut received) = oneshot::channel();
+        let late = page.deliver_navigation_settlement(NavigationSettlement {
+            result: Ok(result.clone()),
+            reply: Some(NavigationReply::Navigation(reply)),
+            source_generation: result.document_generation.saturating_sub(1),
+            deadline,
+            identity,
+            load_epoch,
+            ack: None,
+        });
+        if let Some(late) = late {
+            assert!(page.poll_navigation_reply(late).is_none());
+        }
+        assert!(
+            matches!(received.try_recv(), Ok(Ok(_))),
+            "late settlement must not be cancelled by stop() after load"
+        );
+    }
+
     #[cfg(feature = "v8-host")]
     #[test]
     fn failed_navigation_rejects_matching_promises_and_retains_incumbent() {
@@ -40367,7 +40613,7 @@ async fn formatting_font_size_uses_native_hint_equivalence_and_keeps_selection()
         popup
             .load_html(
                 "https://app.example.test/popup",
-                "<button onclick='close()'>Close popup</button>",
+                "<button onclick='window.close()'>Close popup</button>",
             )
             .await
             .expect("load popup");
@@ -45485,6 +45731,71 @@ mod paint_cookie_redirect_regressions {
             if detail == "active mixed content blocked: https://a.example/ -> http://cross.example/image"));
         assert!(seen.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn paint_loader_never_resolves_a_blob_url() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let broker = SharedNetworkBroker::new(Redirects(seen.clone()));
+        let result = PageState::load_paint_image(
+            Some(&broker),
+            &BrowserConfig::default(),
+            crate::referrer::ReferrerPolicy::default(),
+            "https://a.example/",
+            &Url::parse("blob:https://a.example/5b1c2f5e-7f0e-4b0c-9a55-0d6a0c1d2e3f").unwrap(),
+        );
+        assert!(matches!(result, Err(RuntimeError::PaintUnavailable(detail))
+            if detail == "blob image is not decoded by its element"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "v8-host")]
+    #[test]
+    fn painted_blob_targets_leave_the_pending_list() {
+        let blob =
+            Url::parse("blob:https://a.example/5b1c2f5e-7f0e-4b0c-9a55-0d6a0c1d2e3f").unwrap();
+        let other =
+            Url::parse("blob:https://a.example/0d6a0c1d-7f0e-4b0c-9a55-5b1c2f5e2e3f").unwrap();
+        let network = Url::parse("https://a.example/image.png").unwrap();
+        // Page(n) is node 100 + n; the foreign-object target has no node.
+        let node_id = |target: PaintImageTarget| match target {
+            PaintImageTarget::Page(index) => Some(100 + index as u64),
+            PaintImageTarget::ForeignObject { .. } => None,
+        };
+        let mut pending = vec![
+            (
+                blob.clone(),
+                vec![PaintImageTarget::Page(0), PaintImageTarget::Page(1)],
+            ),
+            (other.clone(), Vec::new()),
+            (network.clone(), vec![PaintImageTarget::Page(2)]),
+            (
+                other.clone(),
+                vec![PaintImageTarget::ForeignObject { object: 0, node: 0 }],
+            ),
+        ];
+        let nodes = pending_blob_image_nodes(&pending, node_id);
+        assert_eq!(
+            nodes,
+            BTreeMap::from([(100, blob.to_string()), (101, blob.to_string())])
+        );
+
+        // Only node 100 holds a decoded image: its target goes, the entry stays.
+        retire_painted_blob_targets(&mut pending, |target| node_id(target) == Some(100));
+        assert_eq!(pending.len(), 4);
+        assert!(matches!(
+            pending[0].1.as_slice(),
+            [PaintImageTarget::Page(1)]
+        ));
+
+        // Every node painted: the blob entry with targets goes. The CSS entry
+        // without targets, the network image and the unresolved target stay.
+        retire_painted_blob_targets(&mut pending, |target| node_id(target).is_some());
+        let left = pending
+            .iter()
+            .map(|(url, targets)| (url.clone(), targets.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(left, vec![(other.clone(), 0), (network, 1), (other, 1)]);
+    }
 }
 
 #[cfg(all(test, unix, feature = "v8-host", feature = "in-process-probe"))]
@@ -46282,9 +46593,11 @@ mod shared_close_protocol_tests {
             context: Default::default(),
         };
         // The peer accepts only this exact sequence: the script, then polls of
-        // its ticket. Every poll leaves the script pending.
+        // its ticket. Every poll leaves the script pending. This peer answers
+        // at once and the pause between polls is 1 ms, so the sequence is
+        // long enough to outlast a slow start of the checks below.
         let mut steps = vec![(script(), WorkerResponse::ScriptPending { ticket: 5 })];
-        steps.extend((0..120).map(|_| {
+        steps.extend((0..1200).map(|_| {
             (
                 WorkerRequest::PollScript { ticket: 5 },
                 WorkerResponse::ScriptPending { ticket: 5 },

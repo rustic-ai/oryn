@@ -142,7 +142,6 @@ impl CloneCursor {
                 record.owner_document = source.owner_document;
                 record.document_metadata = source.document_metadata.clone();
                 record.script_already_started = source.script_already_started;
-                record.cryptographic_nonce = source.cryptographic_nonce.clone();
                 record.parser_duplicate_attributes = source.parser_duplicate_attributes;
                 record.attributes = source.attributes.clone();
                 if matches!(record.kind, NodeKind::Document)
@@ -168,9 +167,16 @@ impl CloneCursor {
                 record.manual_slot_assignment = source.manual_slot_assignment;
                 record.delegates_focus = source.delegates_focus;
                 record.shadow_serializable = source.shadow_serializable;
-                record.shadow_reference_target = source.shadow_reference_target.clone();
-                record.shadow_adopted_stylesheet_specifiers =
-                    source.shadow_adopted_stylesheet_specifiers.clone();
+                // `record` is new and its rare state empty: copy only from a
+                // source that has some, storing nothing for ordinary nodes.
+                if source.rare.is_allocated() {
+                    let source_rare: &NodeRareState = &source.rare;
+                    let rare: &mut NodeRareState = &mut record.rare;
+                    rare.cryptographic_nonce = source_rare.cryptographic_nonce.clone();
+                    rare.shadow_reference_target = source_rare.shadow_reference_target.clone();
+                    rare.shadow_adopted_stylesheet_specifiers =
+                        source_rare.shadow_adopted_stylesheet_specifiers.clone();
+                }
                 *dom.arena.get_mut(target)? = record;
             }
             let target = entry.target.unwrap();

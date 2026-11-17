@@ -418,15 +418,26 @@ pub(super) fn set(
             url.set_fragment(fragment.as_deref());
         }
         "hash" => {
-            let previous = url.fragment().map(str::to_owned);
-            url::quirks::set_hash(&mut url, &value);
-            if url.fragment() == previous.as_deref() {
+            if !set_location_hash(&mut url, &value) {
                 return Ok(());
             }
         }
         _ => return Err(error("TypeError")),
     }
     navigate(scope, state, url, false, false)
+}
+/// Location's hash setter. Unlike `URL.hash` and `a.hash`, it does not turn
+/// the empty string into "no fragment": the result keeps an empty fragment,
+/// so `location.hash = ''` on `...#x` is a fragment navigation to `...#`
+/// and not a navigation that loads the document again. False when there is
+/// nothing to navigate to (an absent fragment stays absent for '').
+fn set_location_hash(url: &mut Url, value: &str) -> bool {
+    let previous = url.fragment().map(str::to_owned);
+    url::quirks::set_hash(url, value);
+    if url.fragment().is_none() && previous.is_some() && url.scheme() != "javascript" {
+        url.set_fragment(Some(""));
+    }
+    url.fragment() != previous.as_deref()
 }
 pub(super) fn operation<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -494,6 +505,44 @@ mod installation_tests {
             assert!(state.take_location_navigation().is_none());
             assert_eq!(state.location_url.borrow().as_str(), initial);
         }
+    }
+    #[test]
+    fn location_hash_setter_keeps_an_empty_fragment() {
+        let hash = |initial: &str, value: &str| {
+            let mut url = Url::parse(initial).unwrap();
+            let changed = set_location_hash(&mut url, value);
+            (changed, url.to_string())
+        };
+        // Clearing a fragment stays a fragment navigation.
+        assert_eq!(
+            hash("https://example.test/p?q#old", ""),
+            (true, "https://example.test/p?q#".into())
+        );
+        assert_eq!(
+            hash("https://example.test/p#old", "#"),
+            (true, "https://example.test/p#".into())
+        );
+        assert_eq!(
+            hash("https://example.test/p#old", "#new"),
+            (true, "https://example.test/p#new".into())
+        );
+        assert_eq!(
+            hash("https://example.test/p", "new"),
+            (true, "https://example.test/p#new".into())
+        );
+        // Nothing to do: same fragment, or none before and none asked for.
+        assert_eq!(
+            hash("https://example.test/p#old", "old"),
+            (false, "https://example.test/p#old".into())
+        );
+        assert_eq!(
+            hash("https://example.test/p", ""),
+            (false, "https://example.test/p".into())
+        );
+        assert_eq!(
+            hash("https://example.test/p#", ""),
+            (false, "https://example.test/p#".into())
+        );
     }
     fn eval<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> v8::Local<'s, v8::Value> {
         let source = v8::String::new(scope, source).unwrap();

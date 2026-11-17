@@ -77,6 +77,64 @@ fn captured_instance_maps(
     Ok((styles, content))
 }
 
+/// Remove a prolog document type declaration that has no internal subset.
+/// Such a declaration can only name an external subset, which no parser here
+/// reads, so it declares no entity and nothing in the document can depend on
+/// it. A declaration with an internal subset (the only place an entity can be
+/// declared for these parsers) is left in place and stays refused by the
+/// DTD-rejecting parse in `xml_bytes_with_type`, as does any declaration this
+/// scan cannot follow to its end.
+fn drop_external_doctype(text: &mut String) {
+    const OPEN: &str = "<!DOCTYPE";
+    let mut at = 0;
+    // Prolog content allowed before the declaration: white space, comments
+    // and processing instructions.
+    loop {
+        at += text[at..]
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        let rest = &text[at..];
+        let (open, close) = if rest.starts_with("<!--") {
+            (4, "-->")
+        } else if rest.starts_with("<?") {
+            (2, "?>")
+        } else {
+            break;
+        };
+        let Some(end) = rest[open..].find(close) else {
+            return;
+        };
+        at += open + end + close.len();
+    }
+    let Some(body) = text[at..].strip_prefix(OPEN) else {
+        return;
+    };
+    if !body.starts_with([' ', '\t', '\r', '\n']) {
+        return;
+    }
+    let mut quote = None;
+    let mut end = None;
+    for (offset, byte) in body.bytes().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                // An internal subset, or markup that is not a declaration tail.
+                b'[' | b'<' => return,
+                b'>' => {
+                    end = Some(at + OPEN.len() + offset + 1);
+                    break;
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(end) = end {
+        text.replace_range(at..end, "");
+    }
+}
 pub(crate) fn xml_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     xml_bytes_with_type(bytes, None)
 }
@@ -113,9 +171,12 @@ pub(crate) fn xml_bytes_with_type(
     {
         text.drain(..end + 2);
     }
+    drop_external_doctype(&mut text);
     if text.len() > MAX_SOURCE * 3 {
         return Err("decoded SVG exceeds 48 MiB".into());
     }
+    // This parse refuses every document type declaration still present, so no
+    // parser of this canonical text ever sees an entity declaration.
     let xml = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
     if xml.descendants().take(100_001).count() > 100_000 {
         return Err("SVG exceeds 100000 XML nodes".into());
@@ -930,5 +991,34 @@ mod encoding_tests {
             xml_bytes_with_type(&bytes, Some("image/svg+xml; charset=windows-1252")).unwrap();
         assert!(decoded.starts_with(b"<svg"));
         assert_eq!(xml_bytes(&decoded).unwrap(), decoded);
+    }
+    #[test]
+    fn doctype_without_internal_subset_is_dropped_and_internal_subsets_stay_refused() {
+        const SVG: &str =
+            "<svg xmlns='http://www.w3.org/2000/svg'><rect width='1' height='1'/></svg>";
+        for prolog in [
+            "<!DOCTYPE html>\n",
+            "<?xml version='1.0'?>\n<!-- c --><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">",
+            "<!DOCTYPE svg SYSTEM 'a>b[c.dtd' >",
+        ] {
+            let decoded = xml_bytes(format!("{prolog}{SVG}").as_bytes()).unwrap();
+            let text = std::str::from_utf8(&decoded).unwrap();
+            assert!(!text.contains("DOCTYPE"), "{prolog}");
+            assert!(text.ends_with(SVG), "{prolog}");
+            assert_eq!(xml_bytes(&decoded).unwrap(), decoded);
+        }
+        // Entity declarations, and anything that is not a plain prolog
+        // declaration, still reach the DTD-rejecting parse unchanged.
+        for refused in [
+            "<!DOCTYPE svg [<!ENTITY e \"x\">]><svg xmlns='http://www.w3.org/2000/svg'><text>&e;</text></svg>",
+            "<!DOCTYPE svg SYSTEM \"a.dtd\" [ ]><svg xmlns='http://www.w3.org/2000/svg'/>",
+            "<!DOCTYPE svg SYSTEM \"a.dtd\"><svg xmlns='http://www.w3.org/2000/svg'>&undeclared;</svg>",
+            "<!DOCTYPE svg SYSTEM \"unterminated><svg xmlns='http://www.w3.org/2000/svg'/>",
+        ] {
+            assert!(xml_bytes(refused.as_bytes()).is_err(), "{refused}");
+        }
+        let mut unchanged = String::from("<!DOCTYPEsvg><svg/>");
+        drop_external_doctype(&mut unchanged);
+        assert_eq!(unchanged, "<!DOCTYPEsvg><svg/>");
     }
 }

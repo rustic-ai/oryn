@@ -213,6 +213,25 @@ fn integer(value: &ScriptValue, key: &str) -> Result<i64, ScriptError> {
         .filter(|number| number.unsigned_abs() <= MAX_SAFE)
         .ok_or_else(|| ScriptError::invalid(format!("{key} must be a safe integer")))
 }
+/// A pointer move coordinate. WebDriver takes any finite Number here (wheel
+/// coordinates and deltas stay integers); testdriver sends the fractional
+/// values it computes from client rectangles. Native pointer positions are
+/// whole CSS pixels, so the value is rounded to the nearest one.
+fn coordinate(value: &ScriptValue, key: &str) -> Result<i64, ScriptError> {
+    let Some(ScriptValue::Number(number)) = value.get(key) else {
+        return Err(ScriptError::invalid(format!("{key} must be a number")));
+    };
+    number
+        .as_i64()
+        .or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite() && value.abs() <= MAX_SAFE as f64)
+                .map(|value| value.round() as i64)
+        })
+        .filter(|number| number.unsigned_abs() <= MAX_SAFE)
+        .ok_or_else(|| ScriptError::invalid(format!("{key} must be a finite safe number")))
+}
 fn duration(value: &ScriptValue) -> Result<Option<u64>, ScriptError> {
     value
         .get("duration")
@@ -463,8 +482,8 @@ impl ActionsRequest {
                         }
                     }
                     ("pointerMove", SourceKind::Pointer(_)) => Action::PointerMove {
-                        x: integer(action, "x")?,
-                        y: integer(action, "y")?,
+                        x: coordinate(action, "x")?,
+                        y: coordinate(action, "y")?,
                         origin: origin(action, false)?,
                         duration_ms: duration(action)?,
                         properties: properties(action)?,
@@ -1182,12 +1201,38 @@ mod tests {
                 ..
             }
         ));
-        for invalid in ["1.5", "9007199254740992", "-9007199254740992", "1e30"] {
+        for invalid in [
+            "9007199254740992",
+            "-9007199254740992",
+            "1e30",
+            "\"1\"",
+            "null",
+        ] {
             let json = format!(
                 r#"{{"actions":[{{"id":"p","type":"pointer","actions":[{{"type":"pointerMove","x":{invalid},"y":0}}]}}]}}"#
             );
             assert!(parse(&json).is_err(), "{invalid}");
         }
+        // Pointer moves take fractional coordinates (rounded to a pixel);
+        // wheel coordinates and deltas, durations and buttons do not.
+        let request=parse(r#"{"actions":[{"id":"p","type":"pointer","actions":[{"type":"pointerMove","x":13.4,"y":58.79199981689453},{"type":"pointerMove","x":-0.5,"y":-1.5}]}]}"#).unwrap();
+        assert!(matches!(
+            request.sources[0].actions[0],
+            Action::PointerMove { x: 13, y: 59, .. }
+        ));
+        assert!(matches!(
+            request.sources[0].actions[1],
+            Action::PointerMove { x: -1, y: -2, .. }
+        ));
+        for invalid in [
+            r#"{"type":"scroll","x":1.5,"y":0,"deltaX":0,"deltaY":0}"#,
+            r#"{"type":"scroll","x":0,"y":0,"deltaX":0,"deltaY":0.5}"#,
+        ] {
+            let json =
+                format!(r#"{{"actions":[{{"id":"w","type":"wheel","actions":[{invalid}]}}]}}"#);
+            assert!(parse(&json).is_err(), "{invalid}");
+        }
+        assert!(parse(r#"{"actions":[{"id":"p","type":"pointer","actions":[{"type":"pointerMove","x":0,"y":0,"duration":1.5}]}]}"#).is_err());
     }
 
     #[test]

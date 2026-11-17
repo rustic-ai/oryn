@@ -2070,6 +2070,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_body_stream_ends_after_reporting_the_limit() {
+        // A consumer that reads again after the refusal must get a terminal
+        // answer rather than a read that stays pending: the limit error is the
+        // last item of the stream for identity and content-coded bodies alike.
+        let source: BodyStream = Box::pin(stream::iter(vec![
+            Ok(Bytes::from_static(b"abc")),
+            Ok(Bytes::from_static(b"def")),
+            Ok(Bytes::from_static(b"ghi")),
+        ]));
+        let mut decoded = decode_content_stream(source, ContentEncoding::Identity, 16, 5);
+        assert_eq!(
+            decoded.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"abc")
+        );
+        assert!(matches!(
+            decoded.next().await,
+            Some(Err(TransportError::DecodedLimit { limit: 5 }))
+        ));
+        assert!(decoded.next().await.is_none());
+
+        // gzip of b"abcdef".
+        const GZIP: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x4b, 0x4c, 0x4a, 0x4e,
+            0x49, 0x4d, 0x03, 0x00, 0xef, 0x39, 0x8e, 0x4b, 0x06, 0x00, 0x00, 0x00,
+        ];
+        let source: BodyStream = Box::pin(stream::iter(vec![Ok(Bytes::from_static(GZIP))]));
+        let mut decoded = decode_content_stream(source, ContentEncoding::Gzip, 64, 5);
+        let mut delivered = 0;
+        let mut refusal = None;
+        while let Some(item) = decoded.next().await {
+            assert!(refusal.is_none(), "no item may follow the refusal");
+            match item {
+                Ok(chunk) => delivered += chunk.len(),
+                Err(error) => refusal = Some(error),
+            }
+        }
+        assert!(delivered <= 5);
+        assert!(matches!(
+            refusal,
+            Some(TransportError::DecodedLimit { limit: 5 })
+        ));
+
+        // At the limit the same body is delivered whole and then ends.
+        let source: BodyStream = Box::pin(stream::iter(vec![Ok(Bytes::from_static(GZIP))]));
+        let mut decoded = decode_content_stream(source, ContentEncoding::Gzip, 64, 6);
+        let mut body = Vec::new();
+        while let Some(item) = decoded.next().await {
+            body.extend_from_slice(&item.unwrap());
+        }
+        assert_eq!(body, b"abcdef");
+    }
+
+    #[tokio::test]
     async fn truncated_http_body_rejects_with_bounded_correlated_diagnostics() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

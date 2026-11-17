@@ -4497,6 +4497,7 @@ mod raw_v8 {
         global: Option<v8::Global<v8::Object>>,
         endpoints: RealmEndpoints,
     ) -> Result<(RealmId, v8::Global<v8::Context>), HostError> {
+        let _stage = crate::native_timing::stage("frame.realm_context_setup");
         let realm = scope
             .get_slot_mut::<NativeRealmIdentities>()
             .unwrap()
@@ -4770,6 +4771,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         document: NodeId,
         policy: Option<&DocumentCodePolicy>,
     ) -> Result<Rc<V8BindingState>, HostError> {
+        let _stage = crate::native_timing::stage("frame.document_bindings_setup");
         let scope = &mut v8::ContextScope::new(scope, context);
         let environment = current_environment(scope).map_err(HostError::Execution)?;
         if environment.realm != realm {
@@ -11823,6 +11825,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
 
         pub fn process_binding_releases(&mut self) -> Result<usize, HostError> {
+            let _stage = crate::native_timing::stage("host.binding_releases");
             let released_connected_roots = {
                 v8::scope!(let handle_scope, &mut self.isolate);
                 let mut released = 0;
@@ -11839,6 +11842,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 released
             };
             if released_connected_roots > 0 {
+                crate::native_timing::count("host.binding_releases.collections", 1);
                 self.isolate.low_memory_notification();
             }
             self.binding_states
@@ -13124,6 +13128,14 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             self.binding_states
                 .get(&realm)
                 .map(|state| state.document_stream_epoch())
+        }
+
+        /// The stream of the realm's current document that completed its load
+        /// publication and was replaced by document.open during it.
+        pub fn document_stream_replaced_after_load(&self, realm: RealmId) -> Option<u64> {
+            self.binding_states
+                .get(&realm)
+                .and_then(|state| state.document_stream_replaced_after_load())
         }
 
         pub fn realm_execution_live(&self, realm: RealmId) -> bool {

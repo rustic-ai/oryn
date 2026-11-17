@@ -2230,6 +2230,13 @@ impl RssMonitor {
     }
 }
 
+/// Pause between two polls of a pending script. The worker holds each poll
+/// for a few milliseconds and answers as soon as the script completes, so
+/// this only has to let another exchange take the page's client; it is not
+/// the polling interval. (A 10 ms sleep here was regularly stretched to
+/// 30-90 ms by the OS timer, once per testdriver round trip.)
+pub(crate) const SCRIPT_POLL_GAP: Duration = Duration::from_millis(1);
+
 /// One exchange's outcome for a caller which drives an asynchronous script's
 /// polls itself (`WorkerPage::request`, so the page's client can be released
 /// between them). `WorkerClient::request` is the same sequence in one call.
@@ -2968,7 +2975,7 @@ impl WorkerClient {
                 RequestStep::ScriptPending(pending) => pending,
             };
             // Each correlated exchange releases the shared session lock.
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(SCRIPT_POLL_GAP);
             step = self.poll_script(&pending)?;
         }
     }

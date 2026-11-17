@@ -186,7 +186,7 @@ impl DomRuntime {
         {
             return Ok(None);
         }
-        let Some(state) = self.arena.get(node)?.temporal_picker.as_ref() else {
+        let Some(state) = self.arena.get(node)?.temporal_picker.as_deref() else {
             return Ok(None);
         };
         let mut state = state.clone();
@@ -294,7 +294,7 @@ impl DomRuntime {
         for old in old {
             self.remove_from_top_layer(old);
         }
-        self.arena.get_mut(node)?.temporal_picker = Some(picker);
+        self.arena.get_mut(node)?.temporal_picker = Some(Box::new(picker));
         self.add_to_top_layer(node, TopLayerKind::TemporalPicker)
     }
     fn update_temporal_picker_title(
@@ -723,7 +723,7 @@ impl DomRuntime {
             .iter()
             .position(|item| item.value == picker.draft)
             .unwrap_or(0);
-        self.arena.get_mut(node)?.temporal_picker = Some(picker);
+        self.arena.get_mut(node)?.temporal_picker = Some(Box::new(picker));
         self.record_mutation(Mutation::FormState { node });
         Ok(None)
     }
@@ -733,7 +733,7 @@ impl DomRuntime {
         };
         let target = picker.active as i64 + i64::from(rows) * picker.columns as i64;
         picker.active = target.clamp(0, picker.items.len().saturating_sub(1) as i64) as usize;
-        self.arena.get_mut(node)?.temporal_picker = Some(picker);
+        self.arena.get_mut(node)?.temporal_picker = Some(Box::new(picker));
         self.record_mutation(Mutation::FormState { node });
         Ok(())
     }
@@ -783,7 +783,7 @@ impl DomRuntime {
             picker.active = (picker.active as i64 + i64::from(delta))
                 .rem_euclid(picker.items.len() as i64) as usize;
         }
-        self.arena.get_mut(node)?.temporal_picker = Some(picker);
+        self.arena.get_mut(node)?.temporal_picker = Some(Box::new(picker));
         self.record_mutation(Mutation::FormState { node });
         Ok(())
     }

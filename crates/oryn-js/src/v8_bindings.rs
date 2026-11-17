@@ -303,6 +303,7 @@ mod top_layer;
 pub use native_drag_image::{snapshot_native_paint_resources, take_native_drag_feedback};
 mod form_data_iterators;
 mod global_events;
+mod inline_event_handlers;
 mod page_swap;
 mod post_connection_scripts;
 mod prerender_activation;
@@ -1394,6 +1395,7 @@ enum PlatformObjectRecord {
         readable_id: u64,
         readable_controller_id: u64,
         writable_id: u64,
+        readable_size: Option<stream_graph::Owned<v8::Function>>,
     },
     TransformStream {
         readable_id: u64,
@@ -2803,6 +2805,10 @@ pub struct V8BindingState {
     document_prerendering: Cell<bool>,
     initial_pageshow_delivered: Cell<bool>,
     document_completely_loaded: Cell<bool>,
+    // (document generation, stream epoch) of the root input stream whose load
+    // publication ran to its end and found the stream replaced by
+    // document.open during that same publication.
+    load_completed_replaced_stream: Cell<Option<(u64, u64)>>,
     stream_anchors: RefCell<BTreeMap<u64, v8::Weak<v8::Object>>>,
     stream_activity_roots: RefCell<BTreeMap<u64, v8::Global<v8::Object>>>,
     stream_anchor_releases: Rc<RefCell<Vec<u64>>>,
@@ -2893,6 +2899,8 @@ pub struct V8BindingState {
     released_events: Rc<RefCell<Vec<u64>>>,
     listeners: RefCell<BTreeMap<(NodeId, String), Vec<EventListener>>>,
     event_handlers: RefCell<BTreeMap<(NodeId, String), v8::Global<v8::Value>>>,
+    // Content attributes whose handler body has not been compiled yet.
+    uncompiled_event_handlers: RefCell<BTreeSet<(NodeId, String)>>,
     suppressed_content_handlers: RefCell<BTreeSet<NodeId>>,
     next_mutation_observer_id: Cell<u64>,
     mutation_observers: RefCell<BTreeMap<u64, MutationObserverEntry>>,
@@ -3151,6 +3159,9 @@ type SharedRangeSelections = Rc<RefCell<Vec<RcWeak<Cell<Option<u64>>>>>>;
 pub struct DomLifecycleCheckpoint(pub fn(&mut v8::PinScope)->Result<(),V8BindingError>);
 
 pub fn checkpoint_dom_lifecycle(scope: &mut v8::PinScope) {
+    // Runs after every generated operation and attribute setter. Diagnostic
+    // only: none when the embedder installed no timing hook.
+    let _stage = native_binding_stage(scope, "dom.lifecycle_checkpoint");
     if let Err(error) = image_decode_promises::checkpoint(scope) {
         throw_binding_error(scope, &error);
         return;
@@ -3185,7 +3196,10 @@ pub fn checkpoint_dom_lifecycle(scope: &mut v8::PinScope) {
             throw_binding_error(scope, &error);
             return;
         }
-        if let Err(error) = state.reconcile_inline_style_policy() {
+        let policy_stage = native_binding_stage(scope, "dom.lifecycle.inline_style_policy");
+        let reconciled = state.reconcile_inline_style_policy();
+        drop(policy_stage);
+        if let Err(error) = reconciled {
             throw_binding_error(scope, &error);
             return;
         }
@@ -3943,6 +3957,19 @@ impl V8BindingState {
     }
     pub fn document_completely_loaded(&self) -> bool {
         self.document_completely_loaded.get() && !self.execution_retired()
+    }
+    /// The stream epoch of this document generation that reached its load
+    /// publication and was replaced by document.open while that publication
+    /// ran (the document's own load listener). A navigation waiting for that
+    /// stream has completed its load; it is settled, not cancelled. A stream
+    /// replaced while parsing, or from DOMContentLoaded, is never recorded.
+    pub fn document_stream_replaced_after_load(&self) -> Option<u64> {
+        self.load_completed_replaced_stream
+            .get()
+            .filter(|(generation, _)| {
+                *generation == self.document_generation() && !self.execution_retired()
+            })
+            .map(|(_, stream)| stream)
     }
     pub fn execution_suspended(&self) -> bool {
         self.execution_suspended.get()
@@ -5847,7 +5874,15 @@ impl V8BindingState {
                 {
                     stream.host_read_pending = false;
                 }
-                let reason = readable_streams::type_error(scope, &error.to_string())?;
+                // The host's own reason is the message. The wrapper's text
+                // describes a missing generated binding, which this is not.
+                let message = match &error {
+                    V8BindingError::Unsupported { interface, member } if interface == "Host" => {
+                        member.clone()
+                    }
+                    other => other.to_string(),
+                };
+                let reason = readable_streams::type_error(scope, &message)?;
                 readable_streams::error(scope, self, stream_object_id, reason)?;
             }
             (pending, Err(_error)) => {
@@ -7428,6 +7463,16 @@ impl V8BindingState {
     /// an earlier realm after its turn. Do not consume, prune, or acknowledge
     /// any entry here. Future/delayed entries conservatively retain the cap.
     pub fn has_pending_executable_checkpoint_work(&self, include_history_update: bool) -> bool {
+        self.pending_executable_checkpoint_work(include_history_update)
+            .is_some()
+    }
+
+    /// The first queue that makes `has_pending_executable_checkpoint_work`
+    /// true, named as a timing counter. The order is the order of that test.
+    pub fn pending_executable_checkpoint_work(
+        &self,
+        include_history_update: bool,
+    ) -> Option<&'static str> {
         macro_rules! queued {
             ($field:ident) => {
                 self.$field
@@ -7435,60 +7480,125 @@ impl V8BindingState {
                     .map_or(true, |queue| !queue.is_empty())
             };
         }
-        queued!(pending_dynamic_scripts)
-            || queued!(pending_dynamic_stylesheets)
-            || queued!(pending_dynamic_frames)
-            || queued!(pending_referrer_policies)
-            || queued!(pending_default_actions)
-            || queued!(pending_history_traversal)
-            || self
-                .pending_location_navigation
+        macro_rules! pending {
+            ($name:literal, $test:expr) => {
+                if $test {
+                    return Some(concat!("executable.checkpoint_pending.", $name));
+                }
+            };
+        }
+        pending!("dynamic_scripts", queued!(pending_dynamic_scripts));
+        pending!("dynamic_stylesheets", queued!(pending_dynamic_stylesheets));
+        pending!("dynamic_frames", queued!(pending_dynamic_frames));
+        pending!("referrer_policies", queued!(pending_referrer_policies));
+        pending!("default_actions", queued!(pending_default_actions));
+        pending!("history_traversal", queued!(pending_history_traversal));
+        pending!(
+            "location_navigation",
+            self.pending_location_navigation
                 .try_borrow()
                 .map_or(true, |pending| pending.is_some())
-            || self.closed_document_stream.get().is_some()
-            || self.document_parser_gate.try_borrow().map_or(true, |gate| {
+        );
+        pending!(
+            "closed_document_stream",
+            self.closed_document_stream.get().is_some()
+        );
+        pending!(
+            "parser_gate",
+            self.document_parser_gate.try_borrow().map_or(true, |gate| {
                 gate.as_ref().is_some_and(|gate| gate.unclaimed())
             })
-            || navigation_api::executable_checkpoint_pending(self, include_history_update)
-            || self.custom_elements.checkpoint_pending(self)
-            || post_connection_scripts::checkpoint_pending(self)
-            || self.has_pending_selection_change()
-            || queued!(control_event_tasks)
-            || queued!(stylesheet_event_tasks)
-            || self
-                .window_messages
+        );
+        pending!(
+            "navigation_api",
+            navigation_api::executable_checkpoint_pending(self, include_history_update)
+        );
+        pending!(
+            "custom_elements",
+            self.custom_elements.checkpoint_pending(self)
+        );
+        pending!(
+            "post_connection_scripts",
+            post_connection_scripts::checkpoint_pending(self)
+        );
+        pending!("selection_change", self.has_pending_selection_change());
+        pending!("control_event_tasks", queued!(control_event_tasks));
+        pending!("stylesheet_event_tasks", queued!(stylesheet_event_tasks));
+        pending!(
+            "window_messages",
+            self.window_messages
                 .try_borrow()
                 .map_or(true, |queue| !queue.tasks.is_empty())
-            || queued!(native_csp_tasks)
-            || queued!(script_error_diagnostics)
-            || queued!(editing_recovery)
-            || queued!(range_clone_completions)
-            || queued!(stream_anchor_releases)
-            || queued!(text_encoding_releases)
-            || queued!(platform_listener_releases)
-            || owned_unpublished_cleanup::pending(self)
-            || self
-                .wrappers
+        );
+        pending!("native_csp_tasks", queued!(native_csp_tasks));
+        pending!(
+            "script_error_diagnostics",
+            queued!(script_error_diagnostics)
+        );
+        pending!("editing_recovery", queued!(editing_recovery));
+        pending!("range_clone_completions", queued!(range_clone_completions));
+        pending!("stream_anchor_releases", queued!(stream_anchor_releases));
+        pending!("text_encoding_releases", queued!(text_encoding_releases));
+        pending!(
+            "platform_listener_releases",
+            queued!(platform_listener_releases)
+        );
+        pending!(
+            "owned_unpublished_cleanup",
+            owned_unpublished_cleanup::pending(self)
+        );
+        pending!(
+            "wrapper_weak_releases",
+            self.wrappers
                 .try_borrow()
                 .map_or(true, |wrappers| wrappers.has_pending_weak_releases())
-            || node_iterators::checkpoint_releases_pending()
-            || node_lists::checkpoint_releases_pending(self)
-            || DomRuntime::has_pending_tracked_node_leases()
-            || self
-                .opaque_range_objects
+        );
+        pending!(
+            "node_iterator_releases",
+            node_iterators::checkpoint_releases_pending()
+        );
+        pending!(
+            "node_list_releases",
+            node_lists::checkpoint_releases_pending(self)
+        );
+        pending!(
+            "tracked_node_leases",
+            DomRuntime::has_pending_tracked_node_leases()
+        );
+        pending!(
+            "opaque_range_releases",
+            self.opaque_range_objects
                 .try_borrow()
                 .map_or(true, |objects| {
                     objects.values().any(|object| object.is_empty())
                 })
-            || self.ranges.try_borrow().map_or(true, |ranges| {
+        );
+        pending!(
+            "range_releases",
+            self.ranges.try_borrow().map_or(true, |ranges| {
                 self.range_objects.try_borrow().map_or(true, |objects| {
+                    // `collect_dead_ranges` never drops a range that a
+                    // Selection still holds, wrapped or not. A caret or a
+                    // selection made natively (focus, pointer, keyboard) has
+                    // no wrapper for as long as it exists, so counting it
+                    // here kept every checkpoint at its pass cap. An
+                    // unavailable registry still reports pending.
+                    let selections = self.range_selections.try_borrow().ok();
                     ranges.keys().any(|id| {
                         objects
                             .get(id)
                             .is_none_or(|object| object.handle.is_empty())
+                            && !selections.as_ref().is_some_and(|selections| {
+                                selections
+                                    .iter()
+                                    .filter_map(RcWeak::upgrade)
+                                    .any(|selection| selection.get() == Some(*id))
+                            })
                     })
                 })
             })
+        );
+        None
     }
 
     pub fn has_pending_dynamic_scripts(&self) -> bool {
@@ -14081,18 +14191,27 @@ fn readable_enqueue_chunk(
         };
         *stream_id
     };
+    let sized = match transform_streams::readable_size(scope, state, stream_id, &chunk)? {
+        transform_streams::SizedEnqueue::Unsized => false,
+        transform_streams::SizedEnqueue::Queue => true,
+        transform_streams::SizedEnqueue::Discard => return Ok(()),
+    };
     let waiter = {
         let mut record = platform_object_mut(state, stream_id)?;
         let PlatformObjectRecord::ReadableStream(stream) = &mut *record else {
             return Err(V8BindingError::Allocation("ReadableStream record"));
         };
-        if stream.closed {
+        if stream.closed && !sized {
             return Err(V8BindingError::Unsupported {
                 interface: "ReadableStreamDefaultController".into(),
                 member: "enqueue after close".into(),
             });
         }
-        let waiter = stream.waiting.pop_front();
+        let waiter = if sized {
+            None
+        } else {
+            stream.waiting.pop_front()
+        };
         if waiter.is_none() {
             stream.queue.push_back(chunk.clone());
         }
@@ -27582,7 +27701,7 @@ fn pump_response_body_inner(
             state,
             PlatformHostRequest::HttpRead {
                 stream_id: host_stream_id,
-                max_bytes: 64 * 1024,
+                max_bytes: readable_streams::HOST_BODY_READ_BYTES,
             },
             PendingPlatformOperation::BodyRead {
                 stream_object_id: stream_id,
@@ -28493,7 +28612,7 @@ fn request_body_read_ahead(
         state,
         PlatformHostRequest::HttpRead {
             stream_id: host,
-            max_bytes: 64 * 1024,
+            max_bytes: readable_streams::HOST_BODY_READ_BYTES,
         },
         PendingPlatformOperation::BodyRead {
             stream_object_id: stream_id,
@@ -28591,7 +28710,7 @@ fn read_native_stream<'s>(
             state,
             PlatformHostRequest::HttpRead {
                 stream_id: host_stream_id,
-                max_bytes: 64 * 1024,
+                max_bytes: readable_streams::HOST_BODY_READ_BYTES,
             },
             PendingPlatformOperation::BodyRead {
                 stream_object_id: stream_id,
@@ -33010,6 +33129,18 @@ pub fn wrap_node<'s>(
             }
             continue;
         }
+        // Animation and transition handlers own a listener registration and
+        // stay eager; a content handler with an IDL accessor on the wrapper's
+        // prototype chain compiles on first use. Names without an accessor
+        // keep the eager own property below, as before.
+        if web_animations::handler_event_type(&name).is_none() {
+            let accessor = v8::String::new(scope, &name)
+                .ok_or(V8BindingError::Allocation("inline event property"))?;
+            if object.has(scope, accessor.into()).unwrap_or(false) {
+                inline_event_handlers::register(state, node, &name)?;
+                continue;
+            }
+        }
         let function = compile_inline_event_handler(scope, &source)?;
         let key = v8::String::new(scope, &name)
             .ok_or(V8BindingError::Allocation("inline event property"))?;
@@ -36279,6 +36410,7 @@ fn get_attribute_value<'s>(
                 None => v8::null(scope).into(),
             });
         }
+        inline_event_handlers::compile_pending(scope, state, node, member)?;
         return Ok(state
             .event_handlers
             .borrow()
@@ -37996,7 +38128,7 @@ fn get_attribute_value<'s>(
                     .map_or("", String::as_str),
             )?
         }
-        ("HTMLDialogElement", "returnValue") => v8_string(scope, &record.dialog_return_value)?,
+        ("HTMLDialogElement", "returnValue") => v8_string(scope, &record.rare.dialog_return_value)?,
         ("HTMLDialogElement", "closedBy") => {
             let raw = record.attributes.get_null("closedby").map_or("", String::as_str);
             let value = ["any", "closerequest", "none"].into_iter()
@@ -39067,6 +39199,7 @@ fn set_attribute_value<'s>(
             return Ok(());
         }
         let key = (node, member.to_string());
+        state.uncompiled_event_handlers.borrow_mut().remove(&key);
         let present = if value.is_null_or_undefined() {
             state.event_handlers.borrow_mut().remove(&key);
             false
@@ -39504,7 +39637,7 @@ fn set_attribute_value<'s>(
             // accepted post-fragment source rather than the pre-fragment value.
             let mut dom = state.dom.borrow_mut();
             let accepted = dom.arena().text_content(node)?;
-            dom.arena_mut().get_mut(node)?.script_trusted_text = accepted;
+            dom.arena_mut().get_mut(node)?.rare.script_trusted_text = accepted;
         }
         preparation.finish_mutation(scope, result)?;
         return Ok(());
@@ -39537,6 +39670,7 @@ fn set_attribute_value<'s>(
                         .borrow_mut()
                         .arena_mut()
                         .get_mut(node)?
+                        .rare
                         .script_trusted_text = trusted;
                 }
                 preparation.finish_mutation(scope, result)?;
@@ -39617,7 +39751,7 @@ fn set_attribute_value<'s>(
         }
         ("Attr", "value") => dom.set_attribute_node_value(node, value)?,
         ("HTMLDialogElement", "returnValue") => {
-            dom.arena_mut().get_mut(node)?.dialog_return_value = value;
+            dom.arena_mut().get_mut(node)?.rare.dialog_return_value = value;
         }
         ("HTMLDialogElement", "closedBy") => {
             dom.set_attribute_ns(node, None, "closedby", value)?;
@@ -46429,6 +46563,10 @@ fn clear_document_stream_listeners(
             .event_handlers
             .borrow_mut()
             .retain(|(node, _), _| !nodes.contains(node));
+        owner
+            .uncompiled_event_handlers
+            .borrow_mut()
+            .retain(|(node, _)| !nodes.contains(node));
         // The content attributes remain serialized on retained old nodes, but
         // later wrapper creation must not reactivate their cleared handlers.
         owner
@@ -46449,6 +46587,7 @@ fn clear_document_stream_listeners(
         let types = dom
             .arena()
             .get(node)?
+            .rare
             .event_listeners
             .iter()
             .cloned()
@@ -46617,6 +46756,7 @@ pub fn prepare_script_text(
         .borrow()
         .arena()
         .get(script)?
+        .rare
         .script_trusted_text
         .clone();
     if oryn_dom::dom_string::units(&input) == oryn_dom::dom_string::units(&trusted) {
@@ -46769,6 +46909,7 @@ pub fn prepare_script_text(
         .borrow_mut()
         .arena_mut()
         .get_mut(script)?
+        .rare
         .script_trusted_text = source.clone();
     let dom = state.dom.borrow();
     if !dom.is_connected(script)?
@@ -47275,6 +47416,12 @@ fn attribute_resource_changed(
     if !svg_script_href && !svg_image_href && namespace.is_some_and(|value| !value.is_empty()) {
         return Ok(());
     }
+    if local_name.starts_with("on")
+        && web_animations::handler_event_type(local_name).is_none()
+        && !is_window_handler_alias(state, node, local_name)
+    {
+        inline_event_handlers::attribute_changed(state, node, local_name)?;
+    }
     let Some(owner) = active_document_state_for_node(scope, state, node) else {
         return Ok(());
     };
@@ -47383,12 +47530,18 @@ fn attribute_resource_changed(
                     | "referrerpolicy"
             ) =>
         {
-            state.prepared_stylesheets.borrow_mut().remove(&node);
-            state
-                .pending_dynamic_stylesheets
-                .borrow_mut()
-                .retain(|pending| *pending != node);
-            prepare_dynamic_stylesheet_subtree(state, node)?;
+            // A media change keeps the sheet and its source revision: the
+            // cascade reads the attribute live. Re-queueing the owner would
+            // fetch the sheet again and fire a second load event, which an
+            // `onload="this.media='all'"` handler turns into a fetch loop.
+            if local_name != "media" {
+                state.prepared_stylesheets.borrow_mut().remove(&node);
+                state
+                    .pending_dynamic_stylesheets
+                    .borrow_mut()
+                    .retain(|pending| *pending != node);
+                prepare_dynamic_stylesheet_subtree(state, node)?;
+            }
             prepare_native_module_preloads(scope, state, node)?;
         }
         "source"
@@ -62110,6 +62263,7 @@ fn document_head_body_getters_keep_foreign_owner_and_namespace() {
                     .arena()
                     .get(script)
                     .unwrap()
+                    .rare
                     .script_trusted_text
             ),
             units
@@ -62452,6 +62606,7 @@ fn document_head_body_getters_keep_foreign_owner_and_namespace() {
                     .arena()
                     .get(script)
                     .unwrap()
+                    .rare
                     .script_trusted_text
                     .is_empty(),
                 "obsolete callback result must not change remembered trust, mode {mode}"
@@ -68615,6 +68770,7 @@ opening.onsuccess = () => {
                 .arena()
                 .get(root)
                 .unwrap()
+                .rare
                 .event_listeners
                 .is_empty()
         );
@@ -77803,6 +77959,43 @@ opening.onsuccess = () => {
                 .is_err()
         );
         assert_eq!(state.range_memory_delta.get(), 0);
+    }
+
+    #[test]
+    fn selected_native_range_is_not_pending_checkpoint_release_work() {
+        initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            html::parse("<main>text</main>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        // A caret set without ever exposing a Range: the same record a
+        // focus, pointer or keyboard default action leaves behind.
+        let source = v8::String::new(
+            scope,
+            "document.getSelection().collapse(document.querySelector('main').firstChild, 1);true",
+        )
+        .unwrap();
+        assert!(
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true()
+        );
+        state.process_weak_releases().unwrap();
+        let selected = state.selection_range.get().unwrap();
+        assert!(state.ranges.borrow().contains_key(&selected));
+        assert!(!state.range_objects.borrow().contains_key(&selected));
+        // The collector keeps it for as long as it is selected, so it is not
+        // work a further checkpoint pass could finish.
+        assert_ne!(
+            state.pending_executable_checkpoint_work(false),
+            Some("executable.checkpoint_pending.range_releases")
+        );
     }
 
     #[test]

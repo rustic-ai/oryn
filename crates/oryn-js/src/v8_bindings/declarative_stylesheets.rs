@@ -96,7 +96,7 @@ fn prepare_root_in_context(
         {
             return Ok(());
         }
-        record.shadow_adopted_stylesheet_specifiers.clone()
+        record.rare.shadow_adopted_stylesheet_specifiers.clone()
     };
     let Some(value) = value else { return Ok(()) };
     let Some(hook) = scope

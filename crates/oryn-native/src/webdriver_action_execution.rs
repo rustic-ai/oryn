@@ -44,6 +44,8 @@ pub(crate) struct ActionExecution {
     text: Option<OsTextProgress>,
     motions: Vec<Motion>,
     wheels: std::collections::BTreeMap<String, WheelTransaction>,
+    /// Where each wheel source last scrolled, in root viewport coordinates.
+    wheel_positions: std::collections::BTreeMap<String, (f64, f64)>,
 }
 impl ActionExecution {
     pub fn new(
@@ -63,6 +65,7 @@ impl ActionExecution {
             text: None,
             motions: Vec::new(),
             wheels: Default::default(),
+            wheel_positions: Default::default(),
         })
     }
     /// True means all ticks finished. Errors preserve successfully dispatched
@@ -315,6 +318,17 @@ impl ActionExecution {
                             *y,
                             (0., 0.),
                         )?;
+                        // A transaction keeps its target only while the
+                        // wheel stays where it is. A scroll action at another
+                        // point is a new gesture and is hit tested again, as
+                        // a wheel that moved off its latched target is.
+                        if self
+                            .wheel_positions
+                            .insert(source.id.clone(), position)
+                            .is_some_and(|previous| previous != position)
+                        {
+                            self.wheels.remove(&source.id);
+                        }
                         let transaction = self
                             .wheels
                             .entry(source.id.clone())
@@ -1849,7 +1863,7 @@ mod wheel_transaction_tests {
         }
     }
     #[test]
-    fn simultaneous_wheel_sources_have_independent_targets_and_cancelable_defaults() {
+    fn simultaneous_wheel_sources_retarget_at_a_new_point_and_have_cancelable_defaults() {
         let mut page=RustExecutableDocument::load("<style>body{margin:0;height:3000px}div{position:fixed;left:0;width:100px;height:40px}#a{top:0}#b{top:50px}</style><div id=a></div><div id=b></div>").unwrap();
         page.execute("globalThis.seen=[];window.addEventListener('wheel',e=>{seen.push(e.target.id);e.preventDefault()},{passive:false})").unwrap();
         run(
@@ -1858,7 +1872,7 @@ mod wheel_transaction_tests {
             r#"{"actions":[{"id":"one","type":"wheel","actions":[{"type":"scroll","x":10,"y":10,"deltaX":0,"deltaY":30,"duration":0},{"type":"scroll","x":10,"y":60,"deltaX":0,"deltaY":30,"duration":0}]},{"id":"two","type":"wheel","actions":[{"type":"scroll","x":10,"y":60,"deltaX":0,"deltaY":30,"duration":0},{"type":"scroll","x":10,"y":10,"deltaX":0,"deltaY":30,"duration":0}]}]}"#,
         );
         assert_eq!(
-            page.evaluate("seen.join()==='a,b,a,b'&&document.scrollingElement.scrollTop===0")
+            page.evaluate("seen.join()==='a,b,b,a'&&document.scrollingElement.scrollTop===0")
                 .unwrap(),
             "true"
         );

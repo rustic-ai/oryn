@@ -39,11 +39,11 @@ impl DomRuntime {
             .attribute_in_null_namespace(node, "multiple")?
             .is_some();
         let session = self.mutation_cursor().0;
-        self.arena.get_mut(node)?.file_picker = Some(FilePicker {
+        self.arena.get_mut(node)?.file_picker = Some(Box::new(FilePicker {
             session,
             accept,
             multiple,
-        });
+        }));
         self.record_mutation(Mutation::FormState { node });
         Ok(true)
     }
@@ -55,7 +55,7 @@ impl DomRuntime {
         {
             return Ok(None);
         }
-        let Some(mut request) = self.arena.get(node)?.file_picker.clone() else {
+        let Some(mut request) = self.arena.get(node)?.file_picker.as_deref().cloned() else {
             return Ok(None);
         };
         request.multiple = self

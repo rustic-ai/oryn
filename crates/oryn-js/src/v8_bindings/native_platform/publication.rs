@@ -1731,6 +1731,27 @@ pub(in super::super) fn enqueue_local_csp(
     };
     admit(state, pending)
 }
+/// CSP "report a violation" queues one task per violation (wording relied on
+/// from memory), so a listener's promise reactions run before the next
+/// violation event is dispatched. Returns false when the remaining queue must
+/// stay pending.
+fn finish_csp_task(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<bool, V8BindingError> {
+    if state.execution_suspended() || scope.is_execution_terminating() {
+        return Ok(false);
+    }
+    // Synchronous drain from an author stack is not a task boundary.
+    if !v8::StackTrace::current_stack_trace(scope, 1)
+        .is_some_and(|trace| trace.get_frame_count() == 0)
+    {
+        return Ok(true);
+    }
+    scope.perform_microtask_checkpoint();
+    finish_idb_task_checkpoint(scope, state)?;
+    Ok(!state.execution_suspended() && !scope.is_execution_terminating())
+}
 fn defer(state: &V8BindingState) {
     let mut platform = state.native_platform.borrow_mut();
     let millis = (25u64 << platform.publication_retry_attempt.min(6)).min(1000);
@@ -1856,13 +1877,19 @@ pub(in super::super) fn drain(
                 if state.execution_retired() || pending.cancelled {
                     continue;
                 }
-                let mut platform = state.native_platform.borrow_mut();
-                match pending.payload {
-                    Payload::Csp(value) => platform.csp_cursor = value.id,
-                    Payload::Storage(value) => platform.storage_cursor = value.id,
-                    _ => {}
+                let csp = matches!(&pending.payload, Payload::Csp(_) | Payload::LocalCsp(_));
+                {
+                    let mut platform = state.native_platform.borrow_mut();
+                    match pending.payload {
+                        Payload::Csp(value) => platform.csp_cursor = value.id,
+                        Payload::Storage(value) => platform.storage_cursor = value.id,
+                        _ => {}
+                    }
                 }
                 count += 1;
+                if csp && !finish_csp_task(scope, state)? {
+                    return Ok(count);
+                }
             }
             other => {
                 state
@@ -2361,6 +2388,35 @@ mod tests {
         assert_eq!(dispatch_now(scope, &state).unwrap(), 0);
         assert!(state.native_platform.borrow().publications.is_empty());
         assert!(eval(scope, "calls===1").is_true());
+    }
+    #[test]
+    fn consecutive_csp_events_are_separate_tasks_with_microtask_checkpoints() {
+        super::super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        // The page host runs with explicit microtask checkpoints.
+        scope.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        eval(
+            scope,
+            "globalThis.log=[];document.addEventListener('securitypolicyviolation',()=>{log.push('event');Promise.resolve().then(()=>log.push('microtask'))})",
+        );
+        for id in [1, 2] {
+            let Payload::Csp(event) = violation(id) else {
+                unreachable!()
+            };
+            enqueue_local_csp(&state, event).unwrap();
+        }
+        assert_eq!(dispatch_now(scope, &state).unwrap(), 2);
+        assert!(eval(scope, "log.join()==='event,microtask,event,microtask'").is_true());
+        assert!(state.native_platform.borrow().publications.is_empty());
     }
     #[test]
     fn property_getter_retirement_prevents_returned_callback_invocation() {

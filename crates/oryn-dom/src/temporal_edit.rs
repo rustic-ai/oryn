@@ -486,7 +486,7 @@ impl DomRuntime {
             }
         }
         let selection = edit.selection();
-        self.arena.get_mut(node)?.temporal_edit = Some(edit);
+        self.arena.get_mut(node)?.temporal_edit = Some(Box::new(edit));
         self.record_mutation(Mutation::FormState { node });
         Ok(Some(TemporalEditOutcome {
             changed,
@@ -570,7 +570,7 @@ impl DomRuntime {
         let canonical = self.temporal_native_text_to_canonical(node, &value)?;
         let edit = self.temporal_model(node, &canonical)?;
         self.set_value(node, edit.render(false), sensitive)?;
-        self.arena.get_mut(node)?.temporal_edit = Some(edit);
+        self.arena.get_mut(node)?.temporal_edit = Some(Box::new(edit));
         Ok(())
     }
     pub fn align_temporal_selection(&mut self, node: NodeId, start: u32) -> Result<(), DomError> {
@@ -588,7 +588,7 @@ impl DomRuntime {
             edit.digits = 0;
             edit.advanced = false;
         }
-        self.arena.get_mut(node)?.temporal_edit = Some(edit);
+        self.arena.get_mut(node)?.temporal_edit = Some(Box::new(edit));
         Ok(())
     }
     pub(super) fn replace_temporal_edit(
@@ -625,7 +625,7 @@ impl DomRuntime {
         self.set_value(node, raw, sensitive)?;
         let record = self.arena.get_mut(node)?;
         record.user_edited_value = true;
-        record.temporal_edit = Some(edit);
+        record.temporal_edit = Some(Box::new(edit));
         if record.pending_edit_value.is_none() {
             record.pending_edit_value = Some(before);
         }
@@ -639,7 +639,12 @@ mod tests {
     #[test]
     fn optional_locale_profile_keeps_nodes_compact_and_clones_independent() {
         assert!(std::mem::size_of::<Option<TemporalEdit>>() <= 128);
-        assert!(std::mem::size_of::<Node>() <= 1536);
+        // With the 16-byte shared-record header a node must stay within the
+        // allocator's 16-byte-granular range (up to 1,008 bytes); above it a
+        // record is rounded up to a multiple of 512 bytes. 752 keeps the
+        // shared record within 768 bytes.
+        let node_bytes = std::mem::size_of::<Node>();
+        assert!(node_bytes <= 752, "Node is {node_bytes} bytes");
         let mut edit = TemporalEdit::new("date", "2024-02-29", false, false);
         edit.profile = Some(Box::new(ControlLocale {
             months: std::array::from_fn(|i| format!("month{i}")),

@@ -31,6 +31,12 @@ pub(super) struct Pipe {
     pub(super) active: bool,
     writing: bool,
     waiting: bool,
+    /// A read of the source is outstanding; its result has not been handled.
+    reading: bool,
+    /// The source reader's closed promise fulfilled: the source is closed and
+    /// its queue is empty. A chunk already taken by a read may still be on its
+    /// way to the destination.
+    source_closed: bool,
     actions: usize,
     action_failed: bool,
     action_epoch: u64,
@@ -157,7 +163,21 @@ fn handle<'s>(
         if rejected {
             return shutdown(scope, state, id, Stop::Source, Some(value));
         }
-        return Ok(());
+        // Closing must be propagated forward as soon as the source is or
+        // becomes closed, also while the destination applies backpressure and
+        // the pipe is not reading. The closed promise settles before the
+        // reaction of the read which took the last chunk, so that chunk is
+        // written first: the read result, or the completion of its write,
+        // finishes the pipe. shutdown() itself waits for a write in flight.
+        let reading = {
+            let mut pipe = record.borrow_mut();
+            pipe.source_closed = true;
+            pipe.reading
+        };
+        if reading {
+            return Ok(());
+        }
+        return shutdown(scope, state, id, Stop::Complete, None);
     }
     if kind == 5 {
         if record.borrow().stop.is_some() {
@@ -181,9 +201,19 @@ fn handle<'s>(
         if rejected {
             return shutdown(scope, state, id, Stop::Destination, Some(value));
         }
+        if record.borrow().source_closed {
+            // The final chunk has been written and nothing is left to read.
+            return shutdown(scope, state, id, Stop::Complete, None);
+        }
         return ready(scope, state, id);
     }
-    record.borrow_mut().waiting = false;
+    {
+        let mut pipe = record.borrow_mut();
+        pipe.waiting = false;
+        if kind == 2 {
+            pipe.reading = false;
+        }
+    }
     if record.borrow().stop.is_some() {
         return Ok(());
     }
@@ -202,7 +232,11 @@ fn handle<'s>(
     }
     if kind == 1 {
         let reader = record.borrow().reader;
-        record.borrow_mut().waiting = true;
+        {
+            let mut pipe = record.borrow_mut();
+            pipe.waiting = true;
+            pipe.reading = true;
+        }
         let value = read_native_stream(scope, state, reader)?
             .ok_or_else(|| error("pipe read returned no promise"))?;
         let promise = v8::Local::<v8::Promise>::try_from(value)
@@ -579,6 +613,8 @@ pub(super) fn start<'s>(
         active: true,
         writing: false,
         waiting: false,
+        reading: false,
+        source_closed: false,
         actions: 0,
         action_failed: false,
         action_epoch: 0,
@@ -883,6 +919,57 @@ mod tests {
         assert_eq!(eval(scope, "result"), "ok");
         assert_eq!(eval(scope, "inspect()"), "7,closed");
         assert_eq!(eval(scope, "String(source.locked||target.locked)"), "false");
+    }
+    #[test]
+    fn close_propagates_forward_while_destination_never_desires_chunks() {
+        fixture!(scope, state);
+        eval(
+            scope,
+            r#"globalThis.log=[];globalThis.result='pending';globalThis.kept='pending';globalThis.failure='';
+          globalThis.source=new ReadableStream({start(c){globalThis.sourceController=c}});
+          globalThis.target=new WritableStream({write(value){log.push('write'+value)},close(){log.push('close')}},new CountQueuingStrategy({highWaterMark:0}));
+          source.pipeTo(target).then(()=>result='ok',e=>failure=String(e));
+          globalThis.source2=new ReadableStream({start(c){globalThis.sourceController2=c}});
+          globalThis.target2=new WritableStream({close(){log.push('close2')}},new CountQueuingStrategy({highWaterMark:0}));
+          source2.pipeTo(target2,{preventClose:true}).then(()=>kept='ok',e=>failure=String(e));true"#,
+        );
+        scope.perform_microtask_checkpoint();
+        assert_eq!(eval(scope, "result+','+kept"), "pending,pending");
+        eval(
+            scope,
+            "sourceController.close();sourceController2.close();true",
+        );
+        scope.perform_microtask_checkpoint();
+        assert_eq!(eval(scope, "failure||result+','+kept"), "ok,ok");
+        assert_eq!(eval(scope, "log.join(',')"), "close");
+        assert_eq!(
+            eval(
+                scope,
+                "String(source.locked||target.locked||source2.locked||target2.locked)"
+            ),
+            "false"
+        );
+        let _ = state;
+    }
+    #[test]
+    fn close_after_the_last_chunk_was_read_waits_for_its_write() {
+        fixture!(scope, state);
+        eval(
+            scope,
+            r#"globalThis.log=[];globalThis.result='pending';globalThis.failure='';
+          globalThis.source=new ReadableStream({start(c){globalThis.sourceController=c}});
+          globalThis.target=new WritableStream({write(value){log.push('write'+value);return new Promise(resolve=>globalThis.releaseWrite=resolve)},close(){log.push('close')}});
+          source.pipeTo(target).then(()=>result='ok',e=>failure=String(e));
+          sourceController.enqueue(1);sourceController.close();true"#,
+        );
+        scope.perform_microtask_checkpoint();
+        assert_eq!(eval(scope, "log.join(',')"), "write1");
+        assert_eq!(eval(scope, "failure||result"), "pending");
+        eval(scope, "releaseWrite();true");
+        scope.perform_microtask_checkpoint();
+        assert_eq!(eval(scope, "failure||result"), "ok");
+        assert_eq!(eval(scope, "log.join(',')"), "write1,close");
+        let _ = state;
     }
     #[test]
     fn prevent_abort_preserves_destination_on_source_failure() {

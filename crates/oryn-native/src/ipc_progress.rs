@@ -804,6 +804,29 @@ pub(crate) mod context_rpc {
         // measured actor consumption, including its initial scheduling wake.
         response_boundary: &'static str,
         response_boundary_clamped: bool,
+        // Bounded text of the error the caller received. Absent on success,
+        // on a failure before the response, and in older records.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
+    }
+    /// Keeps a failed record inside the 2048-byte line bound: at most
+    /// MAX_FAILURE_BYTES bytes, none of which JSON has to escape.
+    const MAX_FAILURE_BYTES: usize = 400;
+    fn bounded_failure(detail: &str) -> String {
+        let mut text = String::new();
+        for character in detail.chars() {
+            let character = match character {
+                '"' => '\'',
+                '\\' => '/',
+                other if other.is_control() => ' ',
+                other => other,
+            };
+            if text.len() + character.len_utf8() > MAX_FAILURE_BYTES {
+                break;
+            }
+            text.push(character);
+        }
+        text
     }
     fn take_sequence(sequence: &mut u64) -> Option<(u64, bool)> {
         if *sequence > MAX_RECORDS {
@@ -841,6 +864,7 @@ pub(crate) mod context_rpc {
             publication_received: rpc.publication_received,
             response_boundary: "reader_ready",
             response_boundary_clamped: rpc.response_boundary_clamped,
+            failure: if truncated { None } else { rpc.failure.clone() },
         };
         if truncated {
             EXHAUSTED.store(true, Ordering::Relaxed);
@@ -866,6 +890,7 @@ pub(crate) mod context_rpc {
         success: bool,
         publication_received: bool,
         response_boundary_clamped: bool,
+        failure: Option<String>,
     }
     pub(crate) struct Scope(Option<Rpc>, Option<super::context_phases::Stamp>);
     impl Scope {
@@ -915,6 +940,7 @@ pub(crate) mod context_rpc {
                     success: false,
                     publication_received: false,
                     response_boundary_clamped: false,
+                    failure: None,
                 };
                 emit(&rpc, "key_capacity_reached", None, Totals::default());
                 EXHAUSTED.store(true, Ordering::Relaxed);
@@ -932,6 +958,7 @@ pub(crate) mod context_rpc {
                 success: false,
                 publication_received: false,
                 response_boundary_clamped: false,
+                failure: None,
             };
             if selected {
                 let totals = counters().lock().unwrap_or_else(|e| e.into_inner()).rows[&key];
@@ -1005,6 +1032,13 @@ pub(crate) mod context_rpc {
                 rpc.success = success;
             }
         }
+        /// A failed call whose error text travels with its terminal record.
+        pub(crate) fn failed(&mut self, detail: &str) {
+            if let Some(rpc) = &mut self.0 {
+                rpc.success = false;
+                rpc.failure = Some(bounded_failure(detail));
+            }
+        }
     }
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -1065,6 +1099,7 @@ pub(crate) mod context_rpc {
                     success: false,
                     publication_received: false,
                     response_boundary_clamped: false,
+                    failure: None,
                 }),
                 None,
             );
@@ -1087,6 +1122,7 @@ pub(crate) mod context_rpc {
                 success: false,
                 publication_received: false,
                 response_boundary_clamped: false,
+                failure: None,
             });
             scope.response_at(start);
             let rpc = scope.0.take().unwrap();
@@ -1230,10 +1266,17 @@ pub(crate) mod context_rpc {
                 publication_received: false,
                 response_boundary: "reader_ready",
                 response_boundary_clamped: false,
+                // Quote, backslash and control are replaced; the two-byte
+                // character is kept: five bytes per group, 80 groups fit.
+                failure: Some(bounded_failure(&"\"\\\u{1}\u{e9}".repeat(400))),
             };
             let bytes = serde_json::to_vec(&event).unwrap();
             assert!(bytes.len() < 2048);
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let failure = value["failure"].as_str().unwrap();
+            assert_eq!(failure.len(), MAX_FAILURE_BYTES);
+            assert!(failure.starts_with("'/ \u{e9}'/ \u{e9}"));
+            assert_eq!(bounded_failure("unknown blob URL"), "unknown blob URL");
             assert_eq!(value["identity"]["message_id"], 17);
             assert_eq!(value["context_message_id"], 81);
             assert!(value.get("request").is_none());
@@ -1241,6 +1284,13 @@ pub(crate) mod context_rpc {
             assert_eq!(value["publication_received"], false);
             assert_eq!(value["response_boundary"], "reader_ready");
             assert_eq!(value["response_boundary_clamped"], false);
+            let event = RpcEvent {
+                failure: None,
+                ..event
+            };
+            let bytes = serde_json::to_vec(&event).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value.get("failure").is_none());
         }
     }
 }

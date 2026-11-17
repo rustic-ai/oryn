@@ -1443,6 +1443,61 @@ impl DomRuntime {
         }
         Ok(children)
     }
+    /// `import_fragment_children` for a caller that has no further use for the
+    /// parsed fragment. The destination sees exactly the same operations in
+    /// the same order (same records, same journal rows, same returned
+    /// children); the difference is only in the source: each top-level
+    /// subtree's records are released as soon as that subtree is imported, so
+    /// the fragment and its imported copy never coexist in full. The peak is
+    /// one copy of the fragment plus one top-level subtree.
+    ///
+    /// On error the destination is left as the borrowing import leaves it: the
+    /// target is untouched, the top-level children imported so far remain as
+    /// detached unrooted nodes of the destination, and the failing subtree's
+    /// partial allocations have been reclaimed by `import_subtree`. The
+    /// source is dropped either way.
+    pub fn import_owned_fragment_children(
+        &mut self,
+        target: NodeId,
+        mut source: DomRuntime,
+        root: NodeId,
+    ) -> Result<Vec<NodeId>, DomError> {
+        self.import_fragment_children_releasing(target, &mut source, root, &mut |_: &DomRuntime| {})
+    }
+    /// The source is left with `root` childless and without the records of
+    /// every subtree already imported. Its node indexes are not maintained,
+    /// so it is only fit to be dropped; `imported_one` exists for tests that
+    /// watch the release.
+    fn import_fragment_children_releasing(
+        &mut self,
+        target: NodeId,
+        source: &mut DomRuntime,
+        root: NodeId,
+        imported_one: &mut dyn FnMut(&DomRuntime),
+    ) -> Result<Vec<NodeId>, DomError> {
+        if !matches!(
+            self.arena().get(target)?.kind,
+            NodeKind::Element { .. } | NodeKind::ShadowRoot { .. } | NodeKind::DocumentFragment
+        ) {
+            return Err(DomError::NotAnElement(target));
+        }
+        let document = self
+            .node_document(target)?
+            .ok_or(DomError::StaleNode(target))?;
+        // Unlink the top-level children first: releasing a subtree then never
+        // leaves a stale child edge, and needs no scan of its siblings. The
+        // import reads only downward edges, never a source node's parent.
+        let pending = std::mem::take(&mut source.arena_mut().get_mut(root)?.children);
+        let mut children = Vec::new();
+        for child in pending {
+            let imported = self.import_subtree(source.arena(), child)?;
+            self.initialize_cloned_node_document(imported, document)?;
+            children.push(imported);
+            source.arena_mut().discard_subtree_records(child);
+            imported_one(source);
+        }
+        Ok(children)
+    }
     /// Declarative roots are attachment edges and cannot enter a public host
     /// childList record, including append/prepend and sibling HTML insertions.
     pub fn attach_imported_fragment_shadows(
@@ -1476,6 +1531,18 @@ impl DomRuntime {
         root: NodeId,
     ) -> Result<Vec<NodeId>, DomError> {
         let children = self.import_fragment_children(target, source, root)?;
+        self.replace_imported_fragment_children(target, children.clone())?;
+        Ok(children)
+    }
+    /// `replace_with_sanitized_fragment` consuming the fragment; see
+    /// `import_owned_fragment_children`.
+    pub fn replace_with_owned_sanitized_fragment(
+        &mut self,
+        target: NodeId,
+        source: DomRuntime,
+        root: NodeId,
+    ) -> Result<Vec<NodeId>, DomError> {
+        let children = self.import_owned_fragment_children(target, source, root)?;
         self.replace_imported_fragment_children(target, children.clone())?;
         Ok(children)
     }
@@ -1918,5 +1985,226 @@ mod fragment_tests {
             };
             assert!(context.safe_sink_is_noop());
         }
+    }
+
+    const MIXED_FRAGMENT: &str = "<p id=a title=\"x y\" data-k=v>one<b class=c>two</b><!--note--></p>text<template><i>inert</i></template><input type=checkbox checked><svg viewBox=\"0 0 1 1\"><circle r=1></circle></svg><x-item is=q>z</x-item><p>tail</p>";
+
+    type NodeState = (
+        NodeId,
+        NodeKind,
+        Option<NodeId>,
+        Vec<NodeId>,
+        Option<NodeId>,
+        Vec<(Option<String>, String, String)>,
+    );
+    /// Every record of the destination in slot order: identity, kind, tree
+    /// edges, template edge and attributes in their stored order.
+    fn destination_state(dom: &DomRuntime) -> Vec<NodeState> {
+        dom.arena()
+            .iter()
+            .map(|(id, record)| {
+                (
+                    id,
+                    record.kind.clone(),
+                    record.parent,
+                    record.children.clone(),
+                    record.template_content,
+                    record
+                        .attributes
+                        .records()
+                        .map(|attribute| {
+                            (
+                                attribute.namespace.clone(),
+                                attribute.name.clone(),
+                                attribute.value.clone(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+    /// One `innerHTML`-shaped replacement in a fresh destination. Two fresh
+    /// runtimes given the same operations allocate the same node identities,
+    /// so the borrowing and the owning result can be compared for equality.
+    fn replace_mixed(
+        owning: bool,
+        failure: Option<usize>,
+    ) -> (
+        Result<Vec<NodeId>, DomError>,
+        crate::MutationBatch,
+        Vec<NodeState>,
+        String,
+    ) {
+        let (fragment, root) =
+            prepare_inert_fragment(MIXED_FRAGMENT, FragmentContext::html_body()).unwrap();
+        let mut dom = DomRuntime::new();
+        let target = dom.create_element("div");
+        dom.append_child(dom.document(), target).unwrap();
+        let old = dom.create_element("span");
+        dom.append_child(target, old).unwrap();
+        let cursor = dom.mutation_cursor();
+        crate::insertion::set_failure_after(failure);
+        let result = if owning {
+            dom.replace_with_owned_sanitized_fragment(target, fragment, root)
+        } else {
+            dom.replace_with_sanitized_fragment(target, &fragment, root)
+        };
+        crate::insertion::set_failure_after(None);
+        let batch = dom.mutations_since(cursor);
+        let markup = dom.serialize(target).unwrap();
+        (result, batch, destination_state(&dom), markup)
+    }
+    #[test]
+    fn owning_import_matches_borrowing_import_in_rows_order_and_attributes() {
+        let borrowed = replace_mixed(false, None);
+        let owned = replace_mixed(true, None);
+        let children = borrowed.0.as_ref().unwrap().clone();
+        // text, template, input, svg, custom element and two paragraphs.
+        assert_eq!(children.len(), 7);
+        assert!(!borrowed.1.truncated);
+        assert!(
+            borrowed
+                .1
+                .mutations
+                .iter()
+                .any(|mutation| matches!(mutation,
+            crate::Mutation::ChildrenReplaced { added_nodes, removed_nodes, .. }
+                if added_nodes == &children && removed_nodes.len() == 1))
+        );
+        // The template's contents were imported behind their own edge.
+        assert!(borrowed.2.iter().any(|state| state.4.is_some()));
+        assert_eq!(owned.0, borrowed.0);
+        assert_eq!(owned.1, borrowed.1);
+        assert_eq!(owned.2, borrowed.2);
+        assert_eq!(owned.3, borrowed.3);
+    }
+    #[test]
+    fn owning_import_leaves_the_destination_as_the_borrowing_import_does_on_error() {
+        // The release of source records has no failure point, so both imports
+        // fail at the same step for the same injected checkpoint.
+        let mut failed = 0;
+        let mut completed = false;
+        for failure in 0..4096 {
+            let borrowed = replace_mixed(false, Some(failure));
+            let owned = replace_mixed(true, Some(failure));
+            assert_eq!(owned.0, borrowed.0, "result after {failure} checkpoints");
+            assert_eq!(owned.1, borrowed.1, "journal after {failure} checkpoints");
+            assert_eq!(owned.2, borrowed.2, "records after {failure} checkpoints");
+            assert_eq!(owned.3, borrowed.3, "target after {failure} checkpoints");
+            if borrowed.0.is_ok() {
+                completed = true;
+                break;
+            }
+            failed += 1;
+        }
+        assert!(failed > 0, "no checkpoint was reached");
+        assert!(completed, "the import never ran to completion");
+    }
+    #[test]
+    fn owning_import_releases_each_top_level_subtree_once_imported() {
+        let markup = "<p title=a>one<b>two</b></p>".repeat(20);
+        let (mut fragment, root) =
+            prepare_inert_fragment(&markup, FragmentContext::html_body()).unwrap();
+        let top = fragment.arena().get(root).unwrap().children.clone();
+        assert_eq!(top.len(), 20);
+        let sizes = top
+            .iter()
+            .map(|node| {
+                let nodes = fragment.arena().descendants_inclusive(*node).unwrap();
+                nodes.len()
+                    + nodes
+                        .iter()
+                        .map(|node| fragment.arena().attribute_node_ids(*node).len())
+                        .sum::<usize>()
+            })
+            .collect::<Vec<_>>();
+        assert!(sizes.iter().all(|size| *size >= 4));
+        let before = fragment.diagnostic_memory_snapshot().arena_occupied_nodes;
+        let mut dom = DomRuntime::new();
+        let target = dom.create_element("div");
+        dom.append_child(dom.document(), target).unwrap();
+        let mut occupied = Vec::new();
+        let children = dom
+            .import_fragment_children_releasing(
+                target,
+                &mut fragment,
+                root,
+                &mut |source: &DomRuntime| {
+                    occupied.push(source.diagnostic_memory_snapshot().arena_occupied_nodes)
+                },
+            )
+            .unwrap();
+        let mut expected = Vec::new();
+        let mut left = before;
+        for size in &sizes {
+            left -= size;
+            expected.push(left);
+        }
+        // One subtree's records are gone after each import, not all at the end.
+        assert_eq!(occupied, expected);
+        assert!(top.iter().all(|node| fragment.arena().get(*node).is_err()));
+        assert!(fragment.arena().get(root).unwrap().children.is_empty());
+        assert_eq!(children.len(), 20);
+        assert!(dom.arena().get(target).unwrap().children.is_empty());
+        for child in children {
+            assert_eq!(dom.arena().get(child).unwrap().parent, None);
+            assert_eq!(dom.arena().text_content(child).unwrap(), "onetwo");
+            assert_eq!(
+                dom.arena()
+                    .get(child)
+                    .unwrap()
+                    .attributes
+                    .get_null("title")
+                    .map(String::as_str),
+                Some("a")
+            );
+        }
+    }
+    #[test]
+    fn discarding_a_subtree_releases_attribute_nodes_and_template_contents() {
+        let mut dom = DomRuntime::new();
+        let keep = dom.create_element("section");
+        let host = dom.create_element("div");
+        let template = dom.create_element("template");
+        dom.append_child(host, template).unwrap();
+        let content = dom.template_content(template).unwrap();
+        let inner = dom.create_element("i");
+        dom.append_child(content, inner).unwrap();
+        dom.set_attribute(host, "title", "t").unwrap();
+        let attribute = dom.attribute_node(host, "title").unwrap().unwrap();
+        let occupied = dom.diagnostic_memory_snapshot().arena_occupied_nodes;
+        assert_eq!(dom.arena_mut().discard_subtree_records(host), 5);
+        for node in [host, template, content, inner, attribute] {
+            assert!(dom.arena().get(node).is_err());
+        }
+        assert!(dom.arena().get(keep).is_ok());
+        assert_eq!(
+            dom.diagnostic_memory_snapshot().arena_occupied_nodes,
+            occupied - 5
+        );
+        assert_eq!(dom.arena_mut().discard_subtree_records(host), 0);
+    }
+    #[test]
+    fn child_index_of_the_last_child_matches_the_scan() {
+        let mut dom = DomRuntime::new();
+        let parent = dom.create_element("div");
+        let nodes = (0..4).map(|_| dom.create_element("i")).collect::<Vec<_>>();
+        for (index, node) in nodes.iter().enumerate() {
+            dom.append_child(parent, *node).unwrap();
+            assert_eq!(dom.child_index(parent, *node), Ok(index as u32));
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            assert_eq!(dom.child_index(parent, *node), Ok(index as u32));
+        }
+        let stranger = dom.create_element("b");
+        assert_eq!(
+            dom.child_index(parent, stranger),
+            Err(DomError::NotAChild(stranger, parent))
+        );
+        assert_eq!(
+            dom.child_index(stranger, parent),
+            Err(DomError::NotAChild(parent, stranger))
+        );
     }
 }

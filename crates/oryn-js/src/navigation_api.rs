@@ -742,11 +742,24 @@ pub(super) fn poll_publications(
                 }
                 if let Some((stream, content_loaded)) = pending.lifecycle_complete
                     && !state.execution_retired()
-                    && state.document_stream_epoch() == stream
                     && state.document_generation() == pending.generation
                     && state.document_authority_epoch() == pending.epoch
                 {
-                    if content_loaded {
+                    if state.document_stream_epoch() != stream {
+                        // document.open ran inside this publication. Queued
+                        // parser publications of the old stream were retired
+                        // by that call, so only the publication on the stack
+                        // reaches this point with a foreign stream. For the
+                        // load publication the old stream had become complete
+                        // and was replaced by its own listener: the document
+                        // is not completely loaded any more, but a navigation
+                        // that waited for the old stream did finish its load.
+                        if !content_loaded {
+                            state
+                                .load_completed_replaced_stream
+                                .set(Some((pending.generation, stream)));
+                        }
+                    } else if content_loaded {
                         service_workers::enable_messages(state);
                         joint_document_interactive(state);
                     } else {
@@ -6463,6 +6476,28 @@ pub fn run_joint_history_delta(
 ) -> Result<Option<crate::joint_history::NativeJointTraversalReceipt>, V8BindingError> {
     run_joint_history_delta_with_admission(scope, delta, None, false)
 }
+/// The traversal-authority check refused a script-initiated step. The step
+/// stays a no-op. A step queued by navigation.back()/forward()/traverseTo()
+/// still owns this realm's pending API navigation, and no later commit or
+/// abort would settle its promises. HTML "perform a navigation API traversal"
+/// rejects the method's promises with a "SecurityError" DOMException when
+/// applying the step returns "initiator-disallowed". The navigate event of
+/// that navigation was already dispatched here, so it ends the way every other
+/// failed API navigation does (navigateerror, signal abort, both promises).
+/// History.back()/go() carries no admission and has nothing to settle.
+fn refuse_script_traversal(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    admission: Option<&NativeNavigationToken>,
+) -> Result<Option<crate::joint_history::NativeJointTraversalReceipt>, V8BindingError> {
+    if admission
+        .is_some_and(|token| token.event.is_some() && native_navigation_matches(state, token))
+    {
+        let reason = dom_exception_value(scope, "SecurityError")?;
+        reject_pending(scope, state, reason)?;
+    }
+    Ok(None)
+}
 /// `script_initiated` is true for a queued History/Navigation task: the current
 /// realm's document is then the traversal initiator and must be allowed by
 /// sandboxing to navigate every other navigable the step would change. Browser
@@ -6534,18 +6569,18 @@ fn run_joint_history_delta_with_admission(
             && targets.iter().any(|target| !Rc::ptr_eq(&target.owner, &state))
         {
             let Ok(initiator) = state.native_worker_creator() else {
-                return Ok(None);
+                return refuse_script_traversal(scope, &state, admission.as_ref());
             };
             for target in &targets {
                 if Rc::ptr_eq(&target.owner, &state) {
                     continue;
                 }
                 let Ok(navigable) = target.owner.native_worker_creator() else {
-                    return Ok(None);
+                    return refuse_script_traversal(scope, &state, admission.as_ref());
                 };
                 let allowed = backend.authorize_traversal(initiator.clone(), navigable);
                 if !matches!(allowed, Ok(true)) {
-                    return Ok(None);
+                    return refuse_script_traversal(scope, &state, admission.as_ref());
                 }
             }
         }
@@ -8575,6 +8610,53 @@ mod history_publication_tests {
         assert!(state.navigation_api.borrow().parser_receipts.is_empty());
     }
     #[test]
+    fn only_a_load_listener_stream_replacement_is_recorded_as_loaded() {
+        super::super::tests::initialize_v8();
+        // (listener installed before the publication, DOMContentLoaded
+        // publication?, script run after it, recorded?)
+        for (listener, content_loaded, later, recorded) in [
+            (
+                "addEventListener('load',()=>document.open(),{once:true})",
+                false,
+                "void 0",
+                true,
+            ),
+            (
+                "document.addEventListener('DOMContentLoaded',()=>document.open(),{once:true})",
+                true,
+                "void 0",
+                false,
+            ),
+            // Replaced by a later script, not by the load publication itself.
+            ("void 0", false, "document.open()", false),
+        ] {
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ));
+            let mut isolate = v8::Isolate::new(Default::default());
+            isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+            v8::scope!(let scope,&mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+            let stream = state.document_stream_epoch();
+            assert_eq!(state.document_stream_replaced_after_load(), None);
+            eval(scope, listener);
+            let _receipt =
+                start_native_document_lifecycle_publication(scope, content_loaded).unwrap();
+            eval(scope, later);
+            assert_ne!(state.document_stream_epoch(), stream, "{listener}{later}");
+            assert_eq!(
+                state.document_stream_replaced_after_load(),
+                recorded.then_some(stream),
+                "{listener}{later}"
+            );
+            assert!(!state.document_completely_loaded());
+        }
+    }
+    #[test]
     fn parser_script_completion_receipt_resumes_listener_tail_without_restarting_dispatch() {
         super::super::tests::initialize_v8();
         let dom = Rc::new(RefCell::new(
@@ -8879,6 +8961,110 @@ mod native_source_origin_admission_tests {
                 assert!(native_navigation_matches(&state, &operation));
             }
         }
+    }
+
+    #[test]
+    fn refused_navigation_api_traversal_rejects_both_promises_with_security_error() {
+        struct Refusing;
+        impl super::super::LocationNavigationBackend for Refusing {
+            fn authorize_selected(
+                &self,
+                _: crate::worker_wire::Creator,
+                _: u64,
+                _: crate::worker_wire::Creator,
+                _: String,
+                _: String,
+                _: String,
+            ) -> Result<Option<crate::navigation::ScriptNavigationAuthority>, String> {
+                Ok(None)
+            }
+            fn authorize_download(
+                &self,
+                _: crate::worker_wire::Creator,
+                _: String,
+            ) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn authorize(
+                &self,
+                _: crate::worker_wire::Creator,
+                _: crate::worker_wire::Creator,
+                _: String,
+                _: String,
+                _: String,
+            ) -> Result<Option<crate::navigation::ScriptNavigationAuthority>, String> {
+                Ok(None)
+            }
+            fn authorize_traversal(
+                &self,
+                _: crate::worker_wire::Creator,
+                _: crate::worker_wire::Creator,
+            ) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        v8::scope!(let scope, &mut isolate);
+        let other = v8::Context::new(scope, Default::default());
+        let child = {
+            let scope = &mut v8::ContextScope::new(scope, other);
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ));
+            install_generated_bindings(scope, other, dom, RealmId(1), 1).unwrap()
+        };
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = scroll_fixture(scope);
+        let mut destination = entry("a");
+        destination.document_id = "previous-document".into();
+        state.commit_location("https://example.test/b").unwrap();
+        sync_history(scope, vec![destination, entry("b")], 1, "push").unwrap();
+        // The newest joint step belongs to another navigable of the same
+        // group: one step back from the root changes only that navigable.
+        let group = state.joint_history.borrow().clone();
+        let route = format!("{}/child", state.joint_history_route());
+        group
+            .borrow_mut()
+            .attach(route.clone(), entry("c1"))
+            .unwrap();
+        group.borrow_mut().push(&route, entry("c2")).unwrap();
+        *child.joint_history.borrow_mut() = group.clone();
+        *child.joint_route.borrow_mut() = route.clone();
+        let cursor = group.borrow().cursor();
+        // No native creator is registered in this fixture and the backend
+        // refuses: either way the authority check does not admit the step.
+        state.set_location_navigation_backend(std::sync::Arc::new(Refusing));
+        eval(
+            scope,
+            "globalThis.settled=[];globalThis.errors=0;navigation.onnavigateerror=()=>errors++;var result=navigation.back();result.committed.catch(e=>settled.push('committed:'+e.name));result.finished.catch(e=>settled.push('finished:'+e.name))",
+        );
+        let task = history_tasks::take(&state).expect("queued API traversal");
+        assert!(state.pending_navigation_destination().is_some());
+        assert!(
+            run_history_task_with_receipt(scope, task, None)
+                .unwrap()
+                .is_none()
+        );
+        scope.perform_microtask_checkpoint();
+        assert!(
+            eval(
+                scope,
+                "settled.sort().join()==='committed:SecurityError,finished:SecurityError'&&errors===1"
+            )
+            .is_true()
+        );
+        // The refusal itself is unchanged: nothing was traversed or queued.
+        assert!(state.pending_navigation_destination().is_none());
+        assert!(!state.has_location_navigation());
+        assert!(!child.has_location_navigation());
+        assert!(!history_tasks::pending(&state));
+        assert_eq!(group.borrow().cursor(), cursor);
+        assert_eq!(group.borrow().selected(&route).unwrap().id, "c2");
     }
 
     fn opaque_history_fixture(scope: &mut v8::PinScope) -> Rc<V8BindingState> {

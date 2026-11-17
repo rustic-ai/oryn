@@ -5,19 +5,19 @@ impl DomRuntime {
         self.arena.text_content(node)
     }
     pub fn output_default_value(&self, node: NodeId) -> Result<String, DomError> {
-        match &self.arena.get(node)?.output_default {
+        match &self.arena.get(node)?.rare.output_default {
             Some(value) => Ok(value.clone()),
             None => self.output_value(node),
         }
     }
     pub fn set_output_value(&mut self, node: NodeId, value: String) -> Result<(), DomError> {
-        let previous = self.arena.get(node)?.output_default.clone();
+        let previous = self.arena.get(node)?.rare.output_default.clone();
         if previous.is_none() {
             let default = self.output_value(node)?;
-            self.arena.get_mut(node)?.output_default = Some(default);
+            self.arena.get_mut(node)?.rare.output_default = Some(default);
         }
         if let Err(error) = self.set_text_content(node, value) {
-            self.arena.get_mut(node)?.output_default = previous;
+            self.arena.get_mut(node)?.rare.output_default = previous;
             return Err(error);
         }
         Ok(())
@@ -27,8 +27,8 @@ impl DomRuntime {
         node: NodeId,
         value: String,
     ) -> Result<(), DomError> {
-        if self.arena.get(node)?.output_default.is_some() {
-            self.arena.get_mut(node)?.output_default = Some(value);
+        if self.arena.get(node)?.rare.output_default.is_some() {
+            self.arena.get_mut(node)?.rare.output_default = Some(value);
             Ok(())
         } else {
             self.set_text_content(node, value)
@@ -37,7 +37,7 @@ impl DomRuntime {
     pub fn reset_output(&mut self, node: NodeId) -> Result<(), DomError> {
         let value = self.output_default_value(node)?;
         self.set_text_content(node, value)?;
-        self.arena.get_mut(node)?.output_default = None;
+        self.arena.get_mut(node)?.rare.output_default = None;
         Ok(())
     }
 }

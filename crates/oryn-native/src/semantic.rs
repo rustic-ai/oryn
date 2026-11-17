@@ -923,6 +923,29 @@ impl SemanticGraph {
         self.document_generation == generation && self.native_control_cursor == Some(cursor)
     }
 
+    /// Diagnostic only: how this projection still retains a node the live
+    /// arena no longer holds. Engine-derived fields only, no page strings.
+    #[cfg(feature = "v8-host")]
+    pub(crate) fn stale_control_node_context(&self, error: &crate::dom::DomError) -> String {
+        let crate::dom::DomError::StaleNode(id) = error else {
+            return String::new();
+        };
+        let full = self.full.get(id).map(|node| {
+            format!(
+                "role={} parent={:?}",
+                node.role,
+                node.parent.as_ref().map(|parent| parent.node)
+            )
+        });
+        format!(
+            " [projection generation {} retains it: full={:?} accessibility={} full_nodes={}]",
+            self.document_generation,
+            full,
+            self.accessibility.contains_key(id),
+            self.full.len()
+        )
+    }
+
     /// The caller must discard its private graph draft on error.
     #[cfg(feature = "v8-host")]
     pub(crate) fn apply_native_control_state_with_checkpoint(
@@ -8151,6 +8174,10 @@ trait SemanticProducer {
     fn cached_style_nodes(&self, _: &DomArena) -> Option<[Option<NodeId>; 8]> { None }
     fn cached_modal(&self, _: &DomArena, _: NodeId) -> Option<Option<NodeId>> { None }
     fn remember_modal(&mut self, _: &DomArena, _: NodeId, _: Option<NodeId>) {}
+    /// True only when this producer has already established, for this exact
+    /// immutable arena, that no `aria-owns` edge is accepted.
+    fn cached_aria_owners_absent(&self, _: &DomArena) -> bool { false }
+    fn remember_aria_owners_absent(&mut self, _: &DomArena) {}
     fn receipt_mark(&self) -> usize {
         0
     }
@@ -8199,6 +8226,10 @@ struct ModalCachingProducer<'a, 'p, P> {
     inner: &'p mut P,
     modal: Option<(NodeId, Option<NodeId>)>,
     styles: Option<[Option<NodeId>; 8]>,
+    // One inline flag, no heap payload: the arena-wide `aria-owns` acceptance
+    // pass found no accepted edge. A non-empty result is never retained, so a
+    // document that uses `aria-owns` keeps the original scan at every reader.
+    aria_owners_absent: bool,
 }
 impl<'a, 'p, P: SemanticProducer> ModalCachingProducer<'a, 'p, P> {
     fn new(dom: &'a DomArena, inner: &'p mut P, check: &mut impl FnMut() -> Result<(), crate::dom::DomError>) -> Result<Self, P::Error> {
@@ -8210,13 +8241,13 @@ impl<'a, 'p, P: SemanticProducer> ModalCachingProducer<'a, 'p, P> {
         while let Some((id, node)) = dom.next_with_checkpoint(&mut cursor, check)? {
             if matches!(&node.kind, NodeKind::Element { name } if name.local.as_ref() == "style") {
                 if count == styles.len() {
-                    return Ok(Self { dom, inner, modal: None, styles: None });
+                    return Ok(Self { dom, inner, modal: None, styles: None, aria_owners_absent: false });
                 }
                 styles[count] = Some(id);
                 count += 1;
             }
         }
-        Ok(Self { dom, inner, modal: None, styles: Some(styles) })
+        Ok(Self { dom, inner, modal: None, styles: Some(styles), aria_owners_absent: false })
     }
 }
 impl<P: SemanticProducer> SemanticProducer for ModalCachingProducer<'_, '_, P> {
@@ -8230,6 +8261,12 @@ impl<P: SemanticProducer> SemanticProducer for ModalCachingProducer<'_, '_, P> {
     }
     fn remember_modal(&mut self, dom: &DomArena, document: NodeId, modal: Option<NodeId>) {
         if std::ptr::eq(self.dom, dom) { self.modal = Some((document, modal)); }
+    }
+    fn cached_aria_owners_absent(&self, dom: &DomArena) -> bool {
+        std::ptr::eq(self.dom, dom) && self.aria_owners_absent
+    }
+    fn remember_aria_owners_absent(&mut self, dom: &DomArena) {
+        if std::ptr::eq(self.dom, dom) { self.aria_owners_absent = true; }
     }
     fn receipt_mark(&self) -> usize { self.inner.receipt_mark() }
     fn release_scratch(&mut self, mark: usize) { self.inner.release_scratch(mark); }
@@ -8289,6 +8326,29 @@ impl SemanticProducer for SemanticLeaseOwner<'_> {
         SemanticPreparationError::Allocation(error)
     }
 }
+/// The accepted `aria-owns` edges of `dom`, as `accepted_aria_owners_with_checkpoint`
+/// computes them. That computation walks every document of the arena and is a
+/// function of the arena alone, while its readers run once per `li` role, per
+/// name traversal and per grid cell: a list of N items cost N arena walks per
+/// projection. A producer scoped to one immutable arena remembers that the
+/// result was empty and answers the later readers of that arena without the
+/// walk; a non-empty result is recomputed by every reader exactly as before.
+fn shared_accepted_aria_owners<P: SemanticProducer>(
+    dom: &DomArena,
+    producer: &mut P,
+    check: &mut impl FnMut() -> Result<(), crate::dom::DomError>,
+) -> Result<BTreeMap<NodeId, NodeId>, P::Error> {
+    check()?;
+    if producer.cached_aria_owners_absent(dom) {
+        return Ok(BTreeMap::new());
+    }
+    let owners = accepted_aria_owners_with_checkpoint(dom, check)?;
+    if owners.is_empty() {
+        producer.remember_aria_owners_absent(dom);
+    }
+    Ok(owners)
+}
+
 fn shared_provenance<P: SemanticProducer>(
     value: &Provenance,
     producer: &mut P,
@@ -8938,6 +8998,48 @@ mod shared_admission_controls {
         }
     }
     #[test]
+    fn absent_aria_owners_are_established_once_per_immutable_arena() {
+        // A list page: every `li` role asks for the accepted `aria-owns` edges.
+        for owns in ["", "<div aria-owns=owned></div><span id=owned>owned</span>"] {
+            let html = format!("<ul>{}</ul>{owns}", "<li><a href=x>item</a></li>".repeat(64));
+            let document = crate::html::parse(&html).into_runtime().unwrap();
+            let expected = accepted_aria_owners_with_checkpoint(document.arena(), &mut || Ok(())).unwrap();
+            if owns.is_empty() {
+                assert!(expected.is_empty());
+            }
+            let mut inner = OrdinarySemanticProducer;
+            let mut scoped = ModalCachingProducer::new(document.arena(), &mut inner, &mut || Ok(())).unwrap();
+            let mut first = 0;
+            assert_eq!(shared_accepted_aria_owners(document.arena(), &mut scoped, &mut || { first += 1; Ok(()) }).unwrap(), expected);
+            let mut second = 0;
+            assert_eq!(shared_accepted_aria_owners(document.arena(), &mut scoped, &mut || { second += 1; Ok(()) }).unwrap(), expected);
+            if expected.is_empty() {
+                assert_eq!(second, 1, "an arena without accepted owners is walked once");
+                assert!(first > second);
+            } else {
+                assert_eq!(second, first, "accepted owners are never retained");
+                assert!(!scoped.cached_aria_owners_absent(document.arena()));
+            }
+            // Another arena, and a producer without a scope, keep the walk.
+            let other = crate::html::parse(&html).into_runtime().unwrap();
+            assert!(!scoped.cached_aria_owners_absent(other.arena()));
+            let mut unscoped = 0;
+            assert_eq!(shared_accepted_aria_owners(document.arena(), &mut OrdinarySemanticProducer, &mut || { unscoped += 1; Ok(()) }).unwrap(), expected);
+            assert_eq!(unscoped, first);
+            // The remembered answer still honors the owner checkpoint.
+            assert!(shared_accepted_aria_owners(document.arena(), &mut scoped, &mut || Err(crate::dom::DomError::ProjectionCancelled)).is_err());
+            // The role of every list item is the one the unscoped producer computes.
+            let mut pending: Vec<NodeId> = document.arena().get(document.document()).unwrap().children.iter().copied().collect();
+            while let Some(node) = pending.pop() {
+                let record = document.arena().get(node).unwrap();
+                pending.extend(record.children.iter().copied());
+                if !matches!(&record.kind, NodeKind::Element { .. }) { continue; }
+                let plain = shared_role_for_node(document.arena(), node, &mut OrdinarySemanticProducer, &mut || Ok(())).unwrap();
+                assert_eq!(shared_role_for_node(document.arena(), node, &mut scoped, &mut || Ok(())).unwrap(), plain);
+            }
+        }
+    }
+    #[test]
     fn modal_exclusion_search_releases_document_wide_scratch() {
         struct BytesReceipt(Arc<AtomicUsize>, usize);
         impl Drop for BytesReceipt {
@@ -9558,7 +9660,7 @@ fn shared_accessible_children_with_checkpoint<P: SemanticProducer>(
     }
     let slot = matches!(&node.kind, NodeKind::Element { name }
         if name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "slot");
-    if slot && let Some(assigned) = &node.native_resolved_slot_nodes {
+    if slot && let Some(assigned) = &node.rare.native_resolved_slot_nodes {
         return shared_copy_name_children(
             if assigned.is_empty() {
                 &node.children
@@ -10457,7 +10559,7 @@ fn shared_accessible_text_walk<P: SemanticProducer>(
         action_targets.insert(target);
     }
     if traversal.owners.is_none() {
-        traversal.owners = Some(accepted_aria_owners_with_checkpoint(dom, check)?);
+        traversal.owners = Some(shared_accepted_aria_owners(dom, producer, check)?);
     }
     let mut value = String::new();
     for child in shared_accessible_children_with_checkpoint(dom, id, producer, check)? {
@@ -11061,7 +11163,7 @@ fn shared_host_language_name_with_checkpoint<P: SemanticProducer>(
         || node
             .attributes
             .contains_null_with_checkpoint("onclick", check)?
-        || node.event_listeners.contains("click")
+        || node.rare.event_listeners.contains("click")
     {
         let text = shared_normalize_text(
             &shared_accessible_text(dom, id, true, None, producer, check)?,
@@ -11245,7 +11347,7 @@ fn shared_unpromoted_role_for_node_with_checkpoint<P: SemanticProducer>(
             }
         }
         "li" => {
-            let mut cursor = accepted_aria_owners_with_checkpoint(dom, check)?
+            let mut cursor = shared_accepted_aria_owners(dom, producer, check)?
                 .get(&id)
                 .copied()
                 .or(node.parent);
@@ -11345,7 +11447,7 @@ fn shared_embedded_selected_options<P: SemanticProducer>(
     check: &mut impl FnMut() -> Result<(), crate::dom::DomError>,
 ) -> Result<Vec<NodeId>, P::Error> {
     let root_is_combobox = shared_role_for_node(dom, root, producer, check)? == "combobox";
-    let owners = accepted_aria_owners_with_checkpoint(dom, check)?;
+    let owners = shared_accepted_aria_owners(dom, producer, check)?;
     let mut pending = producer.vector(1)?;
     pending.push(root);
     let mut seen = BTreeSet::new();
@@ -11437,7 +11539,7 @@ fn shared_accessibility_readonly<P: SemanticProducer>(
             shared_role_for_node(dom, id, producer, check)?.as_str(),
             "gridcell" | "columnheader" | "rowheader"
         ) {
-            let owners = accepted_aria_owners_with_checkpoint(dom, check)?;
+            let owners = shared_accepted_aria_owners(dom, producer, check)?;
             let mut cursor = owners.get(&id).copied().or(node.parent);
             let mut seen = BTreeSet::from([id]);
             while let Some(parent) = cursor {
@@ -12128,7 +12230,7 @@ fn shared_project_element<P: SemanticProducer>(
         if node
             .attributes
             .contains_null_with_checkpoint("onclick", check)?
-            || node.event_listeners.contains("click")
+            || node.rare.event_listeners.contains("click")
         {
             actions.extend([SemanticAction::Click, SemanticAction::Focus]);
         }
@@ -12697,7 +12799,7 @@ fn shared_tree_exclusion<P: SemanticProducer>(
                 modal
             };
             if let Some(modal) = modal {
-                let owners = accepted_aria_owners_with_checkpoint(dom, check)?;
+                let owners = shared_accepted_aria_owners(dom, producer, check)?;
                 if !shared_accessibility_ancestors(dom, id, &owners, producer, check)?.contains(&modal)
                     && id != modal
                     && !shared_accessibility_ancestors(dom, modal, &owners, producer, check)?

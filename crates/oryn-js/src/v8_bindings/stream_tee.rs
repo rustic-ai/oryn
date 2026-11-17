@@ -273,7 +273,7 @@ fn deliver(
                         state,
                         PlatformHostRequest::HttpRead {
                             stream_id,
-                            max_bytes: 64 * 1024,
+                            max_bytes: readable_streams::HOST_BODY_READ_BYTES,
                         },
                         PendingPlatformOperation::BodyRead {
                             stream_object_id: source,

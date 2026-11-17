@@ -89,6 +89,25 @@ pub(super) fn retained_font_evaluation_current(host: &RawV8Host, source: &CssDem
 mod retained_font_epoch_controls {
     use super::*;
     #[test]
+    fn identity_only_capture_matches_the_fetch_context_identity() {
+        let page = RustExecutableDocument::load(
+            "<style id=s>@font-face{font-family:Before;src:url(before.woff2)}</style><p>A</p>",
+        )
+        .unwrap();
+        let dom = page.agent.dom.clone();
+        let style = dom.borrow().find_by_id("s").unwrap();
+        let document = dom.borrow().document();
+        // A stylesheet owner (the policy-capturing case) and the document.
+        for node in [style, document] {
+            let full = ParserFetchContext::capture(&page.agent.host, &dom, node)
+                .unwrap()
+                .identity();
+            let identity = parser_document_identity(&page.agent.host, &dom, node).unwrap();
+            assert!(identity == full);
+            assert!(identity.document == document);
+        }
+    }
+    #[test]
     fn original_descriptor_mutation_invalidates_broker_epoch_without_dom_mutation() {
         let mut page = RustExecutableDocument::load(
             "<style id=s>@font-face{font-family:Before;src:url(before.woff2)}</style><p>A</p>",

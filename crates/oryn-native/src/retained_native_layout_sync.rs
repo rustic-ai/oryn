@@ -180,7 +180,30 @@ impl LiveLayoutProvider {
             .retained_cascade_key_charge
             .try_borrow_mut()
             .map_err(|_| "retained cascade charge borrow conflict")?;
-        let old_sheets = engine.swap_retained_stylesheets(Some(cascade));
+        // The DOM mutation cursor belongs to the arena, and same-origin frame
+        // documents share their parent's arena: parsing one frame document
+        // moves the key of every other document's provider. When the published
+        // key differs from this one in the cursor alone and the rebuilt cascade
+        // holds the very sheets the engine already has, nothing a computation
+        // reads has changed, so the published cascade stays and the engine
+        // keeps its retained static layout. Any other difference (graph
+        // revision, viewport, media, a record's owner revision or in-place
+        // mutation revision, a sheet added, removed, replaced or reordered)
+        // republishes and discards as before. The rebuilt cascade and its
+        // charge are released below with the other replaced owners.
+        let cursor_only = key_slot.as_ref().is_some_and(|published| {
+            published.1 == key.1
+                && published.2 == key.2
+                && published.3 == key.3
+                && published.4 == key.4
+                && published.5 == key.5
+                && published.6 == key.6
+        });
+        let old_sheets = if cursor_only && engine.publishes_retained_stylesheets(&cascade) {
+            Some(cascade)
+        } else {
+            engine.swap_retained_stylesheets(Some(cascade))
+        };
         let old_key = key_slot.replace(key);
         let old_charge = charge_slot.replace(_revision_charge);
         drop(charge_slot);

@@ -40,6 +40,83 @@ struct HttpStream {
     current: bytes::Bytes,
     read: usize,
     done: bool,
+    /// A failure met while a read already held bytes. Those bytes are
+    /// returned first; the next read reports the failure.
+    failure: Option<String>,
+}
+/// How long a body read which already holds bytes waits for the next
+/// transport chunk before returning what it has.
+const BODY_FOLLOW_ON_WAIT: Duration = Duration::from_millis(2);
+/// Cancellation and retirement are re-checked at this interval while a
+/// network event is awaited; the event itself wakes the waiter.
+const EVENT_RECHECK: Duration = Duration::from_millis(1);
+/// One agent body read: up to `max` bytes. The first chunk is awaited for
+/// the whole read deadline; further chunks are taken only while they arrive
+/// promptly, so a slow body is still delivered as it arrives. `wait` returns
+/// `Ok(None)` when a follow-on wait (its argument is true) elapsed; the body
+/// demand then stays outstanding and its chunk is taken by the next read.
+/// The body limit and every failure are reported after the bytes which
+/// preceded them.
+fn read_stream_bytes(
+    stream: &mut HttpStream,
+    max: usize,
+    mut wait: impl FnMut(&mut NetworkOperation, bool) -> Result<Option<NetworkEvent>, String>,
+) -> Result<(Vec<u8>, bool, Option<u64>), String> {
+    if stream.current.is_empty()
+        && let Some(failure) = stream.failure.take()
+    {
+        return Err(failure);
+    }
+    let mut bytes = Vec::new();
+    let mut terminal_encoded_bytes = None;
+    loop {
+        if !stream.current.is_empty() {
+            let count = (max - bytes.len()).min(stream.current.len());
+            bytes.extend_from_slice(&stream.current.split_to(count));
+        }
+        if bytes.len() >= max || stream.done {
+            break;
+        }
+        stream.operation.request_body_chunk();
+        let failure = match wait(&mut stream.operation, !bytes.is_empty()) {
+            Ok(None) => break,
+            Ok(Some(NetworkEvent::Chunk {
+                request_id,
+                bytes: chunk,
+            })) if request_id == stream.operation.request_id => {
+                match stream.read.checked_add(chunk.len()) {
+                    None => "agent body length overflow".to_string(),
+                    Some(read) if read > 16 * 1024 * 1024 => "agent body limit".to_string(),
+                    Some(read) => {
+                        stream.read = read;
+                        stream.current = chunk;
+                        continue;
+                    }
+                }
+            }
+            Ok(Some(NetworkEvent::Complete {
+                encoded_body_size,
+                request_id,
+            })) if request_id == stream.operation.request_id => {
+                stream.done = true;
+                if let Some(cleanup) = &stream._cleanup {
+                    cleanup.finish_keepalive();
+                }
+                terminal_encoded_bytes = encoded_body_size;
+                continue;
+            }
+            Ok(Some(NetworkEvent::Failed { error, .. })) => error.to_string(),
+            Ok(Some(_)) => "invalid agent response stream event".to_string(),
+            Err(failure) => failure,
+        };
+        if bytes.is_empty() {
+            return Err(failure);
+        }
+        stream.failure = Some(failure);
+        break;
+    }
+    let done = stream.done && stream.current.is_empty();
+    Ok((bytes, done, terminal_encoded_bytes))
 }
 impl Drop for HttpStream {
     fn drop(&mut self) {
@@ -197,6 +274,20 @@ impl AgentIo {
         navigation: Option<&AtomicBool>,
         keepalive: bool,
     ) -> Result<NetworkEvent, String> {
+        self.event_until(operation, cancel, deadline, external, navigation, keepalive)?
+            .ok_or_else(|| "TimeoutError: agent network deadline".into())
+    }
+    /// The next event of `operation`, or `None` once `deadline` has passed.
+    /// The network task wakes this thread when it sends an event.
+    fn event_until(
+        &self,
+        operation: &mut NetworkOperation,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        external: Option<&AtomicBool>,
+        navigation: Option<&AtomicBool>,
+        keepalive: bool,
+    ) -> Result<Option<NetworkEvent>, String> {
         loop {
             self.check_http(cancel, keepalive)?;
             if external
@@ -206,14 +297,13 @@ impl AgentIo {
             {
                 return Err("AbortError: native navigation cancelled".into());
             }
-            if Instant::now() >= deadline {
-                return Err("TimeoutError: agent network deadline".into());
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
             }
-            match operation.try_event() {
-                Ok(event) => return Ok(event),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(1))
-                }
+            match operation.event_within((deadline - now).min(EVENT_RECHECK)) {
+                Ok(event) => return Ok(Some(event)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 Err(_) => return Err("agent network operation disconnected".into()),
             }
         }
@@ -924,6 +1014,7 @@ impl AgentIo {
                             current: bytes::Bytes::new(),
                             read: 0,
                             done: false,
+                            failure: None,
                         })),
                         prepared.as_ref().map(|value| value.drain.clone()),
                     ),
@@ -1124,6 +1215,7 @@ impl AgentIo {
                         current: bytes::Bytes::new(),
                         read: 0,
                         done: false,
+                        failure: None,
                     })),
                     None,
                 ),
@@ -1161,48 +1253,27 @@ impl AgentIo {
         let mut stream = stream.lock().map_err(|_| "agent stream poisoned")?;
         let max = max.clamp(1, 1024 * 1024);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut terminal_encoded_bytes = None;
-        while stream.current.is_empty() && !stream.done {
-            stream.operation.request_body_chunk();
-            let external = stream.cancelled.clone();
-            let navigation = stream.navigation.clone();
-            match self.event(
-                &mut stream.operation,
-                cancel,
-                deadline,
-                external.as_deref(),
-                navigation.as_deref(),
-                false,
-            )? {
-                NetworkEvent::Chunk { request_id, bytes }
-                    if request_id == stream.operation.request_id =>
-                {
-                    stream.read = stream
-                        .read
-                        .checked_add(bytes.len())
-                        .ok_or("agent body length overflow")?;
-                    if stream.read > 16 * 1024 * 1024 {
-                        return Err("agent body limit".into());
-                    }
-                    stream.current = bytes;
+        let external = stream.cancelled.clone();
+        let navigation = stream.navigation.clone();
+        let (bytes, done, terminal_encoded_bytes) =
+            read_stream_bytes(&mut stream, max, |operation, follow_on| {
+                let event = self.event_until(
+                    operation,
+                    cancel,
+                    if follow_on {
+                        deadline.min(Instant::now() + BODY_FOLLOW_ON_WAIT)
+                    } else {
+                        deadline
+                    },
+                    external.as_deref(),
+                    navigation.as_deref(),
+                    false,
+                )?;
+                match event {
+                    None if !follow_on => Err("TimeoutError: agent network deadline".into()),
+                    event => Ok(event),
                 }
-                NetworkEvent::Complete {
-                    encoded_body_size,
-                    request_id,
-                } if request_id == stream.operation.request_id => {
-                    stream.done = true;
-                    if let Some(cleanup) = &stream._cleanup {
-                        cleanup.finish_keepalive();
-                    }
-                    terminal_encoded_bytes = encoded_body_size;
-                }
-                NetworkEvent::Failed { error, .. } => return Err(error.to_string()),
-                _ => return Err("invalid agent response stream event".into()),
-            }
-        }
-        let count = max.min(stream.current.len());
-        let bytes = stream.current.split_to(count).to_vec();
-        let done = stream.done && stream.current.is_empty();
+            })?;
         drop(stream);
         if done {
             self.streams
@@ -1610,6 +1681,7 @@ mod custody_tests {
             current: bytes::Bytes::new(),
             read: 0,
             done: false,
+            failure: None,
         }));
         discard_stream((8, cancelled.clone(), stream, None));
         assert!(cancelled.load(Ordering::Acquire));
@@ -1636,12 +1708,100 @@ mod custody_tests {
             current: bytes::Bytes::new(),
             read: 0,
             done: false,
+            failure: None,
         }));
         let reader = stream.lock().unwrap();
         discard_stream((7, cancelled.clone(), stream.clone(), None));
         assert!(cancelled.load(Ordering::Acquire));
         drop(reader);
         drop(stream);
+    }
+    #[test]
+    fn body_read_coalesces_prompt_chunks_and_reports_a_failure_after_its_bytes() {
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        let mut stream = HttpStream {
+            deadline: Instant::now() + Duration::from_secs(30),
+            _cleanup: None,
+            _preload_owner: None,
+            cancelled: None,
+            navigation: None,
+            _network: SharedNetworkBroker::new(crate::network::UnavailableBroker),
+            operation: NetworkOperation {
+                body_demand_pending: Default::default(),
+                prefetched: Default::default(),
+                request_id: 9,
+                events,
+                demand: None,
+            },
+            current: bytes::Bytes::new(),
+            read: 0,
+            done: false,
+            failure: None,
+        };
+        for chunk in [&b"0123456789"[..], b"abcdefghij", b"ABCDEFGHIJ"] {
+            sender
+                .try_send(NetworkEvent::Chunk {
+                    request_id: 9,
+                    bytes: bytes::Bytes::copy_from_slice(chunk),
+                })
+                .unwrap();
+        }
+        sender
+            .try_send(NetworkEvent::Failed {
+                request_id: 9,
+                error: "decoded response exceeded 16777216 bytes".into(),
+            })
+            .unwrap();
+        let mut follow_on = Vec::new();
+        let mut wait = |operation: &mut NetworkOperation, held: bool| {
+            follow_on.push(held);
+            match operation.try_event() {
+                Ok(event) => Ok(Some(event)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+                Err(_) => Err("disconnected".to_string()),
+            }
+        };
+        // Three prompt chunks fill one read; the rest of the third stays.
+        let (bytes, done, encoded) = read_stream_bytes(&mut stream, 25, &mut wait).unwrap();
+        assert_eq!(bytes, b"0123456789abcdefghijABCDE");
+        assert!(!done && encoded.is_none());
+        // The failure follows bytes already held: they are returned first.
+        let (bytes, done, _) = read_stream_bytes(&mut stream, 25, &mut wait).unwrap();
+        assert_eq!(bytes, b"FGHIJ");
+        assert!(!done);
+        assert_eq!(
+            read_stream_bytes(&mut stream, 25, &mut wait).unwrap_err(),
+            "decoded response exceeded 16777216 bytes"
+        );
+        assert_eq!(stream.read, 30);
+        drop(wait);
+        assert_eq!(follow_on, [false, true, true, true]);
+        // An empty follow-on wait returns the bytes held; completion ends it.
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        stream.operation.events = events;
+        sender
+            .try_send(NetworkEvent::Chunk {
+                request_id: 9,
+                bytes: bytes::Bytes::from_static(b"xy"),
+            })
+            .unwrap();
+        let mut wait = |operation: &mut NetworkOperation, _held: bool| match operation.try_event() {
+            Ok(event) => Ok(Some(event)),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(_) => Err("disconnected".to_string()),
+        };
+        let (bytes, done, _) = read_stream_bytes(&mut stream, 25, &mut wait).unwrap();
+        assert_eq!(bytes, b"xy");
+        assert!(!done);
+        sender
+            .try_send(NetworkEvent::Complete {
+                encoded_body_size: Some(4),
+                request_id: 9,
+            })
+            .unwrap();
+        let (bytes, done, encoded) = read_stream_bytes(&mut stream, 25, &mut wait).unwrap();
+        assert!(bytes.is_empty() && done);
+        assert_eq!(encoded, Some(4));
     }
 }
 

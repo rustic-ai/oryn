@@ -214,7 +214,7 @@ impl Job {
                     } else {
                         let mut dom = self.owner.dom.borrow_mut();
                         if let Some(value) = self.value.take() {
-                            dom.arena_mut().get_mut(self.node)?.dialog_return_value = value;
+                            dom.arena_mut().get_mut(self.node)?.rare.dialog_return_value = value;
                         }
                         dom.remove_attribute_ns(self.node, None, "open")?;
                         dom.remove_from_top_layer(self.node);

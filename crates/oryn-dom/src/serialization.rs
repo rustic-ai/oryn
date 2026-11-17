@@ -284,7 +284,7 @@ pub fn serialize_html_with_options(
                         if clonable {
                             opening.push_str(" shadowrootclonable=\"\"");
                         }
-                        if let Some(target) = &shadow_record.shadow_reference_target {
+                        if let Some(target) = &shadow_record.rare.shadow_reference_target {
                             append(
                                 &mut opening,
                                 &concat(&[
@@ -295,7 +295,7 @@ pub fn serialize_html_with_options(
                             );
                         }
                         if let Some(specifiers) =
-                            &shadow_record.shadow_adopted_stylesheet_specifiers
+                            &shadow_record.rare.shadow_adopted_stylesheet_specifiers
                         {
                             append(
                                 &mut opening,
@@ -340,7 +340,7 @@ mod tests {
             let record = dom.arena_mut().get_mut(shadow).unwrap();
             record.shadow_serializable = true;
             record.delegates_focus = true;
-            record.shadow_reference_target = Some("target\"&".into());
+            record.rare.shadow_reference_target = Some("target\"&".into());
         }
         let text = dom.create_text("shadow");
         dom.append_child(shadow, text).unwrap();

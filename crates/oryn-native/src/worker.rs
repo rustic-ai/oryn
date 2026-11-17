@@ -483,6 +483,8 @@ struct PendingScript {
 }
 static NEXT_SCRIPT_TICKET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+/// Upper bound of one `PollScript` exchange while the script is running.
+const SCRIPT_POLL_WAIT: Duration = Duration::from_millis(8);
 
 impl PageSession {
     fn poll_script(&mut self, ticket: u64) -> WorkerResponse {
@@ -499,6 +501,27 @@ impl PageSession {
                 self.pending_script.take();
                 response
             }
+        }
+    }
+
+    /// One poll from the parent. The reply is held for at most
+    /// `SCRIPT_POLL_WAIT` so a script that completes meanwhile is reported
+    /// when it completes, not at the parent's next timer wake-up. The parent
+    /// holds this page's exchange for that long, as for any short command;
+    /// the script's own deadline stays in the actor.
+    async fn wait_script(&mut self, ticket: u64) -> WorkerResponse {
+        let Some(pending) = self.pending_script.as_mut() else {
+            return error(RuntimeError::ProtocolViolation("no pending script".into()));
+        };
+        if pending.ticket != ticket {
+            return error(RuntimeError::ProtocolViolation("foreign script ticket".into()));
+        }
+        match tokio::time::timeout(SCRIPT_POLL_WAIT, pending.future.as_mut()).await {
+            Ok(response) => {
+                self.pending_script.take();
+                response
+            }
+            Err(_) => WorkerResponse::ScriptPending { ticket },
         }
     }
 
@@ -1097,7 +1120,7 @@ async fn dispatch(
         return session.start_script(request);
     }
     match request {
-        WorkerRequest::PollScript { ticket } => session.poll_script(ticket),
+        WorkerRequest::PollScript { ticket } => session.wait_script(ticket).await,
         WorkerRequest::ControlledNavigate { id, request } => {
             match session.page.run_remote_navigation(id, request).await {
                 Ok(()) => WorkerResponse::Satisfied,
@@ -1573,6 +1596,28 @@ mod tests {
             if error.code == "script timeout"));
         assert!(session.pending_script.is_none());
         assert!(matches!(session.poll_script(ticket), WorkerResponse::Error { .. }));
+        // A parent poll waits for the script instead of being answered at
+        // once: with no pause between polls, a 30 ms script deadline is seen
+        // in a handful of exchanges, and the ticket is checked first.
+        let WorkerResponse::ScriptPending { ticket: waited } = session.start_script(script(Some(30))) else {
+            panic!("async command must release the dispatcher while pending");
+        };
+        assert!(matches!(session.wait_script(waited + 1).await, WorkerResponse::Error { .. }));
+        let mut polls = 0;
+        let completion = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                polls += 1;
+                match session.wait_script(waited).await {
+                    WorkerResponse::ScriptPending { ticket: observed } => assert_eq!(observed, waited),
+                    response => break response,
+                }
+            }
+        }).await.unwrap();
+        assert!(matches!(completion, WorkerResponse::WebdriverScript { result: Err(ref error) }
+            if error.code == "script timeout"));
+        assert!(polls < 200, "{polls} polls: the poll did not wait");
+        assert!(session.pending_script.is_none());
+        assert!(matches!(session.wait_script(waited).await, WorkerResponse::Error { .. }));
         let WorkerResponse::ScriptPending { ticket: next } = session.start_script(script(None)) else {
             panic!("null timeout script should remain pending");
         };

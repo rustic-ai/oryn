@@ -83,6 +83,10 @@ fn load_retained_inline_stylesheet(
 /// reservations survive parsing, parent proof validation and publication retry.
 struct RetainedParserCompletion {
     authority: StylesheetPublicationAuthority,
+    /// A critical subresource (`@import`) of the fetched tree failed to load.
+    /// The sheets that did load are still published; the owner's event is
+    /// `error` instead of `load` (HTML: critical subresources).
+    import_failed: bool,
     phase: RetainedParserCompletionPhase,
 }
 // Phase payload is already owned and charged by the source/completion queue.

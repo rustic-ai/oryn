@@ -52,7 +52,10 @@ impl RetainedStylesheetReady {
                 diagnostic: None,
             },
         };
+        let import_failed = matches!(&phase, RetainedParserCompletionPhase::Source(envelope)
+            if envelope.tree.as_ref().is_some_and(StylesheetSourceTree::has_failed_import));
         RetainedParserCompletion {
+            import_failed,
             authority: StylesheetPublicationAuthority {
                 document: self.identity,
                 arena: Rc::downgrade(arena),
@@ -118,9 +121,10 @@ fn apply_retained_stylesheet_ready(
         // retry never recreates that graph or releases fetched source early.
         #[cfg(test)]
         frame_script_preparation::xml_publication_failure(frame_script_preparation::XmlPublicationFailure::BeforeStyleEvent)?;
+        let success = !completion.import_failed;
         host.queue_stylesheet_event(completion.authority.owner,
-            completion.authority.source_revision, true)?;
-        completion.phase = RetainedParserCompletionPhase::Published { success: true };
+            completion.authority.source_revision, success)?;
+        completion.phase = RetainedParserCompletionPhase::Published { success };
         return Ok(true);
     }
     if !completion.realize_source(host, arena, lock, quirks, admission.as_ref())? {
@@ -137,7 +141,8 @@ fn apply_retained_stylesheet_ready(
         completion.authority.source_revision,
         &mut prepared.pending_dependencies,
     )?;
-    completion.phase = RetainedParserCompletionPhase::Published { success: true };
+    let success = !completion.import_failed;
+    completion.phase = RetainedParserCompletionPhase::Published { success };
     // If event queue admission fails, Published remains in the original ready
     // completion; retry cannot refetch/reparse or swap the native sheet twice.
     #[cfg(test)]
@@ -145,7 +150,7 @@ fn apply_retained_stylesheet_ready(
     host.queue_stylesheet_event(
         completion.authority.owner,
         completion.authority.source_revision,
-        true,
+        success,
     )?;
     Ok(true)
 }

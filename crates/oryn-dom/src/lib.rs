@@ -37,8 +37,10 @@ pub mod webvtt;
 pub use embedded_content::EmbeddedContentKind;
 pub use image_intrinsics::ImageIntrinsics;
 mod output;
+mod node_sparse_state;
 mod submit_behavior;
 pub use selector_states::valid_custom_element_name;
+pub use node_sparse_state::{Sparse, SparseNodeState};
 pub use submit_behavior::SubmitButtonBehavior;
 pub mod boundary_journal;
 pub mod directionality;
@@ -354,13 +356,8 @@ pub struct Node {
     /// HTML script scheduling state; never an authored attribute.
     pub script_force_async: bool,
     pub script_already_started: bool,
-    /// Last script text accepted by a script-specific setter or the parser.
-    /// Compare actual child text at preparation; splitting/normalizing text
-    /// does not discard trust when the resulting source is unchanged.
-    pub script_trusted_text: String,
     pub script_parser_document: Option<NodeRef>,
     pub parser_open_document: Option<NodeRef>,
-    pub cryptographic_nonce: Option<String>,
     pub parser_duplicate_attributes: bool,
     /// Native node-document identity, independent of parentage and realms.
     pub owner_document: Option<NodeId>,
@@ -372,9 +369,11 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub attributes: AttributeList,
-    /// Listener types registered through `addEventListener`. This internal
-    /// semantic state is never serialized as an HTML attribute.
-    pub event_listeners: BTreeSet<String>,
+    /// State that is empty on nearly every node (script trust, nonce,
+    /// listener types, output default, validity and dialog strings, slot and
+    /// shadow-root details). See [`NodeRareState`]; a node with none of it
+    /// holds no allocation for it.
+    pub rare: Sparse<NodeRareState>,
     /// Constructed stylesheets adopted by this document or shadow root, in cascade order.
     pub adopted_stylesheets: Vec<NodeId>,
     /// Native CSSOM source, independent of the owner's DOM text children.
@@ -397,9 +396,8 @@ pub struct Node {
     /// connectivity ancestry. Adoption of the fragment preserves this edge.
     pub template_host: Option<NodeId>,
     pub value: Option<String>,
-    /// Output value-mode default; None keeps descendant text authoritative.
-    pub(crate) output_default: Option<String>,
-    pub submit_behavior: Option<SubmitButtonBehavior>,
+    /// Boxed: present on a handful of nodes, 176 bytes inline otherwise.
+    pub submit_behavior: Option<Box<SubmitButtonBehavior>>,
     /// Native custom-element registry identity: None is not initialized,
     /// Some(None) is an explicitly null scoped association.
     pub custom_element_registry: Option<Option<u64>>,
@@ -415,10 +413,13 @@ pub struct Node {
     pub dirty_value: bool,
     /// Whether the current value was last changed by native user editing.
     pub user_edited_value: bool,
-    pub temporal_edit: Option<TemporalEdit>,
-    pub temporal_picker: Option<TemporalPicker>,
-    pub file_picker: Option<FilePicker>,
-    pub permission_prompt: Option<PermissionPrompt>,
+    // Native control UI state exists on at most a few nodes of a document.
+    // Each is boxed so that every other node pays one pointer, not the
+    // inline record (about 104, 176, 40 and 104 bytes).
+    pub temporal_edit: Option<Box<TemporalEdit>>,
+    pub temporal_picker: Option<Box<TemporalPicker>>,
+    pub file_picker: Option<Box<FilePicker>>,
+    pub permission_prompt: Option<Box<PermissionPrompt>>,
     /// HTML user validity is independent of dirty value and survives script assignment.
     pub user_validity: bool,
     pub pending_edit_value: Option<String>,
@@ -446,12 +447,9 @@ pub struct Node {
     /// Option selectedness is independent of its selected content attribute.
     pub selectedness: Option<bool>,
     pub dirty_selectedness: bool,
-    pub custom_validity_message: String,
-    pub dialog_return_value: String,
-    default_accessibility: BTreeMap<String, String>,
-    default_accessibility_references: BTreeMap<String, Vec<NodeId>>,
-    explicit_accessibility_references: BTreeMap<String, Vec<NodeId>>,
-    accessibility_reference_revision: u64,
+    /// ElementInternals defaults and element-reference attributes; allocated
+    /// only for the nodes that have any.
+    accessibility: Sparse<NodeAccessibility>,
     pub indeterminate: bool,
     pub custom_element_defined: bool,
     pub permission_granted: bool,
@@ -460,14 +458,74 @@ pub struct Node {
     pub(crate) interest_target: bool,
     pub sensitive_value: bool,
     pub manual_slot_assignment: bool,
-    /// Resolved native assignment for immutable semantic/layout snapshots.
-    pub native_resolved_slot_nodes: Option<Vec<NodeId>>,
     pub delegates_focus: bool,
     pub shadow_serializable: bool,
+    pub declarative_shadow_root: bool,
+}
+
+/// Node state that nearly every node leaves empty, stored out of line through
+/// [`Sparse`]. Read it as `node.rare.field`; assigning through
+/// `node.rare.field = ..` stores state for that node. Code that runs for every
+/// node (cloning, import, migration) checks `node.rare.is_allocated()` or uses
+/// `node.rare.allocated_mut()` so that it stores nothing for ordinary nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeRareState {
+    /// Last script text accepted by a script-specific setter or the parser.
+    /// Compare actual child text at preparation; splitting/normalizing text
+    /// does not discard trust when the resulting source is unchanged.
+    pub script_trusted_text: String,
+    pub cryptographic_nonce: Option<String>,
+    /// Listener types registered through `addEventListener`. This internal
+    /// semantic state is never serialized as an HTML attribute.
+    pub event_listeners: BTreeSet<String>,
+    /// Output value-mode default; None keeps descendant text authoritative.
+    pub(crate) output_default: Option<String>,
+    pub custom_validity_message: String,
+    pub dialog_return_value: String,
+    /// Resolved native assignment for immutable semantic/layout snapshots.
+    pub native_resolved_slot_nodes: Option<Vec<NodeId>>,
     /// Original declarative stylesheet specifiers; absent and authored empty differ.
     pub shadow_adopted_stylesheet_specifiers: Option<String>,
     pub(crate) shadow_reference_target: Option<String>,
-    pub declarative_shadow_root: bool,
+}
+
+impl SparseNodeState for NodeRareState {
+    fn empty() -> &'static Self {
+        static EMPTY: NodeRareState = NodeRareState {
+            script_trusted_text: String::new(),
+            cryptographic_nonce: None,
+            event_listeners: BTreeSet::new(),
+            output_default: None,
+            custom_validity_message: String::new(),
+            dialog_return_value: String::new(),
+            native_resolved_slot_nodes: None,
+            shadow_adopted_stylesheet_specifiers: None,
+            shadow_reference_target: None,
+        };
+        &EMPTY
+    }
+}
+
+/// Accessibility state held by a node outside its content attributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NodeAccessibility {
+    /// ElementInternals default ARIA attributes.
+    pub(crate) default: BTreeMap<String, String>,
+    pub(crate) default_references: BTreeMap<String, Vec<NodeId>>,
+    pub(crate) explicit_references: BTreeMap<String, Vec<NodeId>>,
+    pub(crate) reference_revision: u64,
+}
+
+impl SparseNodeState for NodeAccessibility {
+    fn empty() -> &'static Self {
+        static EMPTY: NodeAccessibility = NodeAccessibility {
+            default: BTreeMap::new(),
+            default_references: BTreeMap::new(),
+            explicit_references: BTreeMap::new(),
+            reference_revision: 0,
+        };
+        &EMPTY
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1056,6 +1114,52 @@ impl DomArena {
         Ok(Arc::unwrap_or_clone(node))
     }
 
+    /// Release every record of the subtree rooted at `root` (children,
+    /// template contents and attribute nodes included) without running any
+    /// removal step: the root is not unlinked from its parent's child list,
+    /// no stylesheet state is invalidated and nothing is journaled. The cost
+    /// is linear in the subtree, independent of its number of siblings.
+    ///
+    /// Only for an arena whose owner is discarding it, such as a parsed
+    /// fragment being consumed by an owning import: afterwards an edge that
+    /// pointed into the subtree from outside it is stale. Returns the number
+    /// of records released. A record still shared with a snapshot stays alive
+    /// in that snapshot.
+    pub(crate) fn discard_subtree_records(&mut self, root: NodeId) -> usize {
+        let mut released = 0;
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let Some(slot) = self.slot_mut(id) else {
+                continue;
+            };
+            let Some(node) = slot.node.take() else {
+                continue;
+            };
+            // Same slot retirement as `remove`.
+            if let Some(next) = slot.generation.checked_add(1) {
+                slot.generation = next;
+                self.free.push(id.slot);
+            }
+            released += 1;
+            pending.extend(node.children.iter().copied());
+            pending.extend(node.template_content);
+            for entry in node.attributes.records() {
+                if let Some(attribute) = self.attribute_nodes.remove(&(id, entry.key())) {
+                    pending.push(attribute);
+                }
+            }
+            self.stylesheet_revisions.remove(&id);
+            self.name_attribute_revisions.remove(&id);
+            self.form_associated_custom_elements.remove(&id);
+            if !self.hosted_documents.is_empty() {
+                self.hosted_documents
+                    .retain(|frame, document| *frame != id && *document != id);
+            }
+            self.retired_documents.remove(&id);
+        }
+        released
+    }
+
     pub fn existing_attribute_node(&self, element: NodeId, name: &str) -> Option<NodeId> {
         let key = self.get(element).ok()?.attributes.named(name)?.key();
         self.attribute_nodes.get(&(element, key)).copied()
@@ -1290,10 +1394,8 @@ fn new_node(kind: NodeKind) -> Node {
     Node {
         script_force_async,
         script_already_started: false,
-        script_trusted_text: String::new(),
         script_parser_document: None,
         parser_open_document: None,
-        cryptographic_nonce: None,
         parser_duplicate_attributes: false,
         owner_document: None,
         document_metadata,
@@ -1302,7 +1404,7 @@ fn new_node(kind: NodeKind) -> Node {
         parent: None,
         children: Vec::new(),
         attributes: AttributeList::default(),
-        event_listeners: BTreeSet::new(),
+        rare: Sparse::new(),
         adopted_stylesheets: Vec::new(),
         stylesheet_override: None,
         stylesheet_media: None,
@@ -1316,7 +1418,6 @@ fn new_node(kind: NodeKind) -> Node {
         template_content: None,
         template_host: None,
         value: None,
-        output_default: None,
         submit_behavior: None,
         custom_element_registry: None,
         custom_element_registry_keep_null: false,
@@ -1347,12 +1448,7 @@ fn new_node(kind: NodeKind) -> Node {
         dirty_checkedness: false,
         selectedness: None,
         dirty_selectedness: false,
-        custom_validity_message: String::new(),
-        dialog_return_value: String::new(),
-        default_accessibility: BTreeMap::new(),
-        default_accessibility_references: BTreeMap::new(),
-        explicit_accessibility_references: BTreeMap::new(),
-        accessibility_reference_revision: 0,
+        accessibility: Sparse::new(),
         indeterminate: false,
         custom_element_defined: false,
         permission_granted: false,
@@ -1361,11 +1457,8 @@ fn new_node(kind: NodeKind) -> Node {
         interest_target: false,
         sensitive_value: false,
         manual_slot_assignment: false,
-        native_resolved_slot_nodes: None,
         delegates_focus: false,
         shadow_serializable: false,
-        shadow_adopted_stylesheet_specifiers: None,
-        shadow_reference_target: None,
         declarative_shadow_root: false,
     }
 }
@@ -1895,14 +1988,16 @@ impl DomRuntime {
             self.internal_targets.extend(record.template_content);
             self.internal_targets.extend(
                 record
-                    .default_accessibility_references
+                    .accessibility
+                    .default_references
                     .values()
                     .flatten()
                     .copied(),
             );
             self.internal_targets.extend(
                 record
-                    .explicit_accessibility_references
+                    .accessibility
+                    .explicit_references
                     .values()
                     .flatten()
                     .copied(),
@@ -2659,7 +2754,9 @@ impl DomRuntime {
             if !all_shadow {
                 let record = self.arena.get_mut(imported)?;
                 record.declarative_shadow_root = false;
-                record.output_default = None;
+                if let Some(rare) = record.rare.allocated_mut() {
+                    rare.output_default = None;
+                }
                 record.submit_behavior = None;
             }
             let mut tasks = vec![ImportTask::Expand(node, imported, deep)];
@@ -2692,7 +2789,9 @@ impl DomRuntime {
                         if !all_shadow {
                             let record = self.arena.get_mut(target)?;
                             record.declarative_shadow_root = false;
-                            record.output_default = None;
+                            if let Some(rare) = record.rare.allocated_mut() {
+                                rare.output_default = None;
+                            }
                             record.submit_behavior = None;
                         }
                         // Attach only after descendants, preserving adoption and form
@@ -2756,9 +2855,6 @@ impl DomRuntime {
                     .document_metadata
                     .clone_from(&source_node.document_metadata);
                 target.script_already_started = source_node.script_already_started;
-                target
-                    .cryptographic_nonce
-                    .clone_from(&source_node.cryptographic_nonce);
                 target.parser_duplicate_attributes = source_node.parser_duplicate_attributes;
                 if matches!(target.kind, NodeKind::Document)
                     && let Some(metadata) = target.document_metadata.as_mut()
@@ -2768,9 +2864,6 @@ impl DomRuntime {
                 }
                 target.attributes.clone_from(&source_node.attributes);
                 target.value.clone_from(&source_node.value);
-                target
-                    .output_default
-                    .clone_from(&source_node.output_default);
                 target
                     .submit_behavior
                     .clone_from(&source_node.submit_behavior);
@@ -2794,11 +2887,21 @@ impl DomRuntime {
                 target.manual_slot_assignment = source_node.manual_slot_assignment;
                 target.delegates_focus = source_node.delegates_focus;
                 target.shadow_serializable = source_node.shadow_serializable;
-                target
-                    .shadow_adopted_stylesheet_specifiers
-                    .clone_from(&source_node.shadow_adopted_stylesheet_specifiers);
-                target.shadow_reference_target = source_node.shadow_reference_target.clone();
                 target.declarative_shadow_root = source_node.declarative_shadow_root;
+                // `target` is a new node, so its rare state is already empty:
+                // copy only from a source that has some, and store nothing
+                // for the ordinary nodes of an imported tree.
+                if source_node.rare.is_allocated() {
+                    let source_rare: &NodeRareState = &source_node.rare;
+                    let rare: &mut NodeRareState = &mut target.rare;
+                    rare.cryptographic_nonce
+                        .clone_from(&source_rare.cryptographic_nonce);
+                    rare.output_default.clone_from(&source_rare.output_default);
+                    rare.shadow_adopted_stylesheet_specifiers
+                        .clone_from(&source_rare.shadow_adopted_stylesheet_specifiers);
+                    rare.shadow_reference_target
+                        .clone_from(&source_rare.shadow_reference_target);
+                }
             }
             for attribute in source.attribute_node_ids(node) {
                 if let NodeKind::Attribute { data, .. } = &source.get(attribute)?.kind {
@@ -3540,7 +3643,7 @@ impl DomRuntime {
     ) -> Result<(), DomError> {
         let key = data.key();
         if key.namespace.is_none() && key.local_name == "nonce" {
-            self.arena.get_mut(node)?.cryptographic_nonce = Some(data.value.clone());
+            self.arena.get_mut(node)?.rare.cryptographic_nonce = Some(data.value.clone());
         }
         if key.namespace.is_none() {
             self.clear_explicit_accessibility_reference(node, &key.local_name)?;
@@ -3675,7 +3778,9 @@ impl DomRuntime {
             return Ok(());
         };
         if entry.namespace.is_none() && entry.local_name == "nonce" {
-            self.arena.get_mut(node)?.cryptographic_nonce = None;
+            if let Some(rare) = self.arena.get_mut(node)?.rare.allocated_mut() {
+                rare.cryptographic_nonce = None;
+            }
         }
         let name = entry.name.as_str();
         if entry.namespace.is_none() && name == "value" && !self.arena.get(node)?.dirty_value {
@@ -4457,9 +4562,16 @@ impl DomRuntime {
     }
 
     fn child_index(&self, parent: NodeId, child: NodeId) -> Result<u32, DomError> {
-        self.arena
-            .get(parent)?
-            .children
+        let children = &self.arena.get(parent)?.children;
+        // A node occurs at most once in its parent's child list, so finding
+        // it in the last position is the answer the scan below would give.
+        // This is the case after every append (the parser, an import and
+        // `replace_with_new_children` only append); without it each append to
+        // a parent with n children scans all n.
+        if children.last() == Some(&child) {
+            return Ok((children.len() - 1) as u32);
+        }
+        children
             .iter()
             .position(|candidate| *candidate == child)
             .map(|index| index as u32)
@@ -4974,7 +5086,18 @@ impl DomRuntime {
         present: bool,
     ) -> Result<(), DomError> {
         let event_type = event_type.to_ascii_lowercase();
-        let listeners = &mut self.arena.get_mut(node)?.event_listeners;
+        if !present
+            && !self
+                .arena
+                .get(node)?
+                .rare
+                .event_listeners
+                .contains(&event_type)
+        {
+            // Nothing to remove; do not copy the record or store state for it.
+            return Ok(());
+        }
+        let listeners = &mut self.arena.get_mut(node)?.rare.event_listeners;
         let changed = if present {
             listeners.insert(event_type.clone())
         } else {
@@ -5900,14 +6023,16 @@ impl DomRuntime {
             pending.extend(record.adopted_stylesheets.iter().copied());
             pending.extend(
                 record
-                    .default_accessibility_references
+                    .accessibility
+                    .default_references
                     .values()
                     .flatten()
                     .copied(),
             );
             pending.extend(
                 record
-                    .explicit_accessibility_references
+                    .accessibility
+                    .explicit_references
                     .values()
                     .flatten()
                     .copied(),
@@ -5933,12 +6058,14 @@ impl DomRuntime {
         let accessibility_targets = self
             .arena
             .get(node)?
-            .default_accessibility_references
+            .accessibility
+            .default_references
             .values()
             .chain(
                 self.arena
                     .get(node)?
-                    .explicit_accessibility_references
+                    .accessibility
+                    .explicit_references
                     .values(),
             )
             .flatten()
@@ -6233,10 +6360,17 @@ mod tests {
             vec![id]
         );
         let mut snapshot = arena.snapshot_document_scope(id).unwrap();
-        snapshot.get_mut(id).unwrap().custom_validity_message = "snapshot only".into();
-        assert!(arena.get(id).unwrap().custom_validity_message.is_empty());
+        snapshot.get_mut(id).unwrap().rare.custom_validity_message = "snapshot only".into();
+        assert!(
+            arena
+                .get(id)
+                .unwrap()
+                .rare
+                .custom_validity_message
+                .is_empty()
+        );
         let removed = snapshot.remove(id).unwrap();
-        assert_eq!(removed.custom_validity_message, "snapshot only");
+        assert_eq!(removed.rare.custom_validity_message, "snapshot only");
         assert_eq!(snapshot.get(id).unwrap_err(), DomError::StaleNode(id));
         let replacement = snapshot.insert(NodeKind::Document);
         assert_eq!(replacement.slot, id.slot);
@@ -6588,6 +6722,7 @@ fn document_head_body_are_direct_html_children_with_frameset_precedence() {
             dom.arena()
                 .get(element)
                 .unwrap()
+                .rare
                 .event_listeners
                 .contains("test")
         );
@@ -8302,6 +8437,44 @@ fn document_head_body_are_direct_html_children_with_frameset_precedence() {
         assert!(dom.arena().get(second).unwrap().selected_files.is_empty());
         let third = dom.create_element("input");
         assert!(dom.arena().get(third).unwrap().selected_files.is_empty());
+    }
+
+    #[test]
+    fn ordinary_nodes_keep_no_sparse_state_through_import_and_clone() {
+        let mut source = DomRuntime::new();
+        let row = source.create_element("tr");
+        let cell = source.create_element("td");
+        let text = source.create_text("a");
+        source.append_child(row, cell).unwrap();
+        source.append_child(cell, text).unwrap();
+        source.set_attribute(cell, "class", "plain").unwrap();
+        let marked = source.create_element("p");
+        source.set_attribute(marked, "nonce", "abc").unwrap();
+        source.append_child(row, marked).unwrap();
+
+        let mut dom = DomRuntime::new();
+        let imported = dom.import_subtree(source.arena(), row).unwrap();
+        let clone = dom.clone_node(imported, true).unwrap();
+        for root in [imported, clone] {
+            let children = dom.arena().get(root).unwrap().children.clone();
+            let (cell, marked) = (children[0], children[1]);
+            let text = dom.arena().get(cell).unwrap().children[0];
+            for node in [root, cell, text] {
+                let record = dom.arena().get(node).unwrap();
+                assert!(!record.rare.is_allocated());
+                assert!(!record.accessibility.is_allocated());
+            }
+            let record = dom.arena().get(marked).unwrap();
+            assert_eq!(record.rare.cryptographic_nonce.as_deref(), Some("abc"));
+        }
+        // Removing a listener that was never added stores nothing either.
+        dom.set_event_listener_presence(imported, "click", false)
+            .unwrap();
+        assert!(!dom.arena().get(imported).unwrap().rare.is_allocated());
+        dom.set_event_listener_presence(imported, "click", true)
+            .unwrap();
+        let record = dom.arena().get(imported).unwrap();
+        assert!(record.rare.event_listeners.contains("click"));
     }
 
     #[test]

@@ -510,7 +510,17 @@ pub(super) fn pump(
     } else {
         if let (Some(controller_id), Some(chunk)) = (transform, chunk) {
             let chunk = stream_graph::local(scope, chunk);
-            readable_enqueue(scope, state, controller_id, chunk)?;
+            // The identity transform enqueues the chunk; an exception thrown
+            // by the readable strategy's size() fails this write, as a
+            // throwing transform() does.
+            v8::tc_scope!(let scope, scope);
+            if let Err(error) = readable_enqueue(scope, state, controller_id, chunk) {
+                let Some(reason) = scope.exception() else {
+                    return Err(error);
+                };
+                scope.reset();
+                return finish(scope, state, id, Some(reason));
+            }
         }
         v8::undefined(scope).into()
     };

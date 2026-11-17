@@ -115,6 +115,27 @@ impl RawV8Host {
             })
     }
 
+    /// The first queue behind `has_pending_executable_checkpoint_work`, as a
+    /// timing counter name. Diagnostic only: it decides nothing.
+    pub(crate) fn pending_executable_checkpoint_work_reason(
+        &self,
+        outer_root: RealmId,
+    ) -> &'static str {
+        if has_pending_mutation_observer_microtask(&self.isolate) {
+            return "executable.checkpoint_pending.mutation_observer_microtask";
+        }
+        let Some(realms) = self.checkpoint_realms() else {
+            return "executable.checkpoint_pending.realms_unavailable";
+        };
+        realms
+            .into_iter()
+            .find_map(|realm| match self.binding_states.get(&realm) {
+                None => Some("executable.checkpoint_pending.realm_state_missing"),
+                Some(state) => state.pending_executable_checkpoint_work(realm != outer_root),
+            })
+            .unwrap_or("executable.checkpoint_pending.settled")
+    }
+
     /// Run the agent's pending microtasks without executing a synthetic script
     /// or polling platform tasks. The parser calls this at script end tags.
     pub fn run_microtask_checkpoint(&mut self) -> Result<(), HostError> {
@@ -200,6 +221,10 @@ impl RawV8Host {
                 .unwrap_or_else(|| dom.borrow_mut().drain_mutations());
             let cursor = dom.borrow().mutation_cursor();
             let realms = self.binding_states.keys().copied().collect::<Vec<_>>();
+            // One sweep visits every realm of the agent, and the checkpoint
+            // calls this once per realm: count both to size the product.
+            crate::native_timing::count("host.observers.sweeps", 1);
+            crate::native_timing::count("host.observers.sweep_realms", realms.len() as u64);
             for realm in realms {
                 let Some(state) = self.binding_states.get(&realm).cloned() else {
                     continue;

@@ -454,7 +454,9 @@ impl RustExecutableDocument {
             .host
             .active_dom()
             .ok_or_else(|| HostError::Execution("CSS demand document absent".into()))?;
-        let identity = ParserFetchContext::capture(&self.agent.host, &dom, batch.node)?.identity();
+        // Only the identity is stored; the full capture would add two parent
+        // policy requests per accepted stylesheet owner (see its definition).
+        let identity = parser_document_identity(&self.agent.host, &dom, batch.node)?;
         let node = ParserScriptLease::new(&dom, batch.node)?;
         self.css_dependency_sources
             .retain(|entry| !(entry.realm == realm && entry.batch.node == batch.node));
