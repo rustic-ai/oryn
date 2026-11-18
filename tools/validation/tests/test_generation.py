@@ -52,6 +52,43 @@ class GenerationContracts(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(receipt))
         self.assertEqual(generation.source_info(self.source, self.store / receipt['source_identity']['path']), receipt['source'])
 
+    def test_identity_without_copy_matches_the_export_identity(self):
+        receipt = generation.record_source_identity(self.source, self.store,
+                                                    identity_path='identities/only.json')
+        self.addCleanup(self.unseal)
+        self.assertEqual(sorted(path.relative_to(self.store).as_posix() for path in self.store.rglob('*')),
+                         ['identities', 'identities/only.json'])
+        self.assertNotIn('source_export', receipt)
+        self.assertNotIn(str(self.root), json.dumps(receipt))
+        identity_path = self.store / receipt['source_identity']['path']
+        self.assertEqual(generation.source_info(self.source, identity_path), receipt['source'])
+        exported = self.export()
+        self.assertEqual(json.loads(identity_path.read_text()),
+                         json.loads((self.store / exported['source_identity']['path']).read_text()))
+        self.assertEqual(receipt['source'], exported['source'])
+        source = self.store / exported['source_export']['path']
+        verified = validate_source_export(json.loads(identity_path.read_text()), source,
+                                          exported['source_export'])
+        self.assertEqual(verified['commit'], receipt['source']['commit'])
+
+    def test_identity_without_copy_refuses_dirty_wrong_or_existing(self):
+        with self.assertRaises(ValueError):
+            generation.record_source_identity(self.source, self.store, identity_path='identities/a.json',
+                                              expected_commit='0' * 40)
+        self.assertFalse((self.store / 'identities/a.json').exists())
+        generation.record_source_identity(self.source, self.store, identity_path='identities/a.json')
+        self.addCleanup(self.unseal)
+        with self.assertRaisesRegex(ValueError, 'new destination'):
+            generation.record_source_identity(self.source, self.store, identity_path='identities/a.json')
+        with self.assertRaisesRegex(ValueError, 'outside the development checkout'):
+            generation.record_source_identity(self.source, self.source, identity_path='identities/b.json')
+        (self.source / 'native.rs').write_text('dirty\n')
+        with self.assertRaisesRegex(ValueError, 'clean committed'):
+            generation.record_source_identity(self.source, self.store, identity_path='identities/b.json')
+        self.assertFalse((self.store / 'identities/b.json').exists())
+        with self.assertRaises(ValueError):
+            generation.source_info(self.source, self.store / 'identities/a.json')
+
     def test_modified_export_and_forged_git_objects_fail(self):
         receipt = self.export()
         source = self.store / receipt['source_export']['path']

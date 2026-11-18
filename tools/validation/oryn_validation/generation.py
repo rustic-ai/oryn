@@ -112,6 +112,37 @@ def export_source(source_root, store_root, *, export_path, identity_path, expect
             'independent_review_required': True}
 
 
+def record_source_identity(source_root, store_root, *, identity_path, expected_commit=None):
+    """Record the raw Git proof of one committed tree without copying the tree.
+
+    A build that compiles from the checkout itself needs only this identity:
+    `source_info` re-admits the checkout against it before and during the
+    build. Use `export_source` when a later consumer must verify source bytes
+    without the repository (assembly and production evidence).
+    """
+    source = Path(source_root).resolve(strict=True)
+    store = Path(store_root).resolve(strict=True)
+    if store == source or source in store.parents:
+        raise ValueError('source identities must live outside the development checkout')
+    identity_file = new_store_path(store, identity_path)
+    if identity_file.exists():
+        raise ValueError('source identity needs a new destination')
+    admission = _clean(source, expected_commit)
+    commit = admission['commit']
+    identity = {'schema_version': 1, 'kind': 'git-source-export', 'commit': commit,
+                'commit_object': base64.b64encode(builds._git(source, 'cat-file', 'commit', commit)).decode(),
+                'trees': _tree_objects(source, commit)}
+    identity_file.parent.mkdir(parents=True, exist_ok=True)
+    _write_new(identity_file, identity)
+    identity_file.chmod(0o444)
+    verified = source_info(source, identity_file)
+    if verified != {key: admission[key] for key in ('commit', 'tree_sha256', 'dirty')}:
+        raise ValueError('source changed while its identity was recorded')
+    return {'schema_version': 1, 'source': verified,
+            'source_identity': snapshot_input(store, identity_path),
+            'independent_review_required': True}
+
+
 def source_info(source_root, source_identity_path):
     """Re-admit current build checkout against the exported raw commit identity."""
     identity = json.loads(Path(source_identity_path).read_text())

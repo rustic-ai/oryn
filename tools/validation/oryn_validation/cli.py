@@ -32,6 +32,11 @@ def parser():
     export.add_argument("--export-path", required=True)
     export.add_argument("--identity-path", required=True)
     export.add_argument("--commit")
+    identity = command("source-identity", "Record verifiable Git objects of committed source, without a copy")
+    identity.add_argument("--source-root", type=Path, required=True)
+    identity.add_argument("--store-root", type=Path, required=True)
+    identity.add_argument("--identity-path", required=True)
+    identity.add_argument("--commit")
     dataset = command("dataset-export", "Export the pinned WPT Git dataset with exact normalization proof")
     dataset.add_argument("--source-root", type=Path, required=True)
     dataset.add_argument("--store-root", type=Path, required=True)
@@ -221,6 +226,10 @@ def dispatch(args):
         from .generation import export_source
         return export_source(args.source_root, args.store_root, export_path=args.export_path,
                              identity_path=args.identity_path, expected_commit=args.commit)
+    if args.command == "source-identity":
+        from .generation import record_source_identity
+        return record_source_identity(args.source_root, args.store_root,
+                                      identity_path=args.identity_path, expected_commit=args.commit)
     if args.command == "generation-prepare":
         from .generation import prepare_generation_gate
         return prepare_generation_gate(args.source_root, args.predecessor, args.output,
