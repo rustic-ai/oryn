@@ -5723,6 +5723,71 @@ mod tests {
         let history = page.agent.host.navigation_history_snapshot().unwrap();
         assert_eq!(history.entries[history.current].id, id);
     }
+    // HTML: Window.stop() does not stop a traversal. The embedding document's
+    // stop runs in the same task as the frame's history.back(), before the
+    // traversal task; the traversal starts afterwards and must commit.
+    #[test]
+    fn parent_stop_after_frame_history_back_does_not_cancel_the_traversal() {
+        let (mut page, realm, _, _, _) = frame_fixture();
+        let owner = page.frame_realms[&realm].clone();
+        let first = page.agent.host.navigation_history_snapshot().unwrap();
+        let id = first.entries[first.current].id.clone();
+        page.agent
+            .host
+            .execute("location.href='about:blank#next'")
+            .unwrap();
+        page.drain_frame_location_navigations().unwrap();
+        for _ in 0..32 {
+            page.drain_tasks().unwrap();
+            if !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+        let next = *page
+            .frame_realms
+            .iter()
+            .find(|(_, frame)| frame.frame == owner.frame)
+            .unwrap()
+            .0;
+        page.agent.host.activate_realm(next).unwrap();
+        page.agent
+            .host
+            .execute("history.back();parent.stop()")
+            .unwrap();
+        assert!(
+            page.agent
+                .host
+                .realm_document_load_stopped(owner.parent_realm)
+        );
+        page.drain_frame_location_navigations().unwrap();
+        assert!(
+            page.pending_frame_navigations[&(owner.parent_realm, owner.frame)]
+                .archived_source
+                .is_some()
+        );
+        for _ in 0..32 {
+            page.drain_tasks().unwrap();
+            if !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+        let restored = *page
+            .frame_realms
+            .iter()
+            .find(|(_, frame)| frame.frame == owner.frame)
+            .unwrap()
+            .0;
+        page.agent.host.activate_realm(restored).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string("String(document.getElementById('a')!==null)")
+                .unwrap(),
+            "true"
+        );
+        let history = page.agent.host.navigation_history_snapshot().unwrap();
+        assert_eq!(history.entries[history.current].id, id);
+    }
     #[test]
     fn frame_pageswap_removal_prevents_obsolete_document_commit() {
         let (mut page, realm, _, _, _) = frame_fixture();

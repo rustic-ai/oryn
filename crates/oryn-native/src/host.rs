@@ -7185,6 +7185,14 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 .is_some_and(|state| state.has_unload_handlers())
         }
 
+        /// An open MessagePort of this realm's document whose other end is
+        /// held outside that document.
+        pub fn realm_has_ports_entangled_elsewhere(&self, realm: RealmId) -> bool {
+            self.binding_states
+                .get(&realm)
+                .is_some_and(|state| state.has_ports_entangled_elsewhere())
+        }
+
         pub fn stop_pending_document_load(&self, realm: RealmId) -> Result<(), HostError> {
             if let Some(state) = self
                 .binding_states
@@ -8389,6 +8397,32 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                                 .is_some_and(|state| !state.execution_retired())
                     })
                 })
+        }
+
+        /// Live child Windows of frame elements whose document has a queued
+        /// Location navigation: (child realm, embedding realm, frame element).
+        /// This includes the insertion-created initial document of a frame
+        /// whose first navigation has not committed a document (in flight, or
+        /// ended by a 204/205 response or a download), which the page-level
+        /// frame registry does not list.
+        pub fn frame_location_navigation_sources(&self) -> Vec<(RealmId, RealmId, NodeId)> {
+            let Some(registry) = self.isolate.get_slot::<FrameLifetimes>() else {
+                return Vec::new();
+            };
+            registry
+                .live
+                .values()
+                .filter(|entry| !entry.closed.get())
+                .filter_map(|entry| {
+                    let child = entry.environment.get().realm;
+                    self.binding_states
+                        .get(&child)
+                        .is_some_and(|state| {
+                            !state.execution_retired() && state.has_location_navigation()
+                        })
+                        .then_some((child, entry.parent_environment.realm, entry.frame))
+                })
+                .collect()
         }
 
         /// Shadow-including native tree order; inert template contents are excluded.
@@ -9853,6 +9887,18 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 .ok_or_else(|| HostError::Execution("active modal owner unavailable".into()))?;
             state.set_modals_allowed(state.modals_allowed() && allowed);
             Ok(())
+        }
+        /// The active Document's (modals, storage access, automatic features)
+        /// gates, for tests of the policy a Document was constructed with.
+        #[cfg(test)]
+        pub(crate) fn active_sandbox_gates(&self) -> Option<(bool, bool, bool)> {
+            self.binding_states.get(&self.active_realm).map(|state| {
+                (
+                    state.modals_allowed(),
+                    state.storage_access_allowed(),
+                    state.automatic_features_allowed(),
+                )
+            })
         }
         /// Trusted action entry point. Call before real native input dispatch;
         /// this deliberately has no author-accessible JavaScript counterpart.
@@ -11859,8 +11905,17 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn process_binding_releases(&mut self) -> Result<usize, HostError> {
             let _stage = crate::native_timing::stage("host.binding_releases");
             let released_connected_roots = {
+                let _stage = crate::native_timing::stage("host.binding_releases.roots");
                 v8::scope!(let handle_scope, &mut self.isolate);
                 let mut released = 0;
+                // The registry root refresh that ends each realm's wrapper
+                // root refresh reads every realm of the agent. Running it
+                // after every realm made one sweep cost realms x realms. It
+                // now follows a realm at once only when that realm released a
+                // root (the order a release had before), and otherwise runs
+                // once, in the last realm's context, when the sweep ends.
+                let mut registry_refresh_owed = None;
+                let mut registry_refreshes = 0_u64;
                 for (realm, state) in &self.binding_states {
                     let context = v8::Local::new(
                         handle_scope,
@@ -11869,14 +11924,32 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                             .expect("binding realm context exists"),
                     );
                     let scope = &mut v8::ContextScope::new(handle_scope, context);
-                    released += state.refresh_connected_wrapper_roots(scope);
+                    let own = state.refresh_own_wrapper_roots(scope);
+                    released += own;
+                    if own > 0 {
+                        oryn_js::v8_bindings::refresh_agent_registry_roots(scope);
+                        registry_refreshes += 1;
+                        registry_refresh_owed = None;
+                    } else {
+                        registry_refresh_owed = Some(context);
+                    }
                 }
+                if let Some(context) = registry_refresh_owed {
+                    let scope = &mut v8::ContextScope::new(handle_scope, context);
+                    oryn_js::v8_bindings::refresh_agent_registry_roots(scope);
+                    registry_refreshes += 1;
+                }
+                crate::native_timing::count(
+                    "host.binding_releases.registry_refreshes",
+                    registry_refreshes,
+                );
                 released
             };
             if released_connected_roots > 0 {
                 crate::native_timing::count("host.binding_releases.collections", 1);
                 self.isolate.low_memory_notification();
             }
+            let _stage = crate::native_timing::stage("host.binding_releases.weak");
             self.binding_states
                 .values()
                 .try_fold(0_usize, |total, state| {
@@ -16479,6 +16552,24 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 }
                 _ => {}
             }
+            // The acknowledgement of the legacy event poll is native state of
+            // the polling document, never the number script passed: a Window
+            // reused for a new document is a new parent recipient.
+            let event_poll = if let ContextServiceRequest::PollEvents {
+                creator: Some(creator),
+                after_event_id,
+                ..
+            } = &mut request
+            {
+                let binding = scope
+                    .get_current_context()
+                    .get_slot::<V8BindingState>()
+                    .ok_or_else(|| "native event poll realm unavailable".to_string())?;
+                *after_event_id = binding.native_compatibility_event_cursor(creator);
+                Some((binding, creator.clone()))
+            } else {
+                None
+            };
             let stream_operation = match &request {
                 ContextServiceRequest::HttpStreamRead { stream_id, .. }
                 | ContextServiceRequest::HttpStreamAbort { stream_id, .. } => Some(*stream_id),
@@ -16496,6 +16587,12 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                     return Err(error.to_string());
                 }
             };
+            if let Some((binding, creator)) = event_poll
+                && let ContextServiceResponse::Events { events } = &response
+                && let Some(last) = events.iter().map(|record| record.event_id).max()
+            {
+                binding.record_native_compatibility_event_delivery(creator, last);
+            }
             if let Some(stream) = stream_operation {
                 let terminal = matches!(&response, ContextServiceResponse::HttpStreamAborted)
                     | matches!(&response,ContextServiceResponse::HttpStreamChunk{stream_id,done:true,..} if *stream_id==stream);

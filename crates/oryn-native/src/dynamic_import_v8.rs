@@ -895,6 +895,8 @@ impl RawV8Host {
         Ok(native_script_report_queue(scope))
     }
     fn publish_native_resource_timings(&mut self) {
+        // Called once per realm step from two places and walks every realm.
+        let _stage = crate::native_timing::stage("host.resource_timings");
         #[cfg(unix)]
         self.publish_external_resource_timings();
         for (realm, context) in self.contexts.clone() {

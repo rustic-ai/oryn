@@ -828,6 +828,37 @@ pub(super) fn listener_target_active(port: &Port) -> bool {
         || (!port.closed
             && ((port.remote.is_some() && !port.peer_closed) || port.peer.upgrade().is_some()))
 }
+/// Whether this document holds an open port whose other end is not one of its
+/// own ports: it was transferred to another document or worker, was received
+/// from one, or is in flight. The embedder asks this before it keeps a
+/// document for history traversal; a kept document is suspended, not retired,
+/// so `retire` does not run and the other side would never see `close`.
+/// A record that cannot be inspected counts as entangled elsewhere.
+pub(super) fn entangled_elsewhere(state: &V8BindingState) -> bool {
+    let Ok(records) = state.platform_objects.try_borrow() else {
+        return true;
+    };
+    records.values().any(|record| {
+        let PlatformObjectRecord::MessagePort(port) = record else {
+            return false;
+        };
+        let Ok(port) = port.try_borrow() else {
+            return true;
+        };
+        if port.closed || port.peer_closed {
+            return false;
+        }
+        match port.peer.upgrade() {
+            // Both ends are still local objects: only a peer owned by this
+            // same document keeps the channel private to it.
+            Some(peer) => peer
+                .try_borrow()
+                .map_or(true, |peer| !std::ptr::eq(peer.owner.as_ptr(), state)),
+            // No local peer: a native endpoint's other end was exported.
+            None => port.remote.is_some(),
+        }
+    })
+}
 pub(super) fn release_collected(state: &V8BindingState, id: u64) {
     let port = {
         let records = state.platform_objects.borrow();
@@ -913,5 +944,45 @@ mod dispatch_regressions {
         );
         assert!(!dispatch_platform_event_capturing(scope, &state, id, "close", None).unwrap());
         assert_eq!(eval(scope, "order.join(',')"), "capture:2,before,stop");
+    }
+    #[test]
+    fn port_with_peer_outside_the_document_is_entangled_elsewhere() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        assert!(!entangled_elsewhere(&state));
+        eval(
+            scope,
+            "globalThis.channel=new MessageChannel();globalThis.p1=channel.port1;globalThis.p2=channel.port2;p1.start();true",
+        );
+        // Both ends belong to this document.
+        assert!(!entangled_elsewhere(&state));
+        let mut ids = Vec::new();
+        for name in ["p1", "p2"] {
+            let key = v8::String::new(scope, name).unwrap();
+            let port = context
+                .global(scope)
+                .get(scope, key.into())
+                .unwrap()
+                .to_object(scope)
+                .unwrap();
+            ids.push(stateful_id(scope, port).unwrap());
+        }
+        // A transfer detaches port2 from this document; the payload keeps the
+        // endpoint alive while it travels.
+        let transferred = endpoint(&state, ids[1]).unwrap().unwrap();
+        detach(&state, ids[1], &transferred);
+        assert!(entangled_elsewhere(&state));
+        // Closing the remaining end disentangles it.
+        close(&state, ids[0]).unwrap();
+        assert!(!entangled_elsewhere(&state));
     }
 }

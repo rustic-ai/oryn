@@ -18,6 +18,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Sum of the mutation cursors of every realm's arena. Cursors only advance,
+/// so two equal stamps mean that no arena of the agent journalled anything in
+/// between (an arena shared by several realms is counted once per realm).
+fn agent_journal_stamp(
+    states: &std::collections::BTreeMap<RealmId, std::rc::Rc<oryn_js::v8_bindings::V8BindingState>>,
+) -> u64 {
+    states.values().fold(0_u64, |stamp, state| {
+        stamp.wrapping_add(state.dom().borrow().mutation_cursor().0)
+    })
+}
+
+/// Whether `fixup_focus_eligibility` for the realm of `document` can do more
+/// than return at once. It closes open temporal pickers of the arena
+/// (`temporal_picker::fixup` reads exactly these top-layer entries) and it
+/// acts on the arena's focused node only when that node belongs to the
+/// realm's own document; otherwise it neither computes layout nor dispatches.
+fn realm_focus_fixup_may_act(
+    dom: &oryn_js::v8_bindings::SharedDom,
+    document: oryn_dom::NodeId,
+) -> bool {
+    let dom = dom.borrow();
+    dom.top_layer()
+        .any(|entry| entry.kind == oryn_dom::TopLayerKind::TemporalPicker)
+        || dom
+            .focused()
+            .is_some_and(|node| dom.node_document(node).ok().flatten() == Some(document))
+}
+
 // A binding instance and every mutable document epoch accompany its DOM cursor.
 // A cursor alone cannot distinguish replacement or a child realm created mid-pass.
 type BindingCheckpointIdentity = oryn_js::v8_bindings::ExecutableCheckpointIdentity;
@@ -225,6 +253,20 @@ impl RawV8Host {
             // calls this once per realm: count both to size the product.
             crate::native_timing::count("host.observers.sweeps", 1);
             crate::native_timing::count("host.observers.sweep_realms", realms.len() as u64);
+            // The observer checkpoint (`queue_mutation_observer_microtask` and
+            // the microtask checkpoint after it) is agent-wide: it reads every
+            // realm, whichever context is entered. Only three steps of a visit
+            // belong to the visited realm: the realm-local lifecycle work
+            // inside that checkpoint, the focus fix-up (with the picker
+            // fix-up it starts with) and `selectionchange`. Once a complete
+            // visit has run and left the agent settled (see where `settled`
+            // is assigned), the next realm's two agent checkpoints have
+            // nothing to do unless one of its own steps does something. Such
+            // a realm runs only those steps; a realm whose focus fix-up could
+            // act, or whose lifecycle work or `selectionchange` does act, is
+            // visited completely. The first visit of every sweep is complete.
+            let mut settled = false;
+            let mut idle_realms = 0_u64;
             for realm in realms {
                 let Some(state) = self.binding_states.get(&realm).cloned() else {
                     continue;
@@ -232,26 +274,51 @@ impl RawV8Host {
                 let Some(context) = self.contexts.get(&realm).cloned() else {
                     continue;
                 };
+                let realm_dom = state.dom();
+                let realm_cursor = realm_dom.borrow().mutation_cursor();
+                let mut complete =
+                    !settled || realm_focus_fixup_may_act(&realm_dom, state.document_root());
+                if !complete {
+                    // The realm-local part of the lifecycle checkpoint that
+                    // the skipped agent checkpoint would have run here. An
+                    // error, pending editing recovery or a journal entry is
+                    // left to the complete visit, which repeats this work
+                    // inside its checkpoint and reports as before.
+                    complete = !matches!(
+                        oryn_js::v8_bindings::checkpoint_realm_lifecycle(&state),
+                        Ok(false)
+                    ) || realm_dom.borrow().mutation_cursor() != realm_cursor;
+                }
+                let journal_before = complete.then(|| agent_journal_stamp(&self.binding_states));
+                let delivered_before = delivered;
                 v8::scope!(let handle_scope, &mut self.isolate);
                 let context = v8::Local::new(handle_scope, &context);
                 let scope = &mut v8::ContextScope::new(handle_scope, context);
-                delivered += deliver_mutation_observers(scope, &state, &mutations)
-                    .map_err(|error| crate::host::host_execution_error(&error))?;
-                if _execution_deadline.expired() || scope.is_execution_terminating() {
-                    scope.cancel_terminate_execution();
-                    reset_mutation_observer_microtask_after_termination(scope);
-                    return Err(HostError::LimitExceeded {
-                        resource: "wall time".into(),
-                    });
+                if complete {
+                    delivered += deliver_mutation_observers(scope, &state, &mutations)
+                        .map_err(|error| crate::host::host_execution_error(&error))?;
+                    if _execution_deadline.expired() || scope.is_execution_terminating() {
+                        scope.cancel_terminate_execution();
+                        reset_mutation_observer_microtask_after_termination(scope);
+                        return Err(HostError::LimitExceeded {
+                            resource: "wall time".into(),
+                        });
+                    }
                 }
-                delivered += usize::from(
-                    fixup_focus_eligibility(scope, &state)
-                        .map_err(|error| crate::host::host_execution_error(&error))?,
-                );
-                delivered += usize::from(
-                    deliver_selection_change(scope, &state)
-                        .map_err(|error| crate::host::host_execution_error(&error))?,
-                );
+                let focus_fixed = fixup_focus_eligibility(scope, &state)
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
+                delivered += usize::from(focus_fixed);
+                let selection_changed = deliver_selection_change(scope, &state)
+                    .map_err(|error| crate::host::host_execution_error(&error))?;
+                delivered += usize::from(selection_changed);
+                if !complete
+                    && !focus_fixed
+                    && !selection_changed
+                    && realm_dom.borrow().mutation_cursor() == realm_cursor
+                {
+                    idle_realms += 1;
+                    continue;
+                }
                 queue_mutation_observer_microtask(scope);
                 scope.perform_microtask_checkpoint();
                 if _execution_deadline.expired() || scope.is_execution_terminating() {
@@ -261,7 +328,18 @@ impl RawV8Host {
                         resource: "wall time".into(),
                     });
                 }
+                // Settled only after a complete visit in which nothing was
+                // delivered, no journal of the agent moved, and the agent
+                // holds no queued observer, slot, reaction or publication
+                // work. Anything else keeps the next visit complete.
+                settled = !focus_fixed
+                    && !selection_changed
+                    && delivered == delivered_before
+                    && journal_before
+                        .is_some_and(|before| before == agent_journal_stamp(&self.binding_states))
+                    && oryn_js::v8_bindings::observer_checkpoint_settled(scope);
             }
+            crate::native_timing::count("host.observers.sweep_idle_realms", idle_realms);
             dom.borrow_mut()
                 .release_mutation_roots(&mutations)
                 .map_err(|error| crate::host::host_execution_error(&error))?;
@@ -1450,9 +1528,16 @@ impl RawV8Host {
                 .and_then(|poll| poll.to_local(scope))
                 .ok_or_else(|| HostError::Execution("runtime poll custody missing".into()))?
         };
-        queue_mutation_observer_microtask(scope);
+        {
+            let _stage = crate::native_timing::stage("host.runtime_context.observers");
+            queue_mutation_observer_microtask(scope);
+        }
         let receiver = context.global(scope).into();
-        if poll.call(scope, receiver, &[]).is_none() {
+        let polled = {
+            let _stage = crate::native_timing::stage("host.runtime_context.poll");
+            poll.call(scope, receiver, &[]).is_some()
+        };
+        if !polled {
             if deadline.expired() || scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 reset_mutation_observer_microtask_after_termination(scope);
@@ -1467,8 +1552,11 @@ impl RawV8Host {
                 .unwrap_or_else(|| "runtime context poll failed".into());
             return Err(HostError::Execution(detail));
         }
-        queue_mutation_observer_microtask(scope);
-        scope.perform_microtask_checkpoint();
+        {
+            let _stage = crate::native_timing::stage("host.runtime_context.observers");
+            queue_mutation_observer_microtask(scope);
+            scope.perform_microtask_checkpoint();
+        }
         if deadline.expired() || scope.is_execution_terminating() {
             scope.cancel_terminate_execution();
             reset_mutation_observer_microtask_after_termination(scope);
@@ -1817,5 +1905,107 @@ mod tests {
             after[0].1.document_stream_epoch
         );
         assert_ne!(before, after);
+    }
+
+    // The three tests below pin the order in which one observer sweep visits
+    // the realms of an agent: ascending realm (top document, then the frames
+    // in creation order), and within a realm focus fix-up, `selectionchange`,
+    // then an observer checkpoint before the next realm is visited.
+    fn observer_sweep_page() -> crate::executable::RustExecutableDocument {
+        let mut page = crate::executable::RustExecutableDocument::load(
+            "<body><iframe id=a></iframe><iframe id=b></iframe><iframe id=c></iframe></body>",
+        )
+        .unwrap();
+        page.execute(
+            r#"
+            globalThis.log=[];
+            for(const name of ['a','b','c']){
+                const w=document.getElementById(name).contentWindow;
+                w.log=log;w.frameName=name;
+                w.eval(`
+                    document.addEventListener('selectionchange',()=>{
+                        if(!globalThis.logSelection)return;
+                        log.push('sel:'+frameName);if(globalThis.onSelect)onSelect()});
+                    globalThis.select=()=>getSelection().collapse(document.body,0);
+                    globalThis.control=document.body.appendChild(document.createElement('input'));
+                    control.addEventListener('blur',()=>{
+                        log.push('blur:'+frameName);if(globalThis.onBlur)onBlur()});
+                    new MutationObserver(()=>log.push('mo:'+frameName))
+                        .observe(document.body,{childList:true});
+                `);
+            }
+            "#,
+        )
+        .unwrap();
+        // Fixture preconditions: the three frame realms ran their setup.
+        assert_eq!(
+            page.evaluate(
+                "['a','b','c'].map(name=>typeof document.getElementById(name).contentWindow.select).join()"
+            )
+            .unwrap(),
+            "function,function,function"
+        );
+        page
+    }
+
+    #[test]
+    fn observer_sweep_delivers_selection_changes_in_realm_order_with_observers_between() {
+        let mut page = observer_sweep_page();
+        // Selection changes are requested in the order c, a; a's listener
+        // mutates b's observed body from inside the sweep.
+        page.execute(
+            r#"(()=>{
+                const [a,b,c]=['a','b','c'].map(name=>document.getElementById(name).contentWindow);
+                a.logSelection=c.logSelection=true;
+                a.onSelect=()=>{b.document.body.appendChild(b.document.createElement('p'))};
+                log.length=0;c.select();a.select();
+            })()"#,
+        )
+        .unwrap();
+        assert_eq!(page.evaluate("log.join(' ')").unwrap(), "sel:a mo:b sel:c");
+    }
+
+    #[test]
+    fn observer_sweep_fixes_focus_in_a_later_realm_between_selection_changes() {
+        let mut page = observer_sweep_page();
+        page.execute(
+            "(()=>{const b=document.getElementById('b').contentWindow;b.control.focus();globalThis.armed=b.document.activeElement===b.control})()",
+        )
+        .unwrap();
+        // Fixture precondition: a control in a frame document can hold focus.
+        assert_eq!(page.evaluate("String(armed)").unwrap(), "true");
+        page.execute(
+            r#"(()=>{
+                const [a,b,c]=['a','b','c'].map(name=>document.getElementById(name).contentWindow);
+                a.logSelection=c.logSelection=true;
+                log.length=0;b.control.setAttribute('inert','');c.select();a.select();
+            })()"#,
+        )
+        .unwrap();
+        assert_eq!(
+            page.evaluate("log.join(' ')").unwrap(),
+            "sel:a blur:b sel:c"
+        );
+    }
+
+    #[test]
+    fn observer_sweep_delivers_observers_queued_by_a_focus_fixup_before_the_next_realm() {
+        let mut page = observer_sweep_page();
+        page.execute(
+            "(()=>{const a=document.getElementById('a').contentWindow;a.control.focus();globalThis.armed=a.document.activeElement===a.control})()",
+        )
+        .unwrap();
+        // Fixture precondition: a control in a frame document can hold focus.
+        assert_eq!(page.evaluate("String(armed)").unwrap(), "true");
+        page.execute(
+            r#"(()=>{
+                const [a,b,c]=['a','b','c'].map(name=>document.getElementById(name).contentWindow);
+                b.logSelection=true;
+                a.onBlur=()=>{c.document.body.appendChild(c.document.createElement('p'))};
+                log.length=0;b.select();a.control.setAttribute('inert','');
+            })()"#,
+        )
+        .unwrap();
+        assert_eq!(page.evaluate("log.join(' ')").unwrap(), "blur:a mo:c sel:b");
     }
 }

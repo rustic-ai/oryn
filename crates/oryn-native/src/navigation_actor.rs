@@ -2212,6 +2212,28 @@ impl PageState {
             }
             std::task::Poll::Ready(result) => result,
         };
+        // One record per finished root navigation transaction. A script
+        // navigation or traversal has no reply channel, so its failure after
+        // admission is otherwise silent.
+        crate::native_timing::point(
+            "navigation_transaction_settled",
+            serde_json::json!({
+                "page_id": self.page_id.0,
+                "history": match transaction.history {
+                    HistoryUpdate::Push => "push",
+                    HistoryUpdate::Replace => "replace",
+                    HistoryUpdate::Reload => "reload",
+                    HistoryUpdate::Preserve(_) => "traverse",
+                },
+                "script_source": transaction.script_source,
+                "ok": result.is_ok(),
+                "error": result
+                    .as_ref()
+                    .err()
+                    .map(|error| error.to_string().chars().take(120).collect::<String>()),
+                "completion_inferred": false
+            }),
+        );
         #[cfg(unix)]
         if result.is_err() {
             self.retain_prerender_recovery(&mut transaction);
@@ -2465,11 +2487,19 @@ impl PageState {
         history: HistoryUpdate,
     ) -> Result<NavigationProgress, RuntimeError> {
         let observer = request.execution_observer.clone();
+        let (script_authority, traversal, reload) = (
+            request.script_authority.is_some(),
+            request.navigation_destination.is_some(),
+            request.reload,
+        );
         let result = self.begin_script_navigation_inner(request, history);
         crate::native_timing::point(
             "script_navigation_actor_admission",
             serde_json::json!({
                 "page_id": self.page_id.0,
+                "script_authority": script_authority,
+                "traversal": traversal,
+                "reload": reload,
                 "accepted": result.is_ok(),
                 "canceled": matches!(&result, Err(RuntimeError::NavigationCancelled)),
                 "completion_inferred": false

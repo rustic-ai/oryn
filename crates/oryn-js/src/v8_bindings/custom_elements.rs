@@ -2291,6 +2291,19 @@ fn backup_callback(
         throw_binding_error(scope, &error);
     }
 }
+/// Whether a reaction checkpoint (`defer_checkpoint`) would find nothing to
+/// collect, queue or retry for any live realm of the agent.
+pub(super) fn reactions_settled(scope: &mut v8::PinScope) -> bool {
+    let agent = reaction_agent(scope);
+    !agent.backup_queued.get()
+        && !agent.collecting.get()
+        && agent.stack.borrow().is_empty()
+        && agent.backup.borrow().is_empty()
+        && agent.retry.borrow().is_empty()
+        && reaction_states(scope)
+            .iter()
+            .all(|state| !state.custom_elements.has_pending(state))
+}
 pub(super) fn defer_checkpoint(scope: &mut v8::PinScope) {
     if scope.is_execution_terminating() {
         return;

@@ -320,6 +320,9 @@ impl PageState {
         if self.terminal_close_requested() {
             return Ok(());
         }
+        // Reply, history and navigation polling up to the task drain; the
+        // history publication keeps its own nested stage.
+        let navigation_timing = crate::native_timing::stage("page.task_poll.navigation");
         for pending in std::mem::take(&mut self.pending_execution_replies) {
             if self.terminal_close_requested() {
                 self.pending_execution_replies.push(pending);
@@ -370,6 +373,7 @@ impl PageState {
         {
             return Err(self.stop_failed_navigation_load(RuntimeError::NavigationStopped(reason)));
         }
+        drop(navigation_timing);
         if self.frame_scope.is_some() {
             {
                 let _timing = crate::native_timing::stage("page.task_drain");
@@ -511,6 +515,9 @@ impl PageState {
         if self.terminal_close_requested() {
             return Ok(());
         }
+        // Rendering decision, snapshot record and presentation; the layout
+        // refresh keeps its own nested stage.
+        let _present_timing = crate::native_timing::stage("page.task_poll.present");
         let after = self.semantic_graph.semantic_revision();
         if before != after
             || self.executable.as_ref().is_some_and(|executable| {

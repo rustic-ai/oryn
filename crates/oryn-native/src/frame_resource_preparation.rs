@@ -17,6 +17,8 @@ type FramePreparationAuthority = Option<(
     Option<u64>,
     Vec<Option<String>>,
     std::sync::Arc<()>,
+    // Parent load cancellation epoch at the start of the frame load.
+    Option<u64>,
 )>;
 
 use super::*;
@@ -73,11 +75,10 @@ impl FrameResourceCompletion<()> {
 }
 impl FrameResourceCompletion {
     pub(super) fn current(&self, host: &RawV8Host, parent: RealmId, frame: NodeId) -> bool {
-        self.authority
-            .as_ref()
-            .is_some_and(|(identity, connection, attributes, navigation)| {
+        self.authority.as_ref().is_some_and(
+            |(identity, connection, attributes, navigation, stop_epoch)| {
                 host.automation_realm_identity(parent) == Some(*identity)
-                    && !host.realm_document_load_stopped(parent)
+                    && host.document_load_cancellation_epoch(parent) == *stop_epoch
                     && host.automation_frame_live(parent, frame)
                     && host.automation_frame_generation(parent, frame) == *connection
                     && host.automation_dom(parent).is_some_and(|dom| {
@@ -86,7 +87,8 @@ impl FrameResourceCompletion {
                                 .borrow()
                                 .frame_navigation_identity_is_current(frame, navigation)
                     })
-            })
+            },
+        )
     }
 }
 pub(super) struct FrameResourcePreparation {
@@ -97,6 +99,10 @@ pub(super) struct FrameResourcePreparation {
     _resource_cancel: Option<standalone_stylesheet::Cancel>,
     pub(super) navigation_context: Option<FrameNavigationContext>,
     identity: (NodeId, u64, u64, bool),
+    // The parent document's load cancellation epoch when this load started.
+    // Window.stop() in the parent advances it and thereby cancels the loads in
+    // flight at that moment; a load started afterwards records the new epoch.
+    stop_epoch: Option<u64>,
     connection: Option<u64>,
     attributes: Vec<Option<String>>,
     navigation: std::sync::Arc<()>,
@@ -169,7 +175,7 @@ impl FrameResourcePreparation {
     }
     fn live(&self, host: &RawV8Host, parent: RealmId, frame: NodeId) -> bool {
         host.automation_realm_identity(parent) == Some(self.identity)
-            && !host.realm_document_load_stopped(parent)
+            && host.document_load_cancellation_epoch(parent) == self.stop_epoch
             && host.automation_frame_live(parent, frame)
             && host.automation_frame_generation(parent, frame) == self.connection
             && host.automation_dom(parent).is_some_and(|dom| {
@@ -258,6 +264,10 @@ impl RustExecutableDocument {
                         owner.identity.stream_epoch,
                         true,
                     ),
+                    stop_epoch: self
+                        .agent
+                        .host
+                        .document_load_cancellation_epoch(owner.identity.realm),
                     connection: owner.connection,
                     attributes: owner.attributes.clone(),
                     navigation: owner.navigation.clone(),
@@ -281,6 +291,14 @@ impl RustExecutableDocument {
             );
         }
         Ok(())
+    }
+    /// Keep only the frame loads of `parent` which are still current: started
+    /// after its last Window.stop() and not superseded. Dropping a
+    /// preparation cancels its IO.
+    pub(super) fn retain_current_frame_resources(&mut self, parent: RealmId) {
+        let host = &self.agent.host;
+        self.frame_resource_preparations
+            .retain(|&(owner, frame), pending| owner == parent && pending.live(host, owner, frame));
     }
     pub(super) fn frame_resource_pending(&self, parent: RealmId, frame: NodeId) -> bool {
         self.frame_resource_preparations
@@ -365,6 +383,7 @@ impl RustExecutableDocument {
                     pending.connection,
                     std::mem::take(&mut pending.attributes),
                     pending.navigation.clone(),
+                    pending.stop_epoch,
                 ));
                 completed.push((parent, frame, Some(response)));
                 stale.push((parent, frame));
@@ -526,6 +545,7 @@ impl RustExecutableDocument {
                 _cancel: Some(cancel),
                 navigation_context: None,
                 identity,
+                stop_epoch: self.agent.host.document_load_cancellation_epoch(parent),
                 connection: self.agent.host.automation_frame_generation(parent, frame),
                 attributes,
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
@@ -718,6 +738,7 @@ impl RustExecutableDocument {
                 _cancel: None,
                 navigation_context: None,
                 identity,
+                stop_epoch: self.agent.host.document_load_cancellation_epoch(parent),
                 connection: self.agent.host.automation_frame_generation(parent, frame),
                 attributes,
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
@@ -1084,6 +1105,7 @@ mod tests {
                 _cancel: None,
                 navigation_context: None,
                 identity: page.agent.host.automation_realm_identity(parent).unwrap(),
+                stop_epoch: page.agent.host.document_load_cancellation_epoch(parent),
                 connection: page.agent.host.automation_frame_generation(parent, frame),
                 attributes: FrameResourcePreparation::attributes(&dom, frame),
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
@@ -1627,6 +1649,47 @@ mod tests {
         assert!(page.frame_resource_preparations.is_empty());
         assert_eq!(budget.load(std::sync::atomic::Ordering::Acquire), baseline);
     }
+    // Window.stop() in the embedding document cancels the frame load in flight
+    // at that moment. Its stop flag stays set for the rest of the document's
+    // life, so currentness compares the cancellation epoch recorded when a
+    // load starts: a frame load started after the stop proceeds.
+    #[test]
+    fn parent_stop_cancels_frame_load_in_flight_but_not_one_started_afterwards() {
+        let (mut page, parent, frame) = fixture();
+        let stopped = pending(&mut page, parent, frame);
+        assert!(page.frame_resources_pending(Some(parent)));
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent.host.execute("stop()").unwrap();
+        assert!(page.agent.host.realm_document_load_stopped(parent));
+        assert!(!page.frame_resources_pending(Some(parent)));
+        assert!(page.take_ready_frame_resources().is_empty());
+        assert!(page.frame_resource_preparations.is_empty());
+        assert!(stopped.send(failed_completion()).is_err());
+
+        let later = pending(&mut page, parent, frame);
+        assert!(page.agent.host.realm_document_load_stopped(parent));
+        assert!(page.frame_resources_pending(Some(parent)));
+        later.send(failed_completion()).unwrap();
+        let completed = page.take_ready_frame_resources();
+        assert_eq!(completed.len(), 1);
+        assert!(
+            completed[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .current(&page.agent.host, parent, frame)
+        );
+        // A second stop cancels that completion before it is committed.
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent.host.execute("stop()").unwrap();
+        assert!(
+            !completed[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .current(&page.agent.host, parent, frame)
+        );
+    }
     #[test]
     fn pending_frame_resource_gates_parent_load_and_stop_cancels_local_publication() {
         let (mut page, parent, frame) = fixture();
@@ -2149,5 +2212,61 @@ mod tests {
                 vec![oryn_js::navigation::NavigationExecutionOutcome::Completed]
             );
         }
+    }
+
+    // HTML: a 204/205 response ends that navigation and leaves the navigable
+    // on its current document. For a frame's first navigation that is the
+    // insertion-created initial document, which frame_realms does not list. A
+    // Location navigation started from it must still be taken, as a
+    // replacement of the initial entry.
+    #[test]
+    fn location_navigation_from_initial_frame_document_after_no_commit_response_is_taken() {
+        let mut page = RustExecutableDocument::load("<body></body>").unwrap();
+        let parent = page.top_realm;
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent.host.execute("globalThis.f=document.createElement('iframe');f.id='f';f.src='https://example.test/no-content';document.body.append(f);globalThis.w=f.contentWindow").unwrap();
+        let frame = page.node_by_id("f").unwrap();
+        page.agent
+            .host
+            .acknowledge_parser_frame_navigation(frame)
+            .unwrap();
+        let sender = pending(&mut page, parent, frame);
+        sender
+            .send(FrameResourceCompletion {
+                _metadata: Vec::new(),
+                timing: None,
+                ancestor_capture: None,
+                broker: None,
+                standalone_policy: None,
+                #[cfg(unix)]
+                body: None,
+                navigation_context: None,
+                response: Ok(FrameResourceResponse::PageResourceNoCommit {
+                    reason: "HTTP 204".into(),
+                }),
+                _bytes: None,
+                authority: None,
+            })
+            .unwrap();
+        page.drain_dynamic_frames().unwrap();
+        assert!(page.frame_resource_preparations.is_empty());
+        assert!(!page.frame_realms.values().any(|owner| owner.frame == frame));
+
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent
+            .host
+            .execute("w.location.href='https://example.test/next'")
+            .unwrap();
+        page.agent.host.adopt_created_realms();
+        page.drain_frame_location_navigations().unwrap();
+        assert!(page.pending_frame_navigations[&(parent, frame)].replace);
+        page.agent.host.activate_realm(parent).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string("f.getAttribute('src')")
+                .unwrap(),
+            "https://example.test/next"
+        );
     }
 }

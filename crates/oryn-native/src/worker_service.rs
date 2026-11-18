@@ -7170,7 +7170,9 @@ impl BrowserContext {
         )
     }
     /// Every step of the navigation check except browsing-context-group
-    /// relatedness. The only caller is the creator's one-shot first navigation
+    /// relatedness, with one difference: a creator whose sandbox has
+    /// `allow-popups` passes the unrelated-top-level step for the auxiliary's
+    /// root. The only caller is the creator's one-shot first navigation
     /// of a noopener auxiliary (`initial_navigation_grant_checks`), after the
     /// parent-owned grant on the target's page record has matched. Name
     /// lookup, close, focus, messaging and the `Check*TargetNavigation`
@@ -7297,7 +7299,17 @@ impl BrowserContext {
                         record.sandbox_navigator.as_ref()
                             == Some(&(source_page, source_target.clone()))
                     });
-            permitted || policy.sandbox().is_none()
+            // Granted first navigation only (`require_related_group` is false
+            // solely for `native_target_navigation_allowed_by_initial_grant`):
+            // a creator sandboxed with `allow-popups` navigates the root of the
+            // noopener auxiliary it was allowed to create (whatwg/html #12297).
+            // No permitted-navigator record is written for that page.
+            permitted
+                || policy.sandbox().is_none_or(|flags| {
+                    !require_related_group
+                        && flags.allow_popups
+                        && matches!(target_target, WindowTarget::Root)
+                })
         };
         self.window_worker_creator(source_page, source_target, *sg, *se)?;
         self.window_worker_creator(target_page, target_target, *tg, *te)?;
@@ -8034,9 +8046,12 @@ mod native_navigation_permission_tests {
         );
     }
 
-    #[test]
-    fn initial_navigation_grant_keeps_the_sandbox_refusal() {
-        let context = Browser::new().new_context();
+    /// A page with a registered root Document and one sandboxed child frame;
+    /// returns the page, the frame's Window and its document provenance.
+    fn sandboxed_creator(
+        context: &BrowserContext,
+        sandbox: &str,
+    ) -> (PageId, Creator, oryn_dom::DocumentProvenance) {
         let page = context.new_page().page_id();
         context
             .install_document_security(page, "https://top.test/".into(), &[])
@@ -8055,34 +8070,164 @@ mod native_navigation_permission_tests {
             document_generation: 1,
             stream_epoch: 0,
         };
-        let sandboxed = frame(
+        let sandboxed = frame(context, page, "a", &root, sandbox);
+        let source = context
+            .capture_document_source(page, sandboxed.clone(), "https://child.test/", "origin")
+            .unwrap();
+        (page, sandboxed, source)
+    }
+    fn close_allowed(
+        context: &BrowserContext,
+        page: PageId,
+        creator: &Creator,
+        popup: PageId,
+        target: &Creator,
+    ) -> bool {
+        // Refused or rejected both count as "not allowed".
+        context
+            .script_close_sandbox_allowed(page, creator, popup, target)
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn initial_navigation_grant_admits_a_sandboxed_creator_with_allow_popups_once() {
+        let context = Browser::new().new_context();
+        let (page, sandboxed, source) = sandboxed_creator(
             &context,
-            page,
-            "a",
-            &root,
             "sandbox allow-scripts allow-same-origin allow-forms allow-popups",
         );
-        let source = context
-            .capture_document_source(page, sandboxed, "https://child.test/", "origin")
-            .unwrap();
         let popup = context
             .new_named_popup_from_document(page, &source, true, String::new())
             .unwrap();
         let popup = popup.page_id();
         let target = context.native_initial_document_creator(popup).unwrap();
         let url = "https://child.test/popup";
+        let issue = |url: &str| {
+            context.issue_document_script_navigation_authority(
+                popup,
+                &source,
+                target.clone(),
+                url,
+                None,
+            )
+        };
+        let navigator_recorded = || {
+            context
+                .inner
+                .group
+                .pages
+                .lock()
+                .unwrap()
+                .get(&popup)
+                .unwrap()
+                .sandbox_navigator
+                .is_some()
+        };
+        assert!(
+            context
+                .inner
+                .document_security
+                .lock()
+                .unwrap()
+                .get(&popup)
+                .unwrap()
+                .sandbox()
+                .is_some(),
+            "without allow-popups-to-escape-sandbox the auxiliary inherits the sandbox"
+        );
+        assert!(issue(url).is_err(), "no grant, no navigation");
         context.mint_initial_navigation_grant(page, &source, popup, Some(url));
+        assert!(
+            !context
+                .native_target_navigation_allowed(page, &sandboxed, popup, &target)
+                .unwrap(),
+            "the ungranted check is unchanged"
+        );
+        assert!(!close_allowed(&context, page, &sandboxed, popup, &target));
+        assert!(
+            issue("https://child.test/other").is_err(),
+            "a different URL is refused"
+        );
         assert!(context.initial_navigation_grant_pending(popup));
+        issue(url).unwrap();
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(issue(url).is_err(), "the grant is single use");
+        assert!(
+            !navigator_recorded(),
+            "no permitted sandboxed navigator is recorded for a noopener auxiliary"
+        );
+        assert!(
+            !close_allowed(&context, page, &sandboxed, popup, &target),
+            "the creator still cannot close the auxiliary"
+        );
+        assert!(
+            !context
+                .inner
+                .group
+                .browsing_groups
+                .lock()
+                .unwrap()
+                .related(page, popup, None)
+        );
+        // After the auxiliary's first commit a fresh request is refused.
+        let popup = context
+            .new_named_popup_from_document(page, &source, true, String::new())
+            .unwrap();
+        let popup = popup.page_id();
+        let target = context.native_initial_document_creator(popup).unwrap();
+        context.mint_initial_navigation_grant(page, &source, popup, Some(url));
+        context
+            .install_document_security(popup, "https://elsewhere.test/".into(), &[])
+            .unwrap();
+        assert!(
+            context
+                .issue_document_script_navigation_authority(popup, &source, target, url, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn initial_navigation_grant_keeps_the_refusal_without_allow_popups() {
+        let context = Browser::new().new_context();
+        let (page, sandboxed, source) = sandboxed_creator(
+            &context,
+            "sandbox allow-scripts allow-same-origin allow-forms",
+        );
+        assert!(
+            context
+                .new_named_popup_from_document(page, &source, true, String::new())
+                .is_err(),
+            "such a creator cannot create the auxiliary, so no grant is ever minted for it"
+        );
+        // Even next to an auxiliary that another Document of its page created,
+        // the granted check itself refuses a sandbox without allow-popups.
+        let root = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let top = context
+            .capture_document_source(page, root, "https://top.test/", "origin")
+            .unwrap();
+        let popup = context
+            .new_named_popup_from_document(page, &top, true, String::new())
+            .unwrap();
+        let popup = popup.page_id();
+        let target = context.native_initial_document_creator(popup).unwrap();
+        assert!(
+            !context
+                .native_target_navigation_allowed_by_initial_grant(page, &sandboxed, popup, &target)
+                .unwrap()
+        );
+        let url = "https://child.test/popup";
+        context.mint_initial_navigation_grant(page, &top, popup, Some(url));
         assert!(
             context
                 .issue_document_script_navigation_authority(popup, &source, target, url, None)
                 .is_err(),
-            "a noopener auxiliary has no permitted sandboxed navigator"
+            "another Document's grant does not admit the sandboxed frame"
         );
-        assert!(
-            !context.initial_navigation_grant_pending(popup),
-            "the matching request spent the grant although it was refused"
-        );
+        assert!(context.initial_navigation_grant_pending(popup));
     }
 }
 

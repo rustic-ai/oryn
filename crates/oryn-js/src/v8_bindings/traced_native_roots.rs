@@ -714,6 +714,15 @@ mod tests {
     }
     #[test]
     fn cross_realm_range_rebinding_traces_destination_until_the_range_is_released() {
+        cross_realm_range_rebinding_traces_destination(false);
+    }
+    /// The all-realm release sweep refreshes each realm's own roots and then
+    /// republishes the agent's registry roots once, after the last realm.
+    #[test]
+    fn cross_realm_range_rebinding_survives_one_agent_refresh_after_all_realms() {
+        cross_realm_range_rebinding_traces_destination(true);
+    }
+    fn cross_realm_range_rebinding_traces_destination(one_agent_refresh: bool) {
         super::super::tests::initialize_v8();
         let mut isolate = v8::Isolate::new(Default::default());
         let (first, second, a, b, range) = {
@@ -765,9 +774,18 @@ mod tests {
                     .unwrap()
             );
             b.retire_execution();
-            b.refresh_connected_wrapper_roots(scope);
+            if one_agent_refresh {
+                b.refresh_own_wrapper_roots(scope);
+            } else {
+                b.refresh_connected_wrapper_roots(scope);
+            }
             a.retire_execution();
-            a.refresh_connected_wrapper_roots(scope);
+            if one_agent_refresh {
+                a.refresh_own_wrapper_roots(scope);
+                super::super::refresh_agent_registry_roots(scope);
+            } else {
+                a.refresh_connected_wrapper_roots(scope);
+            }
             (
                 v8::Weak::new(scope, first),
                 v8::Weak::new(scope, second),

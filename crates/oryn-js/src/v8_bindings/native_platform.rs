@@ -92,6 +92,9 @@ pub(super) struct State {
     window_position: Option<(i32, i32)>,
     pub(super) csp_cursor: u64,
     storage_cursor: u64,
+    // Receipt of the legacy `poll_events` shim, bound to the Creator that the
+    // parent delivered it to. Script never supplies this acknowledgement.
+    compatibility_cursor: Option<(crate::worker_wire::Creator, u64)>,
     pub(super) publications: std::collections::VecDeque<publication::Notification>,
     pub(super) publishing: bool,
     publication_bytes: usize,
@@ -176,8 +179,32 @@ pub(super) fn reset_event_cursors(state: &V8BindingState) {
     let mut platform = state.native_platform.borrow_mut();
     platform.csp_cursor = 0;
     platform.storage_cursor = 0;
+    platform.compatibility_cursor = None;
     // The replacement document's first parent synchronization is never paced.
     platform.idle_poll_at = None;
+}
+/// Acknowledgement for the legacy `poll_events` shim: the last event the
+/// parent delivered to exactly this Creator, or zero for any other Creator.
+pub(super) fn compatibility_event_cursor(
+    state: &V8BindingState,
+    creator: &crate::worker_wire::Creator,
+) -> u64 {
+    match &state.native_platform.borrow().compatibility_cursor {
+        Some((owner, id)) if owner == creator => *id,
+        _ => 0,
+    }
+}
+pub(super) fn record_compatibility_event_delivery(
+    state: &V8BindingState,
+    creator: crate::worker_wire::Creator,
+    id: u64,
+) {
+    let mut platform = state.native_platform.borrow_mut();
+    let id = match &platform.compatibility_cursor {
+        Some((owner, previous)) if *owner == creator => id.max(*previous),
+        _ => id,
+    };
+    platform.compatibility_cursor = Some((creator, id));
 }
 pub(super) fn initialize_prerender_hidden(state: &V8BindingState) {
     state.native_platform.borrow_mut().hidden = true;
@@ -2625,6 +2652,20 @@ mod tests {
             platform.csp_cursor = 7;
             platform.storage_cursor = 9;
         }
+        let creator = |generation| crate::worker_wire::Creator::Window {
+            target: crate::message_wire::WindowTarget::Root,
+            document_generation: generation,
+            stream_epoch: 0,
+        };
+        assert_eq!(compatibility_event_cursor(&state, &creator(1)), 0);
+        record_compatibility_event_delivery(&state, creator(1), 5);
+        record_compatibility_event_delivery(&state, creator(1), 3);
+        assert_eq!(compatibility_event_cursor(&state, &creator(1)), 5);
+        // Another Creator has no receipt, and its first delivery replaces the old one.
+        assert_eq!(compatibility_event_cursor(&state, &creator(2)), 0);
+        record_compatibility_event_delivery(&state, creator(2), 2);
+        assert_eq!(compatibility_event_cursor(&state, &creator(1)), 0);
+        assert_eq!(compatibility_event_cursor(&state, &creator(2)), 2);
         let replacement = state.dom.borrow_mut().create(NodeKind::Document);
         state
             .dom
@@ -2640,6 +2681,7 @@ mod tests {
         // must present no acknowledgement from the previous Creator.
         assert_eq!(state.native_platform.borrow().csp_cursor, 0);
         assert_eq!(state.native_platform.borrow().storage_cursor, 0);
+        assert_eq!(compatibility_event_cursor(&state, &creator(2)), 0);
     }
     struct TestBackend(Mutex<(PermissionState, bool, u64)>);
     impl Backend for TestBackend {

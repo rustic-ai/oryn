@@ -1878,6 +1878,12 @@ pub enum ContextServiceResponse {
     PageClosed,
     PageCommitted,
     DocumentSecurityInstalled,
+    /// Acknowledges a root Document commit built from a response
+    /// (`CommitNavigationResponsePolicy`, `CommitPreparedLoadHtml`,
+    /// `InstallDocumentSecurity`) with the policy the parent installed.
+    DocumentPolicyCommitted {
+        policy: crate::csp::CspPolicySet,
+    },
     NavigationResponsePolicyDiscarded,
     CspViolationsAccepted,
     DocumentCookie {
@@ -7922,14 +7928,14 @@ impl ParentContextService {
                         "worker cannot commit another page's HTML".into(),
                     ));
                 }
-                self.context_owner()?.commit_prepared_load_html(
+                let policy = self.context_owner()?.commit_prepared_load_html_document(
                     page_id,
                     &token,
                     &document_url,
                     &headers,
                     &body_sha256,
                 )?;
-                Ok(ContextServiceResponse::DocumentSecurityInstalled)
+                Ok(ContextServiceResponse::DocumentPolicyCommitted { policy })
             }
             ContextServiceRequest::CommitNavigationResponsePolicy { .. }
             | ContextServiceRequest::DiscardNavigationResponsePolicy { .. } => {
@@ -7951,17 +7957,17 @@ impl ParentContextService {
                     ));
                 }
                 if self.trusted_in_process_runtime {
-                    self.context_owner()?.install_document_security(
+                    let policy = self.context_owner()?.install_response_document_security(
                         page_id,
                         document_url,
                         &headers,
                     )?;
+                    Ok(ContextServiceResponse::DocumentPolicyCommitted { policy })
                 } else {
-                    return Err(RuntimeError::ProtocolViolation(
+                    Err(RuntimeError::ProtocolViolation(
                         "worker document policy requires a native response or prepared-document grant".into(),
-                    ));
+                    ))
                 }
-                Ok(ContextServiceResponse::DocumentSecurityInstalled)
             }
             ContextServiceRequest::ReportRealmCspRequest {
                 page_id,

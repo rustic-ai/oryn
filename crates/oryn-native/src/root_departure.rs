@@ -49,6 +49,8 @@ impl PageState {
             let disclose=!cross_origin_redirect&&executable.can_disclose_navigation_destination(url);
             if disclose{executable.stage_swap_destination(job.history[index].navigation.clone().ok_or(RuntimeError::HistoryBoundary)?).map_err(map_host_error)?;}
             let kind=match history{HistoryUpdate::Push=>"push",HistoryUpdate::Replace=>"replace",HistoryUpdate::Reload=>"reload",HistoryUpdate::Preserve(_)=>"traverse"};
+            // Why the departing root document is or is not kept for traversal, and whether the destination is a cached document.
+            crate::native_timing::point("root_departure_prepared",serde_json::json!({"page_id":self.page_id.0,"kind":kind,"cached_destination":cached,"persisted":job.persisted,"load_complete":executable.document_load_complete(),"response_pending":self.pending_navigation_response.is_some(),"no_store":self.no_store_generation==Some(self.document_generation),"unload_handlers":executable.has_unload_handlers(),"completion_inferred":false}));
             job.swap=Some(executable.begin_page_swap(url,kind,disclose).map_err(map_host_error)?);
         }else{job.phase=3;}
         Ok(job)
@@ -161,6 +163,8 @@ mod retained_root_departure_tests {
         page.no_store_generation=Some(page.document_generation+1);assert!(page.root_document_traversal_eligible());
         page.no_store_generation=Some(page.document_generation);assert!(!page.root_document_traversal_eligible());
         page.no_store_generation=None;
+        // A document without message ports is not held back by the port rule.
+        assert!(!page.executable.as_ref().unwrap().has_ports_entangled_elsewhere());
         page.executable.as_mut().unwrap().evaluate("addEventListener('unload',()=>{});'ready'").unwrap();assert!(!page.root_document_traversal_eligible());
         for (value,forbids) in [("no-store",true),("private, No-Store",true),("max-age=0,no-store ,must-revalidate",true),("no-cache",false),("no-storey",false),("",false)]{
             assert_eq!(response_forbids_storage(&[("Cache-Control".into(),value.into())]),forbids,"{value}");

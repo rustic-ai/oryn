@@ -2728,6 +2728,17 @@ fn sample_native_binding_memory(scope: &mut v8::PinScope) {
     publish_native_binding_memory(scope, "operation");
 }
 /// Embedding-only phase observation; no execution or reclamation authority.
+/// Republish the native registry roots of the whole agent (range endpoints
+/// and custom element registries of every realm). It reads every realm, so
+/// its cost grows with the realm count; it does not depend on the entered
+/// context beyond needing one. This is the step that ends
+/// `V8BindingState::refresh_connected_wrapper_roots`.
+pub fn refresh_agent_registry_roots(scope: &mut v8::PinScope<'_, '_>) {
+    if let Err(error) = custom_elements::refresh_native_registry_roots(scope) {
+        throw_binding_error(scope, &error);
+    }
+}
+
 pub fn publish_native_binding_memory(scope: &mut v8::PinScope, phase: &'static str) {
     if scope.is_execution_terminating() { return; }
     let context = scope.get_current_context();
@@ -3714,6 +3725,19 @@ impl V8BindingState {
     }
     pub fn native_worker_creator(&self) -> Result<crate::worker_wire::Creator, V8BindingError> {
         workers::native_creator(self)
+    }
+    /// Acknowledgement the legacy `poll_events` shim presents for `creator`.
+    /// Zero unless the parent delivered events to exactly this Creator, so a
+    /// reused Window never acknowledges with its previous document's receipt.
+    pub fn native_compatibility_event_cursor(&self, creator: &crate::worker_wire::Creator) -> u64 {
+        native_platform::compatibility_event_cursor(self, creator)
+    }
+    pub fn record_native_compatibility_event_delivery(
+        &self,
+        creator: crate::worker_wire::Creator,
+        id: u64,
+    ) {
+        native_platform::record_compatibility_event_delivery(self, creator, id);
     }
     /// Borrowed identity comparison; no owned Creator/string duplication.
     pub fn native_creator_identity_matches(&self, expected:&crate::worker_wire::Creator)->bool {
@@ -6381,6 +6405,11 @@ impl V8BindingState {
                 .get(&(global_events::GLOBAL_TARGET, "unload".into()))
                 .is_some_and(|listeners| !listeners.is_empty())
     }
+    /// An open MessagePort of this document whose other end is held outside
+    /// it (another document, a worker, or a transfer in flight).
+    pub fn has_ports_entangled_elsewhere(&self) -> bool {
+        message_ports::entangled_elsewhere(self)
+    }
     pub fn initialize_navigation_timing(
         &self,
         record: crate::navigation_timing::NavigationTiming,
@@ -6551,6 +6580,17 @@ impl V8BindingState {
     /// Returns the number of roots released so the host can request GC only
     /// when it can reclaim detached wrapper graphs.
     pub fn refresh_connected_wrapper_roots(&self, scope: &mut v8::PinScope<'_, '_>) -> usize {
+        let released = self.refresh_own_wrapper_roots(scope);
+        refresh_agent_registry_roots(scope);
+        released
+    }
+
+    /// The part of `refresh_connected_wrapper_roots` that reads this realm
+    /// only. The agent-wide registry root refresh that ends the complete
+    /// operation is `refresh_agent_registry_roots`; a caller that sweeps every
+    /// realm of an agent runs this for each realm and owes that refresh after
+    /// the last one (and after any realm that released a root).
+    pub fn refresh_own_wrapper_roots(&self, scope: &mut v8::PinScope<'_, '_>) -> usize {
         // Graph observation handles must end with this refresh, not the caller task.
         v8::scope!(let scope, scope);
         let released = refresh_range_wrapper_roots(scope, self) + stylesheet_ownership::sweep(self);
@@ -6568,9 +6608,6 @@ impl V8BindingState {
             0
         };
         let graphs = wrapper_graphs::refresh(scope, self);
-        if let Err(error) = custom_elements::refresh_native_registry_roots(scope) {
-            throw_binding_error(scope, &error);
-        }
         released + frames + graphs
     }
 
@@ -34343,6 +34380,43 @@ fn deliver_pending_mutation_notifications(scope: &mut v8::PinScope) -> Result<()
     }
 
     Ok(())
+}
+
+/// The part of `checkpoint_dom_lifecycle` that belongs to one realm: the work
+/// that function does for the entered context's binding state, in the same
+/// order. Everything else an observer checkpoint does is agent-wide. A host
+/// that sweeps every realm of a settled agent runs this for a realm instead
+/// of a complete checkpoint in that realm's context. Returns whether editing
+/// recovery was pending; errors are returned, not thrown, so that the caller
+/// can fall back to the complete checkpoint and its existing reporting.
+pub fn checkpoint_realm_lifecycle(state: &Rc<V8BindingState>) -> Result<bool, V8BindingError> {
+    let recovering = !state.editing_recovery.borrow().is_empty();
+    let completed = state.dom.borrow_mut().drain_committed_tree_tails();
+    completed?;
+    let reclaimed = state.dom.borrow_mut().retry_pending_stylesheet_reclaims();
+    reclaimed?;
+    resume_editing_recovery(state)?;
+    state.reconcile_inline_style_policy()?;
+    Ok(recovering)
+}
+
+/// Whether the agent holds no work that an observer checkpoint would act on
+/// apart from unread journal entries (the caller compares cursors): no queued
+/// observer microtask, no pending observer or slot notification of any realm,
+/// no wrapper publication awaiting retry and no custom element reaction work.
+/// Deliberately stricter than `has_pending_mutation_observer_microtask`:
+/// notifications held for a suspended realm also count as unsettled.
+pub fn observer_checkpoint_settled(scope: &mut v8::PinScope) -> bool {
+    if node_migration::has_publications(scope) || !custom_elements::reactions_settled(scope) {
+        return false;
+    }
+    scope
+        .get_slot::<BindingStateRegistry>()
+        .is_none_or(|registry| {
+            !registry.observer_microtask_queued.get()
+                && registry.pending_observers.borrow().is_empty()
+                && registry.pending_slots.borrow().is_empty()
+        })
 }
 
 /// Flush native observer notifications through V8's microtask queue. This is an

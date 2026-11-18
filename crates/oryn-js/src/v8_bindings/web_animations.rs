@@ -2815,7 +2815,13 @@ pub(super) fn publish(state: &V8BindingState) -> Result<(), V8BindingError> {
         .collect::<Vec<_>>();
     let sample = Rc::new(serde_json::to_vec(&sample).map_err(|_| failure_reason(state, 2))?);
     if state.execution_tasks_stopped() {
-        return Err(failure_reason(state, 3));
+        // A document that is unloading or retired publishes nothing, exactly
+        // like `publish_rendering_samples` and `tick`. It is not a failure:
+        // layout read during departure (pagehide/unload listeners, the native
+        // projection of the departing tree) reaches here through
+        // `refresh_layout`. The fingerprint and dirty flag are left as they
+        // were, so a document that resumes publishes on its next pass.
+        return Ok(());
     }
     // All fallible sample preparation precedes the provider commit. A provider
     // failure retains the old fingerprint; successful publication has only an
@@ -3584,6 +3590,32 @@ mod tests {
         assert!(state.web_animations.borrow().dirty_samples);
         publish(&state).unwrap();
         assert!(provider.samples.borrow().is_empty());
+    }
+    #[test]
+    fn unloading_document_publishes_nothing_and_does_not_fail() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let provider = Rc::new(Provider::default());
+        state.set_layout_provider(provider.clone());
+        eval(
+            scope,
+            "globalThis.a=document.body.animate({opacity:[0,1]},{duration:100,fill:'both'});a.pause();a.currentTime=50",
+        );
+        let unloading = state.begin_unload();
+        assert!(state.execution_tasks_stopped());
+        publish(&state).unwrap();
+        assert!(provider.samples.borrow().is_empty());
+        drop(unloading);
+        assert!(!state.execution_tasks_stopped());
+        publish(&state).unwrap();
+        assert_eq!(provider.samples.borrow().len(), 1);
     }
     #[test]
     fn rendering_clock_is_stable_through_callbacks_and_reentrant_events_wait() {

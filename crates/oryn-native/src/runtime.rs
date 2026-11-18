@@ -86,6 +86,7 @@ struct PageRegistrationInputs<'a> {
     creator: Option<(PageId, &'a oryn_js::worker_wire::Creator, &'a str)>,
     target_name: String,
     sandbox_navigator: Option<(PageId, oryn_js::message_wire::WindowTarget)>,
+    popup_sandbox: Vec<Vec<String>>,
     hidden_prerender: bool,
 }
 /// Inputs for load paint image cancellable.
@@ -1458,6 +1459,10 @@ struct PageRecord {
     queued_navigations: Arc<crate::queued_navigation::Custody>,
     target_name: String,
     sandbox_navigator: Option<(PageId, oryn_js::message_wire::WindowTarget)>,
+    /// Popup sandboxing flag set: the creator's enforced `sandbox` token
+    /// lists, fixed at creation and applied to every root Document this page
+    /// commits. Never written after registration; gone with the record.
+    popup_sandbox: Vec<Vec<String>>,
     initial_navigation_grant: Option<InitialNavigationGrant>,
     drag_feedback: oryn_js::drag_image::Controller,
     pending_drag_feedback: Vec<oryn_js::drag_image::Feedback>,
@@ -1550,6 +1555,7 @@ impl ContextGroup {
             creator,
             target_name,
             sandbox_navigator,
+            popup_sandbox,
             hidden_prerender,
         } = params;
 
@@ -1661,6 +1667,7 @@ impl ContextGroup {
                 queued_navigations: Default::default(),
                 target_name,
                 sandbox_navigator,
+                popup_sandbox,
                 initial_navigation_grant: None,
                 drag_feedback: Default::default(),
                 pending_drag_feedback: Vec::new(),
@@ -9339,6 +9346,7 @@ impl BrowserContext {
         }
         let mut policy = crate::csp::CspPolicySet::from_agent_policy(&base_policy);
         policy.rebase_document(url);
+        policy.apply_popup_sandbox(&self.page_popup_sandbox(page)?);
         let origin = if !javascript
             && policy
                 .sandbox()
@@ -9477,8 +9485,22 @@ impl BrowserContext {
         headers: &[(String, String)],
         digest: &str,
     ) -> Result<(), RuntimeError> {
-        self.commit_prepared_document(page, token, Some((url, headers, digest)))
+        self.commit_prepared_load_html_document(page, token, url, headers, digest)
             .map(|_| ())
+    }
+    /// As `commit_prepared_load_html`, returning the policy that was installed
+    /// so the worker holds the parent's policy instead of deriving its own.
+    #[cfg(unix)]
+    pub(crate) fn commit_prepared_load_html_document(
+        &self,
+        page: PageId,
+        token: &str,
+        url: &str,
+        headers: &[(String, String)],
+        digest: &str,
+    ) -> Result<crate::csp::CspPolicySet, RuntimeError> {
+        self.commit_prepared_document(page, token, Some((url, headers, digest)))
+            .map(|(_, policy)| policy)
     }
     #[cfg(unix)]
     pub(crate) fn commit_prepared_local_navigation(
@@ -9520,13 +9542,31 @@ impl BrowserContext {
             };
             policies.local_documents.remove(token).unwrap()
         };
+        // The worker receives this origin and policy: they must already be
+        // the ones published below for a sandboxed popup.
+        let mut grant = grant;
+        let popup_sandbox = self.page_popup_sandbox(page)?;
+        if !popup_sandbox.is_empty() {
+            grant.policy.apply_popup_sandbox(&popup_sandbox);
+            if !grant.origin.is_opaque()
+                && grant
+                    .policy
+                    .sandbox()
+                    .is_some_and(|sandbox| !sandbox.allow_same_origin)
+            {
+                grant.origin = SecurityOrigin::opaque();
+                grant.domain = None;
+            }
+            grant
+                .policy
+                .set_document_self_origin(&grant.origin.serialize());
+        }
         let descriptor = oryn_js::worker_wire::AgentOrigin {
             serialized: grant.origin.serialize(),
             opaque: grant.origin.is_opaque(),
             authority: grant.origin.security_token_key(),
         };
-        let policy = grant.policy.clone();
-        self.install_document_security_identity(
+        let policy = self.install_document_security_identity(
             page,
             grant.url,
             &grant.headers,
@@ -9574,8 +9614,19 @@ impl BrowserContext {
         document_url: String,
         headers: &[(String, String)],
     ) -> Result<(), RuntimeError> {
+        self.install_response_document_security(page_id, document_url, headers)
+            .map(|_| ())
+    }
+    /// As `install_document_security`, returning the installed policy.
+    pub(crate) fn install_response_document_security(
+        &self,
+        page_id: PageId,
+        document_url: String,
+        headers: &[(String, String)],
+    ) -> Result<crate::csp::CspPolicySet, RuntimeError> {
         self.install_document_security_identity(page_id, document_url, headers, None, None, None)
     }
+    /// Returns exactly the policy published for the new root Document.
     fn install_document_security_identity(
         &self,
         page_id: PageId,
@@ -9584,12 +9635,12 @@ impl BrowserContext {
         native_origin: Option<SecurityOrigin>,
         policy_override: Option<crate::csp::CspPolicySet>,
         expected_source: Option<&crate::agent_registry::AgentOwner>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<crate::csp::CspPolicySet, RuntimeError> {
         let mut policy = policy_override.unwrap_or_else(|| {
             crate::csp::CspPolicySet::from_headers(document_url.clone(), headers)
         });
         let referrer = crate::referrer::ReferrerPolicy::default().after_response(headers);
-        let origin = native_origin.unwrap_or_else(|| {
+        let mut origin = native_origin.unwrap_or_else(|| {
             if policy
                 .sandbox()
                 .is_some_and(|sandbox| !sandbox.allow_same_origin)
@@ -9612,6 +9663,19 @@ impl BrowserContext {
             .get_mut(&page_id)
             .filter(|record| record.is_live())
             .ok_or(RuntimeError::PageNotFound(page_id))?;
+        // Every root Document of a sandboxed popup keeps the popup's flags,
+        // whatever its response headers or a supplied policy say.
+        if !record.popup_sandbox.is_empty() {
+            policy.apply_popup_sandbox(&record.popup_sandbox);
+            if !origin.is_opaque()
+                && policy
+                    .sandbox()
+                    .is_some_and(|sandbox| !sandbox.allow_same_origin)
+            {
+                origin = SecurityOrigin::opaque();
+            }
+            policy.set_document_self_origin(&origin.serialize());
+        }
         let mut groups =
             self.inner.group.browsing_groups.lock().map_err(|_| {
                 RuntimeError::ContextService("browsing group registry poisoned".into())
@@ -9778,6 +9842,7 @@ impl BrowserContext {
                 .cloned()
                 .collect(),
         );
+        let installed = policy.clone();
         origins.insert(page_id, origin);
         policies.insert(page_id, policy);
         referrers.insert(page_id, referrer);
@@ -9791,7 +9856,7 @@ impl BrowserContext {
         for owner in retiring {
             self.retire_window_sockets(&owner)?;
         }
-        Ok(())
+        Ok(installed)
     }
 
     /// Capture before dispatch. The network response must not replace its
@@ -9830,6 +9895,18 @@ impl BrowserContext {
         url: String,
         headers: &[(String, String)],
     ) -> Result<(), RuntimeError> {
+        self.commit_navigation_response_document(page, source, url, headers)
+            .map(|_| ())
+    }
+    /// As `commit_navigation_response_policy`, returning the installed policy.
+    #[cfg(unix)]
+    pub(crate) fn commit_navigation_response_document(
+        &self,
+        page: PageId,
+        source: &crate::agent_registry::AgentOwner,
+        url: String,
+        headers: &[(String, String)],
+    ) -> Result<crate::csp::CspPolicySet, RuntimeError> {
         self.install_document_security_identity(page, url, headers, None, None, Some(source))
     }
 
@@ -10282,6 +10359,22 @@ impl BrowserContext {
         Ok(policies
             .get(&page_id)
             .and_then(crate::csp::CspPolicySet::sandbox))
+    }
+
+    /// The popup sandboxing flag set recorded when this page was created.
+    pub(crate) fn page_popup_sandbox(
+        &self,
+        page_id: PageId,
+    ) -> Result<Vec<Vec<String>>, RuntimeError> {
+        self.inner
+            .group
+            .pages
+            .lock()
+            .map_err(|_| RuntimeError::ContextService("page registry poisoned".into()))?
+            .get(&page_id)
+            .filter(|record| record.is_live())
+            .map(|record| record.popup_sandbox.clone())
+            .ok_or(RuntimeError::PageNotFound(page_id))
     }
 
     pub(crate) fn install_meta_security(
@@ -11663,6 +11756,13 @@ impl BrowserContext {
                         .map(crate::csp::CspPolicySet::initial_auxiliary_policy)
                 })
             });
+        // Recorded by the parent from the creator's own committed policy (the
+        // sandbox is already dropped from it when the creator may let popups
+        // escape); the worker supplies none of it.
+        let popup_sandbox = inherited_policy
+            .as_ref()
+            .map(crate::csp::CspPolicySet::popup_sandbox_directives)
+            .unwrap_or_default();
         let initial_origin = if inherited_policy
             .as_ref()
             .and_then(crate::csp::CspPolicySet::sandbox)
@@ -11874,6 +11974,7 @@ impl BrowserContext {
                     .map(|(page, creator, origin)| (*page, creator, origin.as_str())),
                 target_name,
                 sandbox_navigator,
+                popup_sandbox,
                 hidden_prerender,
             });
             if let Err(error) = admitted {
@@ -12065,6 +12166,7 @@ impl BrowserContext {
                 .map(|(page, creator, origin)| (*page, creator, origin.as_str())),
             target_name,
             sandbox_navigator,
+            popup_sandbox,
             hidden_prerender,
         });
         if let Err(error) = admitted {
@@ -15303,6 +15405,11 @@ struct PageState {
     prepared_standalone_navigation: Option<crate::standalone_document_policy::BlobResource>,
     #[cfg(feature = "v8-host")]
     standalone_root: Option<oryn_js::realm::RealmId>,
+    /// Popup sandboxing flag set of a standalone auxiliary root (a popup
+    /// hosted without a parent context service), fixed when it is adopted.
+    /// With a parent, the parent's page record owns the flags instead.
+    #[cfg(feature = "v8-host")]
+    pub(crate) standalone_popup_sandbox: Vec<Vec<String>>,
     #[cfg(all(unix, feature = "v8-host"))]
     script_close_preparation: Option<ScriptCloseJob>,
     #[cfg(all(unix, feature = "v8-host"))]
@@ -16700,6 +16807,8 @@ impl PageState {
             #[cfg(feature = "v8-host")]
             standalone_root: None,
             #[cfg(feature = "v8-host")]
+            standalone_popup_sandbox: Vec::new(),
+            #[cfg(feature = "v8-host")]
             pending_navigation_response: None,
             #[cfg(feature = "v8-host")]
             pending_navigation_transaction: None,
@@ -16964,9 +17073,12 @@ impl PageState {
     /// Not kept: a document which has not finished loading, one left while
     /// a navigation response is pending, one whose response carried
     /// Cache-Control: no-store, and one where the root Window or the Window
-    /// of a live in-process frame has an unload listener or handler. The
-    /// last two are user-agent choices which HTML permits; such an entry is
-    /// fetched again when it is revisited.
+    /// of a live in-process frame has an unload listener or handler, and one
+    /// where the root document or such a frame document holds an open
+    /// MessagePort whose other end is outside that document (a kept document
+    /// is suspended, not retired, so that other end would never get its
+    /// close event). The last three are user-agent choices which HTML
+    /// permits; such an entry is fetched again when it is revisited.
     #[cfg(feature = "v8-host")]
     fn root_document_traversal_eligible(&self) -> bool {
         let Some(executable) = self.executable.as_ref() else {
@@ -16976,6 +17088,7 @@ impl PageState {
             && self.pending_navigation_response.is_none()
             && self.no_store_generation != Some(self.document_generation)
             && !executable.has_unload_handlers()
+            && !executable.has_ports_entangled_elsewhere()
     }
 
     #[cfg(feature = "v8-host")]
@@ -16996,6 +17109,19 @@ impl PageState {
         };
         let reusable =
             delivered_persisted.unwrap_or_else(|| self.root_document_traversal_eligible());
+        // Diagnostic only: whether the departing root document is parked for
+        // traversal (true) or retired (false) was not observable in records.
+        crate::native_timing::point(
+            "root_document_traversal_decision",
+            serde_json::json!({
+                "document_generation": self.document_generation,
+                "history_index": index,
+                "reusable": reusable,
+                "delivered_persisted": delivered_persisted,
+                "retain_for_rollback": retain_for_rollback,
+                "completion_inferred": false
+            }),
+        );
         let Some(executable) = self.executable.as_mut() else {
             return Ok(());
         };
@@ -18116,6 +18242,10 @@ impl PageState {
                 &resource.document.headers,
             );
         }
+        // A standalone auxiliary root has no parent to supply its policy:
+        // every Document it commits keeps the flags recorded at adoption.
+        #[cfg(feature = "v8-host")]
+        self.csp.apply_popup_sandbox(&self.standalone_popup_sandbox);
         self.last_issued_document_generation = generation;
         self.document_generation = generation;
         #[cfg(feature = "v8-host")]
@@ -18925,6 +19055,10 @@ impl PageState {
         response_grant: Option<&crate::network::ResponsePolicyToken>,
     ) -> Result<(), RuntimeError> {
         #[cfg(all(unix, feature = "v8-host"))]
+        let mut parent_policy: Option<crate::csp::CspPolicySet> = None;
+        #[cfg(not(all(unix, feature = "v8-host")))]
+        let parent_policy: Option<crate::csp::CspPolicySet> = None;
+        #[cfg(all(unix, feature = "v8-host"))]
         if let Some(client) = &self.context_client {
             let request = if let Some((token, body_sha256)) = self.load_html_policy.take() {
                 crate::context_service::ContextServiceRequest::CommitPreparedLoadHtml {
@@ -18949,7 +19083,20 @@ impl PageState {
                 }
             };
             match client.request(request)? {
-                crate::context_service::ContextServiceResponse::DocumentSecurityInstalled => {
+                crate::context_service::ContextServiceResponse::DocumentPolicyCommitted {
+                    policy,
+                } => {
+                    // The parent is the single source of this Document's
+                    // policy. The header-derived policy is kept as a check
+                    // only: the parent's must contain exactly it, and may add
+                    // nothing but the page's popup sandbox.
+                    let expected =
+                        crate::csp::CspPolicySet::from_headers(url.to_owned(), response_headers);
+                    parent_policy = Some(
+                        policy
+                            .admit_parent_response_policy(&expected)
+                            .map_err(|reason| RuntimeError::ProtocolViolation(reason.into()))?,
+                    );
                     if let Some(token) = response_grant {
                         token.committed();
                     }
@@ -18971,7 +19118,11 @@ impl PageState {
                 "navigation response grant requires its parent context client".into(),
             ));
         }
-        self.csp = crate::csp::CspPolicySet::from_headers(url.to_owned(), response_headers);
+        // Without a parent context service the response headers are the only
+        // policy source there is.
+        self.csp = parent_policy.unwrap_or_else(|| {
+            crate::csp::CspPolicySet::from_headers(url.to_owned(), response_headers)
+        });
         self.response_policy_headers =
             crate::standalone_document_policy::retained_headers(response_headers);
         self.script_isolation =
@@ -44822,6 +44973,362 @@ mod drag_feedback_generation_tests {
 }
 
 include!("accessibility_runtime.rs");
+
+#[cfg(all(test, unix, feature = "v8-host"))]
+mod popup_sandbox_worker_policy_tests {
+    use super::popup_sandbox_flag_tests::popup_of;
+    use super::*;
+    use crate::context_service::{
+        CONTEXT_SERVICE_PROTOCOL_VERSION, ContextServiceRequest, ContextServiceResponse,
+        IpcContextClient, SharedContextClient,
+    };
+    use std::io::{BufRead, BufReader, Write};
+
+    const URL: &str = "https://example.test/";
+
+    fn worker_page() -> PageState {
+        PageState::new(
+            PageId(219),
+            None,
+            BrowserConfig::default(),
+            ContextOptions::default(),
+            None,
+            None,
+        )
+    }
+
+    /// One worker commit of a response-backed root Document against a parent
+    /// that answers `answer`. Returns the commit result and what the parent
+    /// was asked.
+    fn commit(
+        page: &mut PageState,
+        url: &str,
+        headers: &[(String, String)],
+        answer: ContextServiceResponse,
+    ) -> (Result<(), RuntimeError>, ContextServiceRequest) {
+        let (local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let answer = serde_json::to_value(&answer).unwrap();
+        let parent = std::thread::spawn(move || {
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let envelope: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let request = envelope["request"].clone();
+            let response = serde_json::json!({
+                "protocol_version": CONTEXT_SERVICE_PROTOCOL_VERSION,
+                "route": null,
+                "correlation_id": envelope["message_id"],
+                "response": answer,
+                "error": null,
+            });
+            writeln!(peer, "{response}").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(receipt["accepted"], true);
+            request
+        });
+        page.context_client = Some(SharedContextClient::new(IpcContextClient::new(local)));
+        let result = page.install_navigation_response_policy(url, headers, None);
+        page.context_client = None;
+        let asked = serde_json::from_value(parent.join().unwrap()).unwrap();
+        (result, asked)
+    }
+
+    /// What the real parent publishes for the next Document of `popup`.
+    fn published(
+        context: &BrowserContext,
+        popup: PageId,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> ContextServiceResponse {
+        ContextServiceResponse::DocumentPolicyCommitted {
+            policy: context
+                .install_response_document_security(popup, url.into(), headers)
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn worker_holds_the_parents_popup_flags_after_network_commits() {
+        // The creator has neither allow-scripts nor allow-modals.
+        let (context, _, popup) = popup_of("sandbox allow-popups");
+        let mut page = worker_page();
+
+        let (result, asked) = commit(&mut page, URL, &[], published(&context, popup, URL, &[]));
+        result.unwrap();
+        assert!(matches!(
+            asked,
+            ContextServiceRequest::InstallDocumentSecurity { document_url, headers, .. }
+                if document_url == URL && headers.is_empty()
+        ));
+        let flags = page.csp.sandbox().expect("popup flags reached the worker");
+        assert!(flags.allow_popups);
+        assert!(
+            !flags.allow_scripts,
+            "inline-script filter and automatic features"
+        );
+        assert!(!flags.allow_modals, "modals");
+        assert!(
+            !flags.allow_storage_access_by_user_activation,
+            "storage access"
+        );
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_downloads);
+        assert!(!page.csp.has_header_policy());
+
+        // A second, cross-origin navigation whose response allows more.
+        let other = "https://other.test/";
+        let headers = vec![(
+            "content-security-policy".to_owned(),
+            "sandbox allow-scripts allow-modals allow-popups allow-same-origin".to_owned(),
+        )];
+        let (result, _) = commit(
+            &mut page,
+            other,
+            &headers,
+            published(&context, popup, other, &headers),
+        );
+        result.unwrap();
+        let flags = page.csp.sandbox().unwrap();
+        assert!(flags.allow_popups);
+        assert!(!flags.allow_scripts && !flags.allow_modals && !flags.allow_same_origin);
+        assert!(page.csp.has_header_policy());
+
+        // A traversal that commits the first entry again.
+        let (result, _) = commit(&mut page, URL, &[], published(&context, popup, URL, &[]));
+        result.unwrap();
+        let flags = page.csp.sandbox().unwrap();
+        assert!(flags.allow_popups && !flags.allow_scripts && !flags.allow_modals);
+    }
+
+    #[test]
+    fn worker_holds_no_flags_when_the_creator_lets_popups_escape() {
+        let (context, _, popup) = popup_of("sandbox allow-popups allow-popups-to-escape-sandbox");
+        let mut page = worker_page();
+        let (result, _) = commit(&mut page, URL, &[], published(&context, popup, URL, &[]));
+        result.unwrap();
+        assert!(page.csp.sandbox().is_none());
+        assert!(page.csp.is_empty());
+    }
+
+    #[test]
+    fn worker_refuses_substituted_headers_a_looser_policy_and_the_old_acknowledgement() {
+        let (context, _, popup) = popup_of("sandbox allow-popups allow-scripts");
+        let sandboxed = vec![(
+            "content-security-policy".to_owned(),
+            "sandbox allow-scripts; script-src 'self'".to_owned(),
+        )];
+        let other = vec![(
+            "content-security-policy".to_owned(),
+            "script-src 'unsafe-inline'".to_owned(),
+        )];
+        let mut page = worker_page();
+        page.install_navigation_response_policy(
+            "https://incumbent.test/",
+            &[(
+                "content-security-policy".to_owned(),
+                "script-src 'none'".to_owned(),
+            )],
+            None,
+        )
+        .unwrap();
+        let incumbent = page.csp.clone();
+        let refused =
+            |page: &mut PageState, headers: &[(String, String)], answer: ContextServiceResponse| {
+                let (result, _) = commit(page, URL, headers, answer);
+                assert!(
+                    matches!(result, Err(RuntimeError::ProtocolViolation(_))),
+                    "{result:?}"
+                );
+                assert_eq!(page.csp, incumbent, "the incumbent policy is kept");
+            };
+        // The parent installed a policy for other headers than the worker's,
+        // in either direction, with or without the popup flags.
+        refused(
+            &mut page,
+            &sandboxed,
+            published(&context, popup, URL, &other),
+        );
+        refused(
+            &mut page,
+            &other,
+            published(&context, popup, URL, &sandboxed),
+        );
+        refused(&mut page, &sandboxed, published(&context, popup, URL, &[]));
+        refused(&mut page, &[], published(&context, popup, URL, &sandboxed));
+        // A policy looser than the response headers: no sandbox at all.
+        refused(
+            &mut page,
+            &sandboxed,
+            ContextServiceResponse::DocumentPolicyCommitted {
+                policy: crate::csp::CspPolicySet::from_headers(URL, &[]),
+            },
+        );
+        // A policy for another document.
+        refused(
+            &mut page,
+            &sandboxed,
+            published(&context, popup, "https://other.test/", &sandboxed),
+        );
+        // The acknowledgement without a policy is no longer accepted.
+        refused(
+            &mut page,
+            &sandboxed,
+            ContextServiceResponse::DocumentSecurityInstalled,
+        );
+        // The matching answer is accepted and carries the popup flags.
+        let (result, _) = commit(
+            &mut page,
+            URL,
+            &sandboxed,
+            published(&context, popup, URL, &sandboxed),
+        );
+        result.unwrap();
+        let flags = page.csp.sandbox().unwrap();
+        assert!(flags.allow_scripts && !flags.allow_popups && !flags.allow_same_origin);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod popup_sandbox_flag_tests {
+    use super::*;
+    use oryn_js::{
+        message_wire::{MessageRequest, WindowTarget},
+        worker_wire::Creator,
+    };
+
+    /// A root Document sandboxed by its response, and the popup it opens.
+    pub(super) fn popup_of(sandbox: &str) -> (BrowserContext, PageId, PageId) {
+        let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+        let creator_page = context.new_page().page_id();
+        context
+            .install_document_security(
+                creator_page,
+                "https://creator.test/".into(),
+                &[("content-security-policy".into(), sandbox.into())],
+            )
+            .unwrap();
+        context
+            .handle_message_wire(
+                creator_page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let popup = context
+            .new_named_popup_from_creator(creator_page, &creator, false, String::new())
+            .unwrap()
+            .page_id();
+        (context, creator_page, popup)
+    }
+
+    #[test]
+    fn navigated_popup_keeps_its_creators_sandbox_and_an_opaque_origin() {
+        let (context, creator_page, popup) = popup_of("sandbox allow-popups allow-scripts");
+        assert_eq!(context.page_origin(creator_page).unwrap(), "null");
+        assert_eq!(context.page_origin(popup).unwrap(), "null");
+        let initial = context.security_origin(popup).unwrap().security_token_key();
+
+        // First navigation: a response with no policy of its own.
+        context
+            .install_document_security(popup, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "null");
+        let flags = context.csp_sandbox(popup).unwrap().unwrap();
+        assert!(flags.allow_popups && flags.allow_scripts);
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_modals);
+        assert!(!flags.allow_downloads && !flags.allow_top_navigation);
+        assert!(!flags.allow_storage_access_by_user_activation);
+        let first = context.security_origin(popup).unwrap().security_token_key();
+        assert_ne!(first, initial, "each Document gets its own opaque origin");
+        context
+            .verify_document_security(popup, "https://example.test/", &[])
+            .expect("the worker's header-only snapshot still confirms");
+
+        // Second, cross-origin navigation whose response is sandboxed more
+        // permissively in one flag and less in another: flags intersect.
+        let headers = vec![(
+            "content-security-policy".to_owned(),
+            "sandbox allow-scripts allow-same-origin allow-forms".to_owned(),
+        )];
+        context
+            .install_document_security(popup, "https://other.test/".into(), &headers)
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "null");
+        let flags = context.csp_sandbox(popup).unwrap().unwrap();
+        assert!(flags.allow_scripts);
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_popups);
+        context
+            .verify_document_security(popup, "https://other.test/", &headers)
+            .unwrap();
+
+        // A traversal that loads the first entry again commits through the
+        // same publication.
+        context
+            .install_document_security(popup, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "null");
+        let flags = context.csp_sandbox(popup).unwrap().unwrap();
+        assert!(flags.allow_popups && flags.allow_scripts && !flags.allow_same_origin);
+
+        // The creator page itself is not a popup: its next Document is free.
+        context
+            .install_document_security(creator_page, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(
+            context.page_origin(creator_page).unwrap(),
+            "https://example.test"
+        );
+        assert!(context.csp_sandbox(creator_page).unwrap().is_none());
+    }
+
+    #[test]
+    fn same_origin_popup_sandbox_keeps_the_tuple_origin_and_the_other_flags() {
+        let (context, _, popup) = popup_of("sandbox allow-popups allow-scripts allow-same-origin");
+        context
+            .install_document_security(popup, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "https://example.test");
+        let flags = context.csp_sandbox(popup).unwrap().unwrap();
+        assert!(flags.allow_same_origin && flags.allow_scripts && flags.allow_popups);
+        assert!(!flags.allow_forms && !flags.allow_modals && !flags.allow_downloads);
+    }
+
+    #[test]
+    fn popup_escapes_only_with_allow_popups_to_escape_sandbox() {
+        let (context, _, popup) =
+            popup_of("sandbox allow-popups allow-scripts allow-popups-to-escape-sandbox");
+        assert!(context.page_popup_sandbox(popup).unwrap().is_empty());
+        assert!(context.csp_sandbox(popup).unwrap().is_none());
+        context
+            .install_document_security(popup, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "https://example.test");
+        assert!(context.csp_sandbox(popup).unwrap().is_none());
+
+        let (context, _, popup) = popup_of("sandbox allow-popups allow-scripts");
+        assert_eq!(
+            context.page_popup_sandbox(popup).unwrap(),
+            vec![vec!["allow-popups".to_owned(), "allow-scripts".to_owned()]]
+        );
+        // An unsandboxed creator records nothing.
+        let (context, _, popup) = popup_of("script-src 'self'");
+        assert!(context.page_popup_sandbox(popup).unwrap().is_empty());
+        context
+            .install_document_security(popup, "https://example.test/".into(), &[])
+            .unwrap();
+        assert_eq!(context.page_origin(popup).unwrap(), "https://example.test");
+        assert!(context.csp_sandbox(popup).unwrap().is_none());
+    }
+}
 
 #[cfg(all(test, unix))]
 mod popup_atomic_admission_tests {

@@ -2070,6 +2070,32 @@ fn ancestors_with_checkpoint(
     Ok(output)
 }
 
+/// Whether `id` is still in a tree rooted at a Document of `dom`: the
+/// connectivity condition `shared_project_element` requires of every node it
+/// publishes. A missing record, a detached root or a parent cycle is `false`.
+fn reaches_document_with_checkpoint(
+    dom: &DomArena,
+    id: NodeId,
+    check: &mut impl FnMut() -> Result<(), crate::dom::DomError>,
+) -> Result<bool, crate::dom::DomError> {
+    let mut cursor = id;
+    // Bounds a corrupt parent cycle without a per-node set allocation.
+    for _ in 0..(1usize << 20) {
+        check()?;
+        let Ok(node) = dom.get(cursor) else {
+            return Ok(false);
+        };
+        if matches!(node.kind, NodeKind::Document) {
+            return Ok(true);
+        }
+        let Some(parent) = node.parent else {
+            return Ok(false);
+        };
+        cursor = parent;
+    }
+    Ok(false)
+}
+
 fn cancellation_or_default<T: Default>(
     result: Result<T, crate::dom::DomError>,
 ) -> Result<T, crate::dom::DomError> {
@@ -3998,6 +4024,61 @@ mod tests {
                 (accessible.name.as_str(), accessible.description.as_deref()),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn removing_an_unprojected_container_drops_its_projected_descendants() {
+        // document.open() removes `html`, which has no semantic node; the
+        // parent links of its descendants name `body`, also absent.
+        for scoped in [false, true] {
+            let parsed = crate::html::parse(
+                "<body><div id=box><button id=save>Save</button><input id=field></div>",
+            );
+            let mut dom = parsed.into_runtime().expect("live DOM");
+            let page_id = PageId(23);
+            let generation = 5;
+            let mut graph = SemanticGraph::new(page_id, generation);
+            graph.reset(dom.arena(), generation);
+            let button = dom.find_by_id("save").expect("button");
+            assert!(
+                graph
+                    .nodes(ProjectionProfile::Full)
+                    .iter()
+                    .any(|node| unpack_node_ref(node.semantic_ref.node) == button)
+            );
+            let cursor = dom.mutation_cursor();
+            let document = dom.document();
+            let roots = dom.children(document).expect("children").to_vec();
+            assert!(!roots.is_empty());
+            for root in roots {
+                dom.remove_child(document, root).expect("remove");
+            }
+            let batch = dom.mutations_since(cursor);
+            assert!(!batch.truncated);
+            if scoped {
+                // The page path projects from the live-tree snapshot, which
+                // still holds the detached records of the selected document.
+                let snapshot = dom
+                    .arena()
+                    .snapshot_live_document_tree(document)
+                    .expect("snapshot");
+                graph.apply_mutations(&snapshot, &batch.mutations);
+            } else {
+                graph.apply_mutations(dom.arena(), &batch.mutations);
+            }
+            assert_eq!(graph.nodes(ProjectionProfile::Full), Vec::new());
+            assert_eq!(
+                graph.nodes(ProjectionProfile::Compact),
+                project_document(dom.arena(), page_id, generation)
+            );
+            // Collection of the detached tree must not leave the live control
+            // read with a node the arena no longer holds.
+            let _ = dom.release_mutation_roots(&batch.mutations);
+            #[cfg(feature = "v8-host")]
+            graph
+                .apply_native_control_state(&dom)
+                .expect("no retained stale node");
         }
     }
 
@@ -14162,6 +14243,7 @@ impl SemanticGraph {
         let mut dirty = BTreeSet::new();
         let mut dependency_change = false;
         let mut ownership_reconciled = false;
+        let mut removal = false;
         // Modal accessibility scope affects siblings, not only descendants of
         // the changed dialog. Include the prior scope when a modal is removed.
         let mut modal = false;
@@ -14262,6 +14344,7 @@ impl SemanticGraph {
                     self.remove_subtree_with_checkpoint(*node, check)?;
                     dirty.extend(former_parent.iter().copied());
                     dependency_change = true;
+                    removal = true;
                 }
                 // Compound records only describe observer delivery; the native
                 // insert/remove entries above already update semantic structure.
@@ -14359,6 +14442,23 @@ impl SemanticGraph {
                     dirty.insert(*host);
                     dirty.insert(*root);
                     dependency_change = true;
+                }
+            }
+        }
+        if removal {
+            // `remove_subtree_with_checkpoint` follows the parent links of
+            // projected nodes. Those links name the nearest element ancestor,
+            // and `html`, `head`, `body` (and any other element without a
+            // semantic node) are never in `full`, so removing such a container
+            // (document.open() removes `html`) reaches none of its projected
+            // descendants. Once the detached tree is collected the retained
+            // node fails the live control read as a stale node. Refresh every
+            // retained node that no longer reaches a Document in this arena;
+            // the refresh below drops it exactly as a full projection would.
+            for id in self.full.keys().chain(self.accessibility.keys()) {
+                check()?;
+                if !reaches_document_with_checkpoint(dom, *id, check)? {
+                    dirty.insert(*id);
                 }
             }
         }

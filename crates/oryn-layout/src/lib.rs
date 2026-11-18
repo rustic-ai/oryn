@@ -948,6 +948,11 @@ pub fn resolve_legacy_font_at_controlled(
         if previous_limits != limits {
             return Some("limits");
         }
+        // A node added or removed also changes every per-node map, and the
+        // comparison reaches `selector_states` before `nodes`. Name the cause.
+        if previous.nodes.len() != input.nodes.len() {
+            return Some("node_count");
+        }
         static_layout_input_difference(previous, input)
     }
     /// Sample against the embedding document's monotonic timeline, in seconds.
@@ -21805,6 +21810,13 @@ mod tests {
                 }
             ),
             Some("limits")
+        );
+        // A grown node list is named by its cause, not by a per-node map.
+        let mut grown = input.clone();
+        grown.nodes.push(node(3, Some(1), "div", ""));
+        assert_eq!(
+            engine.static_layout_difference_diagnostic(&grown, &limits),
+            Some("node_count")
         );
 
         // This input has no shadow tree member, so neither a retained result

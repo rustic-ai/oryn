@@ -977,6 +977,16 @@ impl LayoutPassDiagnostic {
     }
 
     fn after_compute(&self, output: Option<&oryn_layout::LayoutOutput>) {
+        // Every pass, including the small ones that leave no record: whether
+        // the retained static layout answered it.
+        crate::native_timing::count(
+            if self.reuse_at_compute {
+                "deep.static_layout_hits"
+            } else {
+                "deep.static_layout_misses"
+            },
+            1,
+        );
         let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if !self.large && elapsed_ns < LAYOUT_PASS_DIAGNOSTIC_SLOW_NS {
             LAYOUT_PASS_DIAGNOSTIC_UNREPORTED
@@ -13795,13 +13805,29 @@ impl RustExecutableDocument {
             self.diagnostics.push(script_diagnostic(error));
         }
         {
-            for pending in self.frame_departures.values_mut() {
-                pending.cancel(&self.agent.host);
-            }
-            self.frame_departures.clear();
-            self.completed_frame_departures.clear();
+            // This observation runs at a checkpoint after the native stop. A
+            // frame navigation of the root document which began after that
+            // stop recorded the advanced cancellation epoch and is still
+            // current; only older frame work is cancelled here. Without a
+            // native stop (parser input failure) nothing is kept.
+            let top = self.top_realm;
+            let keep = self.agent.host.realm_document_load_stopped(top);
+            let host = &self.agent.host;
+            self.frame_departures.retain(|(parent, _), pending| {
+                if keep && *parent == top && pending.current(host) {
+                    return true;
+                }
+                pending.cancel(host);
+                false
+            });
+            self.completed_frame_departures
+                .retain(|(parent, _), guard| keep && *parent == top && guard.current(host));
             self.ready_frame_jobs.clear();
-            self.frame_resource_preparations.clear();
+            if keep {
+                self.retain_current_frame_resources(top);
+            } else {
+                self.frame_resource_preparations.clear();
+            }
         }
         #[cfg(unix)]
         {
@@ -13892,6 +13918,18 @@ impl RustExecutableDocument {
             || self.frame_realms.keys().any(|realm| {
                 self.agent.host.realm_execution_live(*realm)
                     && self.agent.host.realm_has_unload_handlers(*realm)
+            })
+    }
+
+    /// The root document or a live in-process frame document holds an open
+    /// MessagePort whose other end is outside that document.
+    pub fn has_ports_entangled_elsewhere(&self) -> bool {
+        self.agent
+            .host
+            .realm_has_ports_entangled_elsewhere(self.top_realm)
+            || self.frame_realms.keys().any(|realm| {
+                self.agent.host.realm_execution_live(*realm)
+                    && self.agent.host.realm_has_ports_entangled_elsewhere(*realm)
             })
     }
 
@@ -15783,12 +15821,59 @@ impl RustExecutableDocument {
 
     fn drain_frame_location_navigations(&mut self) -> Result<(), HostError> {
         let mut navigations = Vec::new();
-        for (realm, mut owner) in self.frame_realms.clone() {
+        let mut owners = self.frame_realms.clone();
+        // A frame whose first navigation committed no document (HTTP 204/205,
+        // a download, or a fetch still in flight) stays on its initial
+        // about:blank document. That document's realm is not registered in
+        // frame_realms, so a navigation started from it (Location, or
+        // window.open(url, "_self")) was never taken and stayed queued. HTML:
+        // such a response ends that navigation only; the next one starts
+        // normally and, from the initial document, replaces its entry.
+        for (child, parent_realm, frame) in self.agent.host.frame_location_navigation_sources() {
+            if owners.contains_key(&child)
+                || owners
+                    .values()
+                    .any(|owner| owner.parent_realm == parent_realm && owner.frame == frame)
+                || !self
+                    .agent
+                    .host
+                    .automation_frame_child_live(parent_realm, frame, child)
+                || !self
+                    .agent
+                    .host
+                    .automation_dom(parent_realm)
+                    .is_some_and(|dom| {
+                        dom.borrow()
+                            .embedded_content_kind(frame)
+                            .is_some_and(|kind| kind.creates_initial_document())
+                    })
+            {
+                continue;
+            }
+            owners.insert(
+                child,
+                FrameRealm {
+                    execution: None,
+                    session: None,
+                    source: None,
+                    parent_realm,
+                    frame,
+                    committed_url: "about:blank".into(),
+                    post_load_ready: false,
+                    load_muted: false,
+                },
+            );
+        }
+        for (realm, mut owner) in owners {
+            // The uncommitted initial document of a frame (see above).
+            let initial_document = !self.frame_realms.contains_key(&realm);
             self.agent.host.activate_realm(realm)?;
             // History commits retain the frame's document. Consume these
             // before looking for a Location navigation, including when both
             // operations occurred in the same script task.
-            if let Some(update) = self.agent.host.take_navigation_history_update() {
+            if !initial_document
+                && let Some(update) = self.agent.host.take_navigation_history_update()
+            {
                 let native = self.agent.host.navigation_history_snapshot()?;
                 if let Some(selected) = update.entries.get(update.current).filter(|selected| {
                     native.entries.get(native.current).is_some_and(|current| {
@@ -15927,7 +16012,11 @@ impl RustExecutableDocument {
                     .clone()
                     .or_else(|| saved_request.and_then(|saved| saved.authority.clone()));
                 let referrer_policy = request.referrer_policy.or(referrer_policy);
-                let history = Some(self.agent.host.navigation_history_snapshot()?);
+                let history = if initial_document {
+                    self.agent.host.navigation_history_snapshot().ok()
+                } else {
+                    Some(self.agent.host.navigation_history_snapshot()?)
+                };
                 let session = owner.session.clone();
                 if let Some(selected) = self.automation_scope.as_ref()
                     && selected.realm == realm
@@ -15947,7 +16036,7 @@ impl RustExecutableDocument {
                     request.script_authority,
                     request.navigation_destination,
                     history,
-                    request.replace,
+                    request.replace || initial_document,
                     request.reload,
                     archived_source,
                     session,
@@ -26935,6 +27024,49 @@ mod tests {
         let mut page = RustExecutableDocument::load_with_environment("<script type=module src='https://example.test/a/main.js'></script><script type=module src='https://example.test/b/main.js'></script>", &resources, None, Some(Url::parse("https://example.test/").unwrap())).unwrap();
         assert!(page.diagnostics.is_empty(), "{:?}", page.diagnostics);
         assert_eq!(page.evaluate("a+'|'+b").unwrap(), "a|b");
+    }
+
+    #[test]
+    fn popup_sandbox_in_the_committed_policy_gates_the_constructed_document() {
+        // The worker constructs a root Document from the policy it holds
+        // (`oryn:csp-policy`). `popup` is what a parent adds for a popup of a
+        // sandboxed creator; the response itself carries no policy.
+        let load = |popup: &[Vec<String>]| {
+            let mut policy = crate::csp::CspPolicySet::from_headers("https://example.test/", &[]);
+            policy.apply_popup_sandbox(popup);
+            let resources = BTreeMap::from([(
+                "oryn:csp-policy".to_owned(),
+                serde_json::to_string(&policy).unwrap(),
+            )]);
+            let mut page = RustExecutableDocument::load_with_environment(
+                "<script>globalThis.ran=true</script>",
+                &resources,
+                None,
+                Some(Url::parse("https://example.test/").unwrap()),
+            )
+            .unwrap();
+            let ran = page.evaluate("String(globalThis.ran)").unwrap();
+            let gates = page.agent.host.active_sandbox_gates().unwrap();
+            (ran, page.diagnostics.is_empty(), gates)
+        };
+        // Creator sandboxed with allow-popups only: no scripts, no modals,
+        // no storage access, no automatic features.
+        let (ran, clean, gates) = load(&[vec!["allow-popups".to_owned()]]);
+        assert_eq!(ran, "undefined", "inline script must not run");
+        assert!(!clean, "the refusal is reported");
+        assert_eq!(gates, (false, false, false));
+        // Creator with allow-scripts: script runs, modals stay refused.
+        let (ran, clean, gates) =
+            load(&[vec!["allow-popups".to_owned(), "allow-scripts".to_owned()]]);
+        assert_eq!(ran, "true");
+        assert!(clean);
+        assert!(!gates.0 && !gates.1 && gates.2);
+        // No popup flags: nothing is gated by this policy.
+        let (ran, clean, free) = load(&[]);
+        assert_eq!(ran, "true");
+        assert!(clean);
+        assert!(free.2);
+        assert_ne!(free, (false, false, false));
     }
 
     #[test]

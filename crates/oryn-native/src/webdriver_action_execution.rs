@@ -955,6 +955,28 @@ fn pointer_input_snapshot(
     })
 }
 
+/// Interval between the samples of a timed pointer or wheel motion.
+const MOTION_FRAME_MS: u64 = 16;
+
+/// Progress of a timed motion `elapsed` into a nonzero `duration` (ms).
+///
+/// A motion is sampled once per frame interval, not once per poll: the page
+/// actor polls an action about every millisecond, and following the clock at
+/// that rate dispatched a run of intermediate moves whose number depended on
+/// how long each turn took. A motion of `duration` has `duration / 16`
+/// evenly spaced samples (at least one), the last of them at the end, so a
+/// move lasting one default tick is a single move to its destination. A late
+/// poll skips samples; it never adds any.
+fn sampled_progress(elapsed: Duration, duration: u64) -> f64 {
+    let elapsed = elapsed.as_millis();
+    if elapsed >= u128::from(duration) {
+        return 1.;
+    }
+    let steps = (duration / MOTION_FRAME_MS).max(1);
+    let step = elapsed * u128::from(steps) / u128::from(duration);
+    step as f64 / steps as f64
+}
+
 fn advance(
     motion: &mut Motion,
     elapsed: Duration,
@@ -985,7 +1007,7 @@ fn advance(
     let progress = if duration == 0 {
         1.
     } else {
-        (elapsed.as_secs_f64() / (duration as f64 / 1000.)).clamp(previous, 1.)
+        sampled_progress(elapsed, duration).clamp(previous, 1.)
     };
     if progress <= previous {
         return Ok(true);
@@ -1556,6 +1578,64 @@ mod tests {
         let before = page.evaluate("events.length").unwrap();
         cancel_actions(&mut page, &selected, &mut input).unwrap();
         assert_eq!(page.evaluate("events.length").unwrap(), before);
+    }
+
+    #[test]
+    fn timed_pointer_move_is_sampled_per_frame_not_per_poll() {
+        let mut page=RustExecutableDocument::load("<style>body{margin:0}</style><div id=t style='position:absolute;left:0;top:0;width:300px;height:100px'>target</div>").unwrap();
+        page.execute("globalThis.moves=[];document.getElementById('t').addEventListener('mousemove',e=>moves.push(e.clientX))").unwrap();
+        let selected = page
+            .automation_realms()
+            .into_iter()
+            .find(|entry| entry.parent_realm.is_none())
+            .unwrap();
+        let mut state = InputState::default();
+        let mut run = |json: &str, duration: u64, page: &mut RustExecutableDocument| {
+            let mut operation =
+                ActionExecution::new(request(json), selected.clone(), &mut state).unwrap();
+            let now = Instant::now();
+            // The page actor polls about once a millisecond.
+            for elapsed in 0..duration {
+                assert!(
+                    !operation
+                        .poll(page, &mut state, now + Duration::from_millis(elapsed))
+                        .unwrap()
+                );
+            }
+            for _ in 0..32 {
+                if operation
+                    .poll(page, &mut state, now + Duration::from_millis(duration))
+                    .unwrap()
+                {
+                    return;
+                }
+            }
+            panic!("timed pointer move did not finish");
+        };
+        // What testdriver sends for pointerMove(x, y): no duration on the
+        // move, and the default 16 ms tick as a pause on another source.
+        run(
+            r#"{"actions":[{"id":"n","type":"none","actions":[{"type":"pause","duration":16}]},{"id":"p","type":"pointer","actions":[{"type":"pointerMove","x":200,"y":20}]}]}"#,
+            16,
+            &mut page,
+        );
+        assert_eq!(page.evaluate("JSON.stringify(moves)").unwrap(), "[200]");
+        // A longer move has one sample per 16 ms, evenly spaced.
+        run(
+            r#"{"actions":[{"id":"p","type":"pointer","actions":[{"type":"pointerMove","x":100,"y":20,"duration":32}]}]}"#,
+            32,
+            &mut page,
+        );
+        assert_eq!(
+            page.evaluate("JSON.stringify(moves)").unwrap(),
+            "[200,150,100]"
+        );
+        assert_eq!(sampled_progress(Duration::from_micros(15_999), 16), 0.);
+        assert_eq!(sampled_progress(Duration::from_millis(16), 16), 1.);
+        assert_eq!(sampled_progress(Duration::from_millis(31), 31), 1.);
+        assert_eq!(sampled_progress(Duration::from_millis(24), 48), 1. / 3.);
+        assert_eq!(sampled_progress(Duration::from_millis(5), 5), 1.);
+        assert_eq!(sampled_progress(Duration::from_millis(4), 5), 0.);
     }
 
     #[test]

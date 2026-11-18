@@ -118,6 +118,9 @@ impl Roots {
                 None,
             );
             state.standalone_root = Some(realm);
+            // The auxiliary root's initial policy is its creator's, with the
+            // sandbox already dropped when the creator lets popups escape.
+            state.standalone_popup_sandbox = policy.popup_sandbox_directives();
             // Like a canonical PageRecord, the native navigable owns this
             // controller independently of its replaceable Document bindings.
             let controller = owned.standalone_page_controller(realm)?;

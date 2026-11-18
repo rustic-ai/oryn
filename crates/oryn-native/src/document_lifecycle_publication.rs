@@ -182,6 +182,9 @@ impl RustExecutableDocument {
             .get(&realm)
             .is_some_and(|pending| pending.stage.get() == 7)
         {
+            if realm != self.top_realm {
+                crate::native_timing::count("frame.load.queue_already_delivered", 1);
+            }
             return Ok(());
         }
         // Native ownership precedes DOMContentLoaded and all author checkpoints.
@@ -263,11 +266,21 @@ impl RustExecutableDocument {
             // once and now only has an unclosed author stream (no queued load
             // task) no longer holds its ancestors; a closed replacement stream
             // with a queued load keeps the barrier as before.
+            //
+            // HTML also delays the container's load while anything delays the
+            // load of the content document. A replacement stream that is
+            // closed, or still has input, events or scripts to run (a
+            // parser-blocking external script written before close()), has no
+            // queued load task yet but is not waiting for the author: it keeps
+            // the barrier until its own load is queued.
             if !self.pending_document_loads.contains_key(child)
                 && self
                     .frame_realms
                     .get(child)
                     .is_some_and(|owner| owner.post_load_ready)
+                && !self.frame_script_preparations.iter().any(|owner| {
+                    owner.load.realm == *child && owner.construction_pending(&self.agent.host)
+                })
             {
                 return false;
             }
@@ -325,6 +338,39 @@ impl RustExecutableDocument {
         }
         false
     }
+    /// Diagnostic only: which input of `document_load_barrier` holds a frame
+    /// document's load. The checks are the barrier's own, in its order,
+    /// except that a pending child document is reported last.
+    fn frame_load_barrier_reason(&self, realm: RealmId) -> &'static str {
+        if self.frame_resources_pending(Some(realm)) {
+            "frame.load_barrier.frame_resources"
+        } else if self.dynamic_stylesheets_pending(Some(realm)) {
+            "frame.load_barrier.dynamic_stylesheets"
+        } else if self.frame_scripts_pending(Some(realm)) {
+            "frame.load_barrier.frame_scripts"
+        } else if self.has_parser_async_modules(Some(realm)) {
+            "frame.load_barrier.parser_async_modules"
+        } else if self
+            .dynamic_scripts
+            .pending
+            .values()
+            .any(|(owner, prepared)| {
+                *owner == realm && self.agent.host.dynamic_script_is_current(*owner, prepared)
+            })
+        {
+            "frame.load_barrier.prepared_dynamic_scripts"
+        } else if self.agent.host.realm_has_pending_dynamic_scripts(realm) {
+            "frame.load_barrier.pending_dynamic_scripts"
+        } else if self.agent.host.realm_has_pending_images(realm) {
+            "frame.load_barrier.images"
+        } else if self.agent.host.realm_has_pending_frame_navigation(realm) {
+            "frame.load_barrier.frame_navigation"
+        } else if self.agent.host.realm_has_pending_stylesheet_events(realm) {
+            "frame.load_barrier.stylesheet_events"
+        } else {
+            "frame.load_barrier.child_document"
+        }
+    }
     pub(super) fn flush_document_loads(&mut self) -> Result<(), HostError> {
         self.poll_dynamic_stylesheets()?;
         // Preserve callers which already own a post-DOMContentLoaded barrier.
@@ -358,6 +404,9 @@ impl RustExecutableDocument {
                         continue;
                     }
                     if !self.document_publication_live(realm, &pending) {
+                        if realm != self.top_realm && pending.stage.get() < 4 {
+                            crate::native_timing::count("frame.load.dropped_before_window_load", 1);
+                        }
                         self.note_frame_load_stream_replacement(realm, &pending);
                         self.remove_document_publication(realm, &pending);
                         progressed = true;
@@ -374,6 +423,9 @@ impl RustExecutableDocument {
                         continue;
                     }
                     if pending.stage.get() == 2 && self.document_load_barrier(realm) {
+                        if realm != self.top_realm && crate::native_timing::enabled() {
+                            crate::native_timing::count(self.frame_load_barrier_reason(realm), 1);
+                        }
                         continue;
                     }
                     pending.active.set(true);
@@ -518,6 +570,9 @@ impl RustExecutableDocument {
                     // later document.open() streams of the same document.
                     if let Some(owner) = self.frame_realms.get_mut(&realm) {
                         owner.post_load_ready = true;
+                    }
+                    if realm != self.top_realm {
+                        crate::native_timing::count("frame.load.window_load_admitted", 1);
                     }
                     pending.stage.set(3);
                 }

@@ -595,6 +595,8 @@ impl BrowserContext {
             });
         }
         let mut csp = crate::csp::CspPolicySet::from_headers(url, headers);
+        // A candidate prerendered in a sandboxed popup is one of its Documents.
+        csp.apply_popup_sandbox(&self.page_popup_sandbox(page)?);
         let opaque = csp
             .sandbox()
             .is_some_and(|sandbox| !sandbox.allow_same_origin);

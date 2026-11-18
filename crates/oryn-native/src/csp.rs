@@ -149,6 +149,39 @@ pub struct SandboxFlags {
     pub allow_top_navigation_to_custom_protocols: bool,
 }
 
+impl SandboxFlags {
+    /// Every permission these flags grant is also granted by `other`.
+    pub(crate) fn no_looser_than(&self, other: &Self) -> bool {
+        [
+            (self.allow_scripts, other.allow_scripts),
+            (self.allow_same_origin, other.allow_same_origin),
+            (self.allow_forms, other.allow_forms),
+            (self.allow_popups, other.allow_popups),
+            (
+                self.allow_popups_to_escape_sandbox,
+                other.allow_popups_to_escape_sandbox,
+            ),
+            (self.allow_modals, other.allow_modals),
+            (
+                self.allow_storage_access_by_user_activation,
+                other.allow_storage_access_by_user_activation,
+            ),
+            (self.allow_downloads, other.allow_downloads),
+            (self.allow_top_navigation, other.allow_top_navigation),
+            (
+                self.allow_top_navigation_by_user_activation,
+                other.allow_top_navigation_by_user_activation,
+            ),
+            (
+                self.allow_top_navigation_to_custom_protocols,
+                other.allow_top_navigation_to_custom_protocols,
+            ),
+        ]
+        .iter()
+        .all(|(own, theirs)| !own || *theirs)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedTypesDirective {
     pub require_script: bool,
@@ -175,6 +208,31 @@ struct CspPolicy {
     directives: BTreeMap<String, Vec<String>>,
     source: String,
     serialized: String,
+}
+
+/// Source of the policies carrying a page's popup sandboxing flag set.
+pub(crate) const POPUP_SANDBOX_SOURCE: &str = "popup";
+
+impl CspPolicy {
+    /// Meta, report-only and unrecognized sources never sandbox a document.
+    fn enforces_sandbox(&self) -> bool {
+        self.disposition == CspDisposition::Enforce
+            && matches!(
+                self.source.as_str(),
+                "header" | "frame-container" | POPUP_SANDBOX_SOURCE
+            )
+            && self.directives.contains_key("sandbox")
+    }
+
+    /// Exactly what `apply_popup_sandbox` adds: one enforced `sandbox`
+    /// directive and nothing else.
+    fn is_popup_sandbox(&self) -> bool {
+        self.source == POPUP_SANDBOX_SOURCE
+            && self.disposition == CspDisposition::Enforce
+            && self.self_url.is_none()
+            && self.directives.len() == 1
+            && self.directives.contains_key("sandbox")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +362,89 @@ impl CspPolicySet {
             }
         }
         inherited
+    }
+
+    /// The `sandbox` token lists this policy enforces, one per policy: the
+    /// popup sandboxing flag set a new auxiliary page records at creation.
+    pub(crate) fn popup_sandbox_directives(&self) -> Vec<Vec<String>> {
+        self.policies
+            .iter()
+            .filter(|policy| policy.enforces_sandbox())
+            .map(|policy| policy.directives["sandbox"].clone())
+            .collect()
+    }
+
+    /// Add the page's popup sandboxing flag set to a root Document's policy.
+    /// Flags only intersect, so this can restrict and never relax; entries a
+    /// local document inherited from its predecessor are replaced, not stacked.
+    pub(crate) fn apply_popup_sandbox(&mut self, directives: &[Vec<String>]) {
+        if directives.is_empty() {
+            return;
+        }
+        self.policies
+            .retain(|policy| policy.source != POPUP_SANDBOX_SOURCE);
+        for tokens in directives {
+            let mut directive = BTreeMap::new();
+            directive.insert("sandbox".to_owned(), tokens.clone());
+            self.policies.push(CspPolicy {
+                self_url: None,
+                disposition: CspDisposition::Enforce,
+                directives: directive,
+                source: POPUP_SANDBOX_SOURCE.into(),
+                serialized: format!("sandbox {}", tokens.join(" ")).trim().into(),
+            });
+        }
+    }
+    /// Worker-side admission of the policy its parent installed for a root
+    /// Document built from a response. `expected` is the worker's own policy
+    /// derived from the response headers it received. The parent's policy
+    /// must contain exactly those header policies, name the same document,
+    /// and may add only the page's popup sandbox, which can restrict and
+    /// never relax. Anything else refuses the commit.
+    pub(crate) fn admit_parent_response_policy(
+        self,
+        expected: &Self,
+    ) -> Result<Self, &'static str> {
+        if !self.equivalent_response_policy(expected)
+            || self.header_policy_present != expected.header_policy_present
+        {
+            return Err("parent document policy does not match the response headers");
+        }
+        if self.document_url != expected.document_url
+            || self.policy_self_url != expected.policy_self_url
+        {
+            return Err("parent document policy names another document");
+        }
+        if self
+            .policies
+            .iter()
+            .any(|policy| policy.source != "header" && !policy.is_popup_sandbox())
+        {
+            return Err("parent document policy carries an unexpected policy");
+        }
+        let flags = self.sandbox();
+        if let Some(header) = expected.sandbox()
+            && !flags
+                .as_ref()
+                .is_some_and(|flags| flags.no_looser_than(&header))
+        {
+            return Err("parent document policy is looser than the response headers");
+        }
+        let opaque = flags.is_some_and(|flags| !flags.allow_same_origin);
+        let self_origin_admitted = match self.document_self_url.as_deref() {
+            // The local opaque marker of `set_document_self_origin`.
+            Some("data:,") => true,
+            Some(origin) => {
+                !opaque
+                    && Url::parse(origin).ok().map(|url| url.origin())
+                        == Url::parse(&self.document_url).ok().map(|url| url.origin())
+            }
+            None => !opaque && expected.document_self_url.is_none(),
+        };
+        if !self_origin_admitted {
+            return Err("parent document policy has another self origin");
+        }
+        Ok(self)
     }
     pub fn new(document_url: impl Into<String>) -> Self {
         Self {
@@ -705,11 +846,10 @@ impl CspPolicySet {
     }
 
     pub fn sandbox(&self) -> Option<SandboxFlags> {
-        let policies = self.policies.iter().filter(|policy| {
-            policy.disposition == CspDisposition::Enforce
-                && matches!(policy.source.as_str(), "header" | "frame-container")
-                && policy.directives.contains_key("sandbox")
-        });
+        let policies = self
+            .policies
+            .iter()
+            .filter(|policy| policy.enforces_sandbox());
         let mut result: Option<SandboxFlags> = None;
         for policy in policies {
             let tokens = &policy.directives["sandbox"];
@@ -2035,6 +2175,223 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn popup_sandbox_restricts_a_navigated_document_and_never_relaxes_it() {
+        let mut creator = super::CspPolicySet::new("https://creator.test/");
+        creator.install(
+            "sandbox allow-popups allow-scripts",
+            super::CspDisposition::Enforce,
+            "frame-container",
+        );
+        creator.install_meta("sandbox allow-forms");
+        creator.install("sandbox", super::CspDisposition::Report, "header");
+        let recorded = creator
+            .initial_auxiliary_policy()
+            .popup_sandbox_directives();
+        assert_eq!(
+            recorded,
+            vec![vec!["allow-popups".to_owned(), "allow-scripts".to_owned()]],
+            "only enforced sandbox policies are recorded"
+        );
+
+        // A response without any policy of its own.
+        let mut plain = super::CspPolicySet::from_headers("https://example.test/", &[]);
+        plain.apply_popup_sandbox(&recorded);
+        let flags = plain.sandbox().unwrap();
+        assert!(flags.allow_popups && flags.allow_scripts);
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_modals);
+        assert!(!flags.allow_downloads && !flags.allow_top_navigation);
+        assert!(!plain.has_header_policy(), "not a response policy");
+        assert!(
+            plain.equivalent_response_policy(&super::CspPolicySet::from_headers(
+                "https://example.test/",
+                &[]
+            )),
+            "the worker's header-only snapshot still confirms"
+        );
+
+        // The response's own sandbox and the popup's intersect.
+        let headers = vec![(
+            "content-security-policy".to_owned(),
+            "sandbox allow-scripts allow-same-origin allow-forms".to_owned(),
+        )];
+        let mut own = super::CspPolicySet::from_headers("https://example.test/", &headers);
+        own.apply_popup_sandbox(&recorded);
+        let flags = own.sandbox().unwrap();
+        assert!(flags.allow_scripts);
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_popups);
+        assert!(
+            own.equivalent_response_policy(&super::CspPolicySet::from_headers(
+                "https://example.test/",
+                &headers
+            ))
+        );
+
+        // Round trip through the worker snapshot, as frames and local
+        // documents of the popup receive it; re-applying does not stack.
+        let snapshot = plain.worker_snapshot();
+        assert_eq!(snapshot.policy_sources, vec![super::POPUP_SANDBOX_SOURCE]);
+        let mut restored = super::CspPolicySet::from_agent_policy(&snapshot);
+        assert_eq!(restored.sandbox(), plain.sandbox());
+        restored.apply_popup_sandbox(&recorded);
+        assert_eq!(restored.policies.len(), 1);
+        // A popup opened by the navigated document is still sandboxed.
+        assert_eq!(
+            restored
+                .initial_auxiliary_policy()
+                .popup_sandbox_directives(),
+            recorded
+        );
+
+        // No recorded flags: nothing is added.
+        let mut untouched = super::CspPolicySet::from_headers("https://example.test/", &[]);
+        untouched.apply_popup_sandbox(&[]);
+        assert!(untouched.sandbox().is_none() && untouched.is_empty());
+
+        // The creator may let its popups escape: nothing is recorded.
+        let mut escaping = super::CspPolicySet::new("https://creator.test/");
+        escaping.install(
+            "sandbox allow-popups allow-popups-to-escape-sandbox",
+            super::CspDisposition::Enforce,
+            "frame-container",
+        );
+        assert!(
+            escaping
+                .initial_auxiliary_policy()
+                .popup_sandbox_directives()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn worker_admits_only_the_header_policy_plus_popup_sandbox_from_its_parent() {
+        let url = "https://example.test/";
+        let headers = vec![(
+            "content-security-policy".to_owned(),
+            "sandbox allow-scripts allow-same-origin allow-forms; script-src 'self'".to_owned(),
+        )];
+        let popup = vec![vec!["allow-popups".to_owned(), "allow-scripts".to_owned()]];
+        // What the parent publishes: header policy, popup flags, self origin.
+        let parent = |headers: &[(String, String)], popup: &[Vec<String>], origin: &str| {
+            let mut policy = super::CspPolicySet::from_headers(url, headers);
+            policy.apply_popup_sandbox(popup);
+            policy.set_document_self_origin(origin);
+            policy
+        };
+        let worker = |headers: &[(String, String)]| super::CspPolicySet::from_headers(url, headers);
+
+        // No popup flags: the parent's policy is the header policy.
+        let plain = parent(&headers, &[], "https://example.test")
+            .admit_parent_response_policy(&worker(&headers))
+            .unwrap();
+        assert!(plain.sandbox().unwrap().allow_forms);
+        assert!(
+            parent(&[], &[], "https://example.test")
+                .admit_parent_response_policy(&worker(&[]))
+                .unwrap()
+                .sandbox()
+                .is_none()
+        );
+
+        // Popup flags are admitted and only restrict.
+        let admitted = parent(&headers, &popup, "null")
+            .admit_parent_response_policy(&worker(&headers))
+            .unwrap();
+        let flags = admitted.sandbox().unwrap();
+        assert!(flags.allow_scripts);
+        assert!(!flags.allow_same_origin && !flags.allow_forms && !flags.allow_popups);
+        assert!(!flags.allow_modals && !flags.allow_storage_access_by_user_activation);
+        let admitted = parent(&[], &[vec!["allow-popups".to_owned()]], "null")
+            .admit_parent_response_policy(&worker(&[]))
+            .unwrap();
+        assert!(!admitted.sandbox().unwrap().allow_scripts);
+
+        // Header substitution, in either direction.
+        let other = vec![(
+            "content-security-policy".to_owned(),
+            "script-src 'none'".to_owned(),
+        )];
+        for (sent, kept) in [(&headers, &other), (&other, &headers)] {
+            assert!(
+                parent(sent, &popup, "null")
+                    .admit_parent_response_policy(&worker(kept))
+                    .is_err()
+            );
+        }
+        assert!(
+            parent(&[], &popup, "null")
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err(),
+            "the parent dropped the response policy"
+        );
+        assert!(
+            parent(&headers, &popup, "null")
+                .admit_parent_response_policy(&worker(&[]))
+                .is_err(),
+            "the parent added a response policy"
+        );
+
+        // A looser policy: the header sandbox removed or widened.
+        let mut looser = parent(&headers, &[], "https://example.test");
+        looser.policies[0].directives.remove("sandbox");
+        assert!(
+            looser
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err()
+        );
+        let mut widened = parent(&headers, &[], "https://example.test");
+        widened.policies[0]
+            .directives
+            .get_mut("sandbox")
+            .unwrap()
+            .push("allow-modals".into());
+        assert!(
+            widened
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err()
+        );
+
+        // Anything besides header policies and the popup sandbox.
+        let mut meta = parent(&headers, &popup, "null");
+        meta.install_meta("script-src 'none'");
+        assert!(
+            meta.admit_parent_response_policy(&worker(&headers))
+                .is_err()
+        );
+        let mut directive = parent(&headers, &popup, "null");
+        directive
+            .policies
+            .last_mut()
+            .unwrap()
+            .directives
+            .insert("script-src".into(), vec!["*".into()]);
+        assert!(
+            directive
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err()
+        );
+
+        // Another document, or a self origin the flags do not allow.
+        let mut moved = parent(&headers, &popup, "null");
+        moved.document_url = "https://other.test/".into();
+        assert!(
+            moved
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err()
+        );
+        assert!(
+            parent(&headers, &popup, "https://example.test")
+                .admit_parent_response_policy(&worker(&headers))
+                .is_err(),
+            "a sandboxed-origin Document cannot keep a tuple self origin"
+        );
+        assert!(
+            parent(&[], &[], "https://other.test")
+                .admit_parent_response_policy(&worker(&[]))
+                .is_err()
+        );
+    }
+
     #[test]
     fn storage_access_sandbox_flag_is_conjoined_and_round_trips() {
         let allowed = super::CspPolicySet::from_headers(

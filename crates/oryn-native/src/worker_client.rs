@@ -410,6 +410,29 @@ impl PageNetworkBroker {
     }
 }
 
+/// HTML navigation ("create navigation params by fetching"): a top-level
+/// response whose Cross-Origin-Opener-Policy is not `unsafe-none` is a network
+/// error when the browsing context was created with sandboxing flags. For a
+/// page those are the popup sandboxing flags recorded from its creator; a
+/// response cannot both be given a clean browsing context group and stay
+/// sandboxed. Only responses that create a Document are concerned.
+fn sandboxed_opener_policy_error(
+    popup_sandbox: &[Vec<String>],
+    status: u16,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    if !popup_sandbox.is_empty()
+        && crate::frame_embedding::creates_document(status, headers)
+        && crate::browsing_groups::Coop::from_headers(headers)
+            != crate::browsing_groups::Coop::UnsafeNone
+    {
+        return Err(
+            "Cross-Origin-Opener-Policy response blocked in a sandboxed browsing context".into(),
+        );
+    }
+    Ok(())
+}
+
 impl NetworkBroker for PageNetworkBroker {
     fn send(&self, request: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
         let _admission = self.authority.admit(Some(request.request_id))?;
@@ -435,6 +458,14 @@ impl NetworkBroker for PageNetworkBroker {
         self.ensure_bound()?;
         if let Some(source) = &source {
             source.headers(response.status, &response.headers)?;
+        }
+        if request.security.kind == CookieRequestKind::Document {
+            let popup_sandbox = self
+                .context_owner()?
+                .page_popup_sandbox(self.page_id)
+                .map_err(|error| NetworkError::Transport(error.to_string()))?;
+            sandboxed_opener_policy_error(&popup_sandbox, response.status, &response.headers)
+                .map_err(NetworkError::Transport)?;
         }
         if request.security.kind == CookieRequestKind::Frame
             && crate::frame_embedding::creates_document(response.status, &response.headers)
@@ -546,6 +577,27 @@ impl NetworkBroker for PageNetworkBroker {
                         let _ = sender.blocking_send(NetworkEvent::Failed {
                             request_id,
                             error: error.to_string().into(),
+                        });
+                        return;
+                    }
+                    // Before any response policy grant is admitted for commit.
+                    if request_kind == CookieRequestKind::Document
+                        && let Err(error) = context
+                            .page_popup_sandbox(route.page_id)
+                            .map_err(|error| error.to_string())
+                            .and_then(|popup_sandbox| {
+                                sandboxed_opener_policy_error(
+                                    &popup_sandbox,
+                                    *status,
+                                    &response_headers,
+                                )
+                            })
+                    {
+                        let _ = route.inner.cancel_operation(request_id);
+                        drop(context);
+                        let _ = sender.blocking_send(NetworkEvent::Failed {
+                            request_id,
+                            error: error.into(),
                         });
                         return;
                     }
@@ -803,6 +855,7 @@ impl BoundWorkerRoute {
                 })?;
                 // Keep revocation serialized through native policy publication.
                 // An admitted request alone does not prevent route retirement.
+                let mut installed = None;
                 state
                     .response_policies
                     .commit(
@@ -811,11 +864,21 @@ impl BoundWorkerRoute {
                         &document_url,
                         &headers,
                         |source, url, values| {
-                            context.commit_navigation_response_policy(page_id, source, url, values)
+                            installed = Some(context.commit_navigation_response_document(
+                                page_id, source, url, values,
+                            )?);
+                            Ok(())
                         },
                     )
                     .map_err(|error| self.response_policy_error(error))?;
-                Ok(ContextServiceResponse::DocumentSecurityInstalled)
+                // The worker holds what the parent published, not a policy it
+                // derived from the headers on its own.
+                let policy = installed.ok_or_else(|| {
+                    RuntimeError::ProtocolViolation(
+                        "navigation response commit published no policy".into(),
+                    )
+                })?;
+                Ok(ContextServiceResponse::DocumentPolicyCommitted { policy })
             }
             ContextServiceRequest::DiscardNavigationResponsePolicy { page_id, token } => {
                 self.context.ensure_page_admitted()?;
@@ -4371,6 +4434,30 @@ pub fn resident_bytes(pid: u32) -> Result<usize, RuntimeError> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn opener_policy_response_is_refused_only_in_a_sandboxed_popup() {
+        use super::sandboxed_opener_policy_error as check;
+        let header =
+            |value: &str| vec![("Cross-Origin-Opener-Policy".to_owned(), value.to_owned())];
+        let flags = vec![vec!["allow-popups".to_owned(), "allow-scripts".to_owned()]];
+        let unsandboxed: Vec<Vec<String>> = Vec::new();
+        for value in [
+            "same-origin",
+            "same-origin-allow-popups",
+            "noopener-allow-popups",
+        ] {
+            assert!(check(&flags, 200, &header(value)).is_err(), "{value}");
+            assert!(check(&unsandboxed, 200, &header(value)).is_ok(), "{value}");
+        }
+        // `sandbox` with no allow tokens is still a non-empty flag set.
+        assert!(check(&[Vec::new()], 200, &header("same-origin")).is_err());
+        assert!(check(&flags, 200, &header("unsafe-none")).is_ok());
+        assert!(check(&flags, 200, &header("not-a-policy")).is_ok());
+        assert!(check(&flags, 200, &[]).is_ok());
+        // No Document is created, so there is nothing to refuse.
+        assert!(check(&flags, 204, &header("same-origin")).is_ok());
+        assert!(check(&flags, 302, &header("same-origin")).is_ok());
+    }
+    #[test]
     fn native_deadline_ownership_does_not_change_legacy_transport_budgets() {
         use crate::navigation_control::{
             NavigationCommand, NavigationId, NavigationRequest, PageLoadStrategy,
@@ -5858,7 +5945,7 @@ mod tests {
                     }
                 )
                 .unwrap(),
-            ContextServiceResponse::DocumentSecurityInstalled
+            ContextServiceResponse::DocumentPolicyCommitted { .. }
         ));
         token.committed();
         context
@@ -6105,7 +6192,10 @@ mod tests {
         let parked = context.park_initial_document(page_id).unwrap();
         assert!(matches!(
             router.request_routed(Some(&identity), request()).unwrap(),
-            ContextServiceResponse::DocumentSecurityInstalled
+            ContextServiceResponse::DocumentPolicyCommitted { policy }
+                if policy.equivalent_response_policy(
+                    &crate::csp::CspPolicySet::from_headers(url, &headers)
+                )
         ));
         context
             .verify_document_security(page_id, url, &headers)

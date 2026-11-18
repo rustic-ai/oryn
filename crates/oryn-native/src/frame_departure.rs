@@ -27,17 +27,22 @@ pub(super) struct Guard {
     frame: NodeId,
     previous: RealmId,
     parent_identity: (NodeId, u64, u64, bool),
+    // The embedding document's load cancellation epoch when this navigation
+    // started. Window.stop() advances the epoch: it cancels this navigation
+    // only when it ran after the navigation began. A navigation or traversal
+    // started after a stop records the advanced epoch and proceeds.
+    parent_stop_epoch: Option<u64>,
     previous_identity: (NodeId, u64, u64, bool),
     connection: Option<u64>,
     navigation: Arc<()>,
 }
 impl Guard {
-    fn current(&self, host: &RawV8Host) -> bool {
+    pub(super) fn current(&self, host: &RawV8Host) -> bool {
         host.automation_realm_identity(self.parent) == Some(self.parent_identity)
             && host.automation_realm_identity(self.previous) == Some(self.previous_identity)
             && host.automation_frame_generation(self.parent, self.frame) == self.connection
             && host.automation_frame_live(self.parent, self.frame)
-            && !host.realm_document_load_stopped(self.parent)
+            && host.document_load_cancellation_epoch(self.parent) == self.parent_stop_epoch
             && host.automation_dom(self.parent).is_some_and(|dom| {
                 dom.borrow()
                     .frame_navigation_identity_is_current(self.frame, &self.navigation)
@@ -64,6 +69,11 @@ pub(super) struct Departure {
     canceled: bool,
 }
 impl Departure {
+    /// Still owned by the frame navigation that started it: the embedding
+    /// document was not replaced, reopened or stopped since.
+    pub(super) fn current(&self, host: &RawV8Host) -> bool {
+        self.guard.current(host)
+    }
     pub(super) fn cancel(&mut self, host: &RawV8Host) {
         self.canceled = true;
         // Dropping an unfinished receipt cancels its callbacks and unload guards.
@@ -252,6 +262,7 @@ impl RustExecutableDocument {
             .host
             .automation_realm_identity(parent)
             .ok_or_else(|| HostError::Execution("frame departure parent missing".into()))?;
+        let parent_stop_epoch = self.agent.host.document_load_cancellation_epoch(parent);
         let previous_identity = self
             .agent
             .host
@@ -337,6 +348,7 @@ impl RustExecutableDocument {
                     frame,
                     previous,
                     parent_identity,
+                    parent_stop_epoch,
                     previous_identity,
                     connection,
                     navigation,
@@ -517,6 +529,60 @@ mod tests {
         );
         assert!(page.frame_departures.is_empty());
         assert!(page.completed_frame_departures.is_empty());
+    }
+    // Window.stop() in the embedding document cancels the departure in flight
+    // (the document's stop flag stays set afterwards); a frame navigation
+    // started after that stop records the advanced cancellation epoch and
+    // runs to its commit.
+    #[test]
+    fn parent_stop_cancels_departure_in_flight_but_not_a_later_frame_navigation() {
+        let mut page = RustExecutableDocument::load(
+            "<!doctype html><iframe id=f srcdoc='<p>old</p>'></iframe>",
+        )
+        .unwrap();
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        page.agent.host.execute("globalThis.calls=[];const f=document.getElementById('f'),w=f.contentWindow;w.onpageswap=()=>calls.push('swap');w.onpagehide=()=>calls.push('hide');f.srcdoc='<p>stopped</p>'").unwrap();
+        PAUSE_AFTER_SWAP.with(|pause| pause.set(true));
+        page.drain_dynamic_frames().unwrap();
+        assert_eq!(page.frame_departures.len(), 1);
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        page.agent.host.execute("stop()").unwrap();
+        for pending in page.frame_departures.values_mut() {
+            pending.retry = None;
+        }
+        page.drain_dynamic_frames().unwrap();
+        assert!(page.frame_departures.is_empty());
+        assert!(page.completed_frame_departures.is_empty());
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string(
+                    "calls.join()+':'+f.contentDocument.querySelector('p').textContent"
+                )
+                .unwrap(),
+            "swap:old"
+        );
+
+        assert!(page.agent.host.realm_document_load_stopped(page.top_realm));
+        page.agent.host.execute("f.srcdoc='<p>after</p>'").unwrap();
+        for _ in 0..64 {
+            for pending in page.frame_departures.values_mut() {
+                pending.retry = None;
+            }
+            page.drain_tasks().unwrap();
+            if page.frame_departures.is_empty() && !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string("f.contentDocument.querySelector('p').textContent")
+                .unwrap(),
+            "after"
+        );
     }
     #[test]
     fn ready_frame_current_and_suffix_survive_preparation_failure() {

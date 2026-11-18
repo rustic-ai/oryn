@@ -2246,6 +2246,7 @@ mod related_actor {
                     creator: None,
                     target_name: String::new(),
                     sandbox_navigator: None,
+                    popup_sandbox: Vec::new(),
                     hidden_prerender: false,
                 })
                 .unwrap();
@@ -2846,6 +2847,7 @@ mod related_actor {
                                 creator: None,
                                 target_name: String::new(),
                                 sandbox_navigator: None,
+                                popup_sandbox: Vec::new(),
                                 hidden_prerender: false,
                             })
                             .is_err()
