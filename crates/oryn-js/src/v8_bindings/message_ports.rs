@@ -92,10 +92,44 @@ pub(super) fn detach(state: &V8BindingState, id: u64, port: &Port) {
         .platform_objects
         .borrow_mut()
         .insert(id, PlatformObjectRecord::DetachedMessagePort);
+    // Tasks queued for the old wrapper have not started, so they follow the
+    // endpoint: its queue is rescheduled by the recipient's start(), and a
+    // close event that had not fired yet is owed to the port's next owner.
+    let close_queued = drop_queued_tasks(state, id);
     let mut endpoint = port.borrow_mut();
     endpoint.owner = RcWeak::new();
     endpoint.started = false;
     endpoint.scheduled = 0;
+    if close_queued {
+        endpoint.peer_close_pending = true;
+    }
+}
+
+/// Remove the message and close tasks queued on `state` for port `id`, whose
+/// record is being detached (transfer) or released (collected wrapper).
+/// Returns whether a close event was among them. A parked dispatch (a message
+/// task that already started) keeps its resume task: it owns its target.
+fn drop_queued_tasks(state: &V8BindingState, id: u64) -> bool {
+    let parked = state
+        .message_port_dispatches
+        .try_borrow()
+        .map_or(true, |dispatches| dispatches.contains_key(&id));
+    let Ok(mut tasks) = state.deferred_platform_tasks.try_borrow_mut() else {
+        return false;
+    };
+    let mut close_queued = false;
+    tasks.retain(|task| match task {
+        DeferredPlatformTask::PortMessage { port_id } if *port_id == id => parked,
+        DeferredPlatformTask::Event {
+            target_id,
+            event_type: "close",
+        } if *target_id == id => {
+            close_queued = true;
+            false
+        }
+        _ => true,
+    });
+    close_queued
 }
 
 /// Sender half of a transfer between two pages hosted by this isolate. The
@@ -318,6 +352,9 @@ pub(super) fn start(state: &V8BindingState, id: u64) -> Result<(), V8BindingErro
 fn disentangle(port: &Port, discard: bool) {
     let remote = port.borrow_mut().remote.take();
     let native = remote.is_some();
+    // Whether the message service accepted the closure: it then reports it to
+    // the peer, behind any message still queued for that peer.
+    let mut reported = false;
     if let Some(remote) = remote {
         // An offer that was never claimed is not bound to any page: only its
         // sender may dispose of it, as a discarded transfer.
@@ -328,7 +365,7 @@ fn disentangle(port: &Port, discard: bool) {
         } else {
             crate::message_wire::MessageRequest::ClosePort { port: remote.token }
         };
-        let _ = remote.transport.request(request);
+        reported = remote.transport.request(request).is_ok();
     }
     let (peer, discarded) = {
         let mut endpoint = port.borrow_mut();
@@ -353,7 +390,14 @@ fn disentangle(port: &Port, discard: bool) {
         {
             let mut endpoint = peer.borrow_mut();
             endpoint.peer = RcWeak::new();
-            endpoint.peer_closed = true;
+            // A native peer learns of the closure from the message service
+            // (`deliver` sets `peer_closed` with the report). Until then it
+            // can still receive queued messages and its close event, so it
+            // stays an active listener target and is not collected early.
+            // A port that was never started is not polled for that report.
+            if !reported || !endpoint.started {
+                endpoint.peer_closed = true;
+            }
             if !native {
                 endpoint.peer_close_pending = true;
             }
@@ -578,6 +622,12 @@ pub(super) fn deliver(
     let (port, delivery) = if let Some(resumed) = resumed {
         resumed
     } else {
+        // A port's record is removed only when its wrapper was collected
+        // (`release_collected`). A task queued for that wrapper has no target
+        // left and nothing can observe it: drop it instead of failing the realm.
+        if !state.platform_objects.borrow().contains_key(&id) {
+            return Ok(());
+        }
         let Some(port) = endpoint(state, id)? else {
             return Ok(());
         };
@@ -799,6 +849,10 @@ pub(super) fn release_collected(state: &V8BindingState, id: u64) {
     if owned {
         disentangle(&port, true);
         state.platform_objects.borrow_mut().remove(&id);
+        // A message or close task can have been queued for this port after
+        // its wrapper died and before this release ran (the finalizer only
+        // queues the release). Those tasks name a record that is now gone.
+        drop_queued_tasks(state, id);
     }
 }
 

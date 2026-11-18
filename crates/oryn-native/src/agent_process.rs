@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 fn failure(error: impl std::fmt::Display) -> WorkerError {
     WorkerError::new("OperationError", error.to_string())
 }
+/// Events the child's pump takes from the agent mailbox per control frame.
+#[cfg(feature = "v8-host")]
+const EVENT_BATCH: usize = 32;
 
 /// One native isolate serializes callbacks, while the cancellation socket stays
 /// independent of the request mutex so teardown can wake a blocked import.
@@ -44,12 +47,6 @@ impl WorkerTransport for ChildServices {
         if self.retired.load(Ordering::Acquire) {
             return Err(failure("agent service route retired"));
         }
-        let id = self
-            .next
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| failure("agent service IDs exhausted"))?;
         let mut stream = self
             .stream
             .lock()
@@ -57,6 +54,16 @@ impl WorkerTransport for ChildServices {
         if self.retired.load(Ordering::Acquire) {
             return Err(failure("agent service route retired"));
         }
+        // The parent closes this route on an identity that does not increase.
+        // The agent thread and its loader threads share the stream, so the
+        // identity is taken only by the thread that writes next: one taken
+        // before waiting for the stream can be overtaken by a later one.
+        let id = self
+            .next
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| failure("agent service IDs exhausted"))?;
         write_frame(&mut *stream, &ServiceRequest { id, request }).map_err(|error| {
             self.retire();
             failure(error)
@@ -208,9 +215,10 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
                 let result = pump_process
                     .lock()
                     .map_err(|_| failure("agent process poisoned"))
-                    .and_then(|mut process| process.poll(32));
+                    .and_then(|mut process| process.poll(EVENT_BATCH));
                 match result {
                     Ok(events) if !events.is_empty() => {
+                        let more = events.len() >= EVENT_BATCH;
                         let closed = events
                             .iter()
                             .any(|event| matches!(event, AgentEvent::Closed));
@@ -224,6 +232,13 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
                         }
                         if written.is_err() || closed {
                             break;
+                        }
+                        if more {
+                            // A full batch means the mailbox may hold more.
+                            // Pausing here bounds delivery at one batch per
+                            // pause and lets a burst of worker messages fill
+                            // the mailbox, whose overflow is a refused event.
+                            continue;
                         }
                     }
                     Ok(_) => {}
@@ -706,6 +721,10 @@ impl AgentChildProcess {
                             break;
                         }
                         if request.id <= previous {
+                            route_failed(
+                                "service_order",
+                                &failure("agent service request identity did not increase"),
+                            );
                             let _ = stream.shutdown(Shutdown::Both);
                             break;
                         }
@@ -949,6 +968,45 @@ mod tests {
         );
         assert!(client.retired.load(Ordering::Acquire));
         thread.join().unwrap();
+    }
+    #[test]
+    fn service_request_identity_is_taken_only_while_holding_the_stream() {
+        let (client, mut parent) = UnixStream::pair().unwrap();
+        let client = Arc::new(ChildServices::new(client).unwrap());
+        // Another thread's request owns the stream.
+        let held = client.stream.lock().unwrap();
+        let callers = (0..2)
+            .map(|_| {
+                let caller = client.clone();
+                std::thread::spawn(move || {
+                    caller
+                        .request(AgentServiceRequest::PlatformPoll { max: 1 })
+                        .is_ok()
+                })
+            })
+            .collect::<Vec<_>>();
+        std::thread::sleep(Duration::from_millis(50));
+        // Waiting requests hold no identity yet, so whichever takes the
+        // stream first also sends the lower one.
+        assert_eq!(client.next.load(Ordering::Acquire), 1);
+        drop(held);
+        for expected in 1..=2u64 {
+            let request: ServiceRequest = read_frame(&mut parent).unwrap();
+            assert_eq!(request.id, expected);
+            write_frame(
+                &mut parent,
+                &ServiceResponse {
+                    id: request.id,
+                    result: Ok(AgentServiceResponse::Done),
+                },
+            )
+            .unwrap();
+            let receipt: ServiceReceipt = read_frame(&mut parent).unwrap();
+            assert_eq!(receipt.received_id, expected);
+        }
+        for caller in callers {
+            assert!(caller.join().unwrap());
+        }
     }
     struct Backend;
     impl WorkerTransport for Backend {

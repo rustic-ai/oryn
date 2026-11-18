@@ -184,6 +184,9 @@ pub(crate) struct ServiceRegistry {
     message_jobs: std::sync::atomic::AtomicUsize,
     message_bytes: std::sync::atomic::AtomicUsize,
     jobs: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Registrations whose activation was handed to a retained job because
+    /// the version that asked cannot run it on its own request.
+    detached_activations: Mutex<std::collections::BTreeSet<RegistrationId>>,
     updates: Mutex<std::collections::BTreeSet<u64>>,
     updates_changed: std::sync::Condvar,
 }
@@ -454,6 +457,28 @@ fn registration_lineage() -> Result<String, WorkerError> {
 fn error(message: impl Into<String>) -> WorkerError {
     WorkerError::new("InvalidStateError", message)
 }
+thread_local! {
+    /// The registry and agent whose synchronous service request this thread
+    /// is answering. The agent's own thread is blocked until the answer is
+    /// written, so nothing reached from here may wait for that agent.
+    static SERVICE_REQUESTER: std::cell::Cell<Option<(usize, AgentId)>> =
+        const { std::cell::Cell::new(None) };
+}
+struct ServiceRequesterScope(Option<(usize, AgentId)>);
+impl ServiceRequesterScope {
+    fn enter(registry: &ServiceRegistry, owner: &AgentOwner) -> Self {
+        let requester = match owner {
+            AgentOwner::Agent(agent) => Some((registry as *const ServiceRegistry as usize, *agent)),
+            _ => None,
+        };
+        Self(SERVICE_REQUESTER.with(|slot| slot.replace(requester)))
+    }
+}
+impl Drop for ServiceRequesterScope {
+    fn drop(&mut self) {
+        SERVICE_REQUESTER.with(|slot| slot.set(self.0));
+    }
+}
 impl ServiceRegistry {
     pub(crate) fn new(context: &BrowserContext) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
@@ -472,6 +497,7 @@ impl ServiceRegistry {
             message_jobs: std::sync::atomic::AtomicUsize::new(0),
             message_bytes: std::sync::atomic::AtomicUsize::new(0),
             jobs: Mutex::new(Vec::new()),
+            detached_activations: Mutex::new(Default::default()),
             updates: Mutex::new(Default::default()),
             updates_changed: std::sync::Condvar::new(),
         })
@@ -707,6 +733,7 @@ impl ServiceRegistry {
         request: ServiceRequest,
         network: SharedNetworkBroker,
     ) -> Result<ServiceResponse, WorkerError> {
+        let _requester = ServiceRequesterScope::enter(self, &owner);
         let context = self.context()?;
         let (partition, origin, policy) = context.native_worker_authority(&owner)?;
         if !context.worker_secure_context(&owner)? {
@@ -3200,15 +3227,15 @@ impl ServiceRegistry {
                 let cleanup = value.cleanup_clone();
                 let result = (|| {
                     let id = registry.id()?;
-                    let lease = {
+                    let lease = registry.reserve_after_activation(agent, || {
                         let state = registry.state()?;
                         let entry = state
                             .versions
                             .get(&agent)
                             .filter(|entry| entry.snapshot.version_id == version)
                             .ok_or_else(|| error("profile service version replaced"))?;
-                        registry.reserve_version_event(&state, agent, entry, true)?
-                    };
+                        registry.reserve_version_event(&state, agent, entry, true)
+                    })?;
                     registry.dispatch_reserved_admitted(
                         AgentCommand::ServiceMessage { id, source, value },
                         id,
@@ -3609,26 +3636,67 @@ impl ServiceRegistry {
         id: u64,
         source_owner: Option<&AgentOwner>,
     ) -> Result<AgentEvent, WorkerError> {
-        let lease = {
+        let track = !matches!(
+            &command,
+            AgentCommand::Lifecycle {
+                event: LifecycleEvent::Install | LifecycleEvent::Activate,
+                ..
+            }
+        );
+        let lease = self.reserve_after_activation(agent, || {
             let state = self.state()?;
             let version = state
                 .versions
                 .get(&agent)
                 .ok_or_else(|| error("unknown service version"))?;
-            self.reserve_version_event(
-                &state,
-                agent,
-                version,
-                !matches!(
-                    &command,
-                    AgentCommand::Lifecycle {
-                        event: LifecycleEvent::Install | LifecycleEvent::Activate,
-                        ..
-                    }
-                ),
-            )?
-        };
+            self.reserve_version_event(&state, agent, version, track)
+        })?;
         self.dispatch_reserved(command, id, source_owner, lease)
+    }
+    /// Text owned by ServiceJobCoordinator::retain_event_for_lifetime.
+    fn activation_pending(failure: &WorkerError) -> bool {
+        failure.message.ends_with("service activation in progress")
+    }
+    /// An event for a version whose registration is between `activating` and
+    /// its first ready work is not refused: a message posted to that worker
+    /// must still be delivered. Reserve it once the activation has published
+    /// active-work readiness, within the service event deadline. Never called
+    /// while holding registry state.
+    fn reserve_after_activation(
+        &self,
+        agent: AgentId,
+        mut reserve: impl FnMut() -> Result<ServiceEventLease, WorkerError>,
+    ) -> Result<ServiceEventLease, WorkerError> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let mut retries = 0u64;
+        let reserved = loop {
+            match reserve() {
+                Err(failure)
+                    if Self::activation_pending(&failure)
+                        && !self.retired.load(Ordering::Acquire)
+                        && Instant::now() < deadline =>
+                {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                reserved => break reserved,
+            }
+        };
+        if retries > 0 || reserved.is_err() {
+            // Diagnostic only: an event that waited for, or was refused
+            // before, dispatch has no `service_event` end record otherwise.
+            crate::agent_timing::failure_point(
+                "service_event",
+                serde_json::json!({"agent":agent.0,"agent_kind":"service","stage":"reserve",
+                    "retries":retries,"waited_ms":started.elapsed().as_millis() as u64,
+                    "ok":reserved.is_ok(),
+                    "outcome_class":reserved.as_ref().err()
+                        .map(|failure| crate::agent_timing::error_class(&failure.name)),
+                    "error_bytes":reserved.as_ref().err().map(|failure| failure.message.len())}),
+            );
+        }
+        reserved
     }
     fn dispatch_reserved(
         &self,
@@ -4107,7 +4175,83 @@ impl ServiceRegistry {
         state.activation_watches.insert(id, watch);
         Ok(())
     }
+    /// The agent whose synchronous request to this registry the current
+    /// thread is answering, if any.
+    fn service_requester(&self) -> Option<AgentId> {
+        SERVICE_REQUESTER
+            .with(|slot| slot.get())
+            .filter(|(registry, _)| *registry == self as *const Self as usize)
+            .map(|(_, agent)| agent)
+    }
+    /// Run the activation on a retained job, at most one per registration.
+    fn activate_detached(&self, id: RegistrationId) -> Result<(), WorkerError> {
+        {
+            let state = self.state()?;
+            let Some(waiting) = state
+                .registrations
+                .get(&id)
+                .filter(|registration| !registration.unregistered)
+                .and_then(|registration| registration.snapshot.waiting.as_ref())
+            else {
+                return Ok(());
+            };
+            // The waiting version's own events hold its activation off, and
+            // the request that follows the last of them asks again.
+            if state.versions.get(&waiting.id).is_some_and(|version| {
+                version.snapshot.version_id == waiting.version_id
+                    && version.inflight.load(Ordering::Acquire) > 0
+            }) {
+                return Ok(());
+            }
+        }
+        let Some(registry) = self.weak_self.upgrade() else {
+            return Ok(());
+        };
+        if !self
+            .detached_activations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id)
+        {
+            return Ok(());
+        }
+        struct Ticket(Arc<ServiceRegistry>, RegistrationId);
+        impl Drop for Ticket {
+            fn drop(&mut self) {
+                self.0
+                    .detached_activations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        // A failed spawn drops the closure and with it the ticket.
+        let ticket = Ticket(registry, id);
+        let job = std::thread::Builder::new()
+            .name("oryn-service-activate".into())
+            .spawn(move || {
+                let ticket = ticket;
+                let _ = ticket.0.try_activate(ticket.1);
+            })
+            .map_err(|failure| error(failure.to_string()))?;
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(job);
+        Ok(())
+    }
     fn try_activate(&self, id: RegistrationId) -> Result<(), WorkerError> {
+        // Activation dispatches Activate to the waiting version and retires
+        // the active one, and waits for both. A service worker version whose
+        // own request reached this point is blocked until the request is
+        // answered, so it can do neither: the event would sit undelivered
+        // until its deadline with the worker stalled behind it. As with
+        // skipWaiting(), a retained job runs the transition instead.
+        if let Some(agent) = self.service_requester()
+            && self.state()?.versions.contains_key(&agent)
+        {
+            return self.activate_detached(id);
+        }
         if !self.registration_current(id)? {
             return Ok(());
         }
@@ -5751,6 +5895,95 @@ mod tests {
         dropper.join().unwrap();
         assert!(completed.is_ok(), "event Drop blocked on lifecycle work");
         assert_eq!(inflight.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    fn service_requester_scope_names_the_agent_only_for_its_own_registry_and_thread() {
+        let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+        let registry = ServiceRegistry::new(&context);
+        let other = ServiceRegistry::new(&context);
+        assert_eq!(registry.service_requester(), None);
+        {
+            let _request = ServiceRequesterScope::enter(&registry, &AgentOwner::Agent(AgentId(7)));
+            assert_eq!(registry.service_requester(), Some(AgentId(7)));
+            assert_eq!(other.service_requester(), None);
+            {
+                let _nested = ServiceRequesterScope::enter(&other, &AgentOwner::Agent(AgentId(9)));
+                assert_eq!(registry.service_requester(), None);
+                assert_eq!(other.service_requester(), Some(AgentId(9)));
+            }
+            assert_eq!(registry.service_requester(), Some(AgentId(7)));
+            // A retained job is not answering that request.
+            let job = registry.clone();
+            assert_eq!(
+                std::thread::spawn(move || job.service_requester())
+                    .join()
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(registry.service_requester(), None);
+        // Nothing is waiting: no job is retained for the registration.
+        assert!(registry.activate_detached(RegistrationId(1)).is_ok());
+        assert!(registry.detached_activations.lock().unwrap().is_empty());
+        assert!(registry.jobs.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn event_reservation_waits_out_an_activation_and_returns_other_failures_at_once() {
+        let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+        let registry = ServiceRegistry::new(&context);
+        let coordinator = Arc::new(crate::storage::ServiceJobCoordinator::default());
+        let activation = coordinator
+            .begin_activation_for_lifetime("p", "o", "/", "new", true)
+            .unwrap()
+            .unwrap();
+        let refused = coordinator
+            .retain_event_for_lifetime("p", "o", "/", "new")
+            .map(|_| ())
+            .map_err(|failure| error(failure.to_string()))
+            .unwrap_err();
+        assert!(ServiceRegistry::activation_pending(&refused));
+        // Client selection has its own retry and its own text.
+        assert!(!ServiceRegistry::activation_pending(&error(
+            "persistent profile failed: service activation in progress; retry client selection"
+        )));
+        let attempts = std::cell::Cell::new(0);
+        let lease = registry
+            .reserve_after_activation(AgentId(999), || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    activation
+                        .allow_active_work()
+                        .map_err(|failure| error(failure.to_string()))?;
+                }
+                let activity = coordinator
+                    .retain_event_for_lifetime("p", "o", "/", "new")
+                    .map_err(|failure| error(failure.to_string()))?;
+                Ok(ServiceEventLease {
+                    check_soft_update: false,
+                    soft_update_source: None,
+                    activity: Some(activity),
+                    registry: std::sync::Weak::new(),
+                    agent: AgentId(999),
+                    serial: Arc::new(Mutex::new(())),
+                    inbox: Arc::new(Mutex::new(ServiceControlInbox::default())),
+                    inflight: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                })
+            })
+            .ok()
+            .expect("the event is admitted once active work is ready");
+        assert_eq!(attempts.get(), 3);
+        drop(lease);
+        let attempts = std::cell::Cell::new(0);
+        let failure = registry
+            .reserve_after_activation(AgentId(999), || {
+                attempts.set(attempts.get() + 1);
+                Err(error("unknown service version"))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(failure.message, "unknown service version");
+        drop(activation);
     }
     #[test]
     fn failed_service_maintenance_preserves_exact_retry_ticket() {

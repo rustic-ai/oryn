@@ -763,8 +763,11 @@ pub(super) fn reconcile_activity(scope: &mut v8::PinScope, state: &V8BindingStat
                 {
                     active.insert(*id);
                 }
+                // A close listener is observable like a message listener: the
+                // port must outlive its author references until the peer's
+                // closure has been delivered to it.
                 PlatformObjectRecord::MessagePort(port)
-                    if ["message", "messageerror"].iter().any(|event| {
+                    if ["message", "messageerror", "close"].iter().any(|event| {
                         listeners
                             .get(&(*id, (*event).into()))
                             .is_some_and(|entries| !entries.is_empty())

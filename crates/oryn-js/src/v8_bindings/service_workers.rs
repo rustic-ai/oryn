@@ -21,6 +21,9 @@ struct Entity {
 }
 struct Pending {
     settled: bool,
+    /// register() / update(): the job that resolves this promise may have set
+    /// the registration's installing worker.
+    update_found: bool,
     operation: u64,
     resolver: v8::Global<v8::PromiseResolver>,
     result: Option<Result<ServiceResult, crate::worker_wire::WorkerError>>,
@@ -35,6 +38,9 @@ pub(super) struct Bindings {
     entities: BTreeMap<u64, Entity>,
     container: Option<u64>,
     registrations: BTreeMap<RegistrationId, RegistrationSnapshot>,
+    /// The installing worker each registration object has been sent
+    /// `updatefound` for.
+    update_found: BTreeMap<RegistrationId, ServiceVersionId>,
     clients: BTreeMap<u64, ClientSnapshot>,
     clients_object: Option<v8::Weak<v8::Object>>,
     workers: BTreeMap<ServiceVersionId, WorkerSnapshot>,
@@ -606,10 +612,15 @@ fn begin<'s>(
 ) -> Result<v8::Local<'s, v8::Promise>, V8BindingError> {
     let resolver =
         v8::PromiseResolver::new(scope).ok_or(V8BindingError::Allocation("service promise"))?;
+    let update_found = matches!(
+        &command,
+        ServiceRequest::Register { .. } | ServiceRequest::Update { .. }
+    );
     match request(state, command) {
         Ok(ServiceResponse::Pending { operation }) => {
             state.service_workers.borrow_mut().pending.push(Pending {
                 settled: false,
+                update_found,
                 operation,
                 resolver: v8::Global::new(scope, resolver),
                 result: None,
@@ -1031,6 +1042,42 @@ fn registration<'s>(
     trace_relationships(scope, state, object, Kind::Registration(id))?;
     Ok(object.into())
 }
+/// register() and update() resolve with a registration whose installing
+/// worker their job has just set, and `updatefound` is a task queued after
+/// that resolution. The snapshot comparison in `poll` cannot see this one: the
+/// resolved value is already its baseline, and a snapshot taken before the
+/// registration object existed had nothing to notify. Queue the event behind
+/// the resolution, once per installing worker.
+fn queue_update_found(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    result: &ServiceResult,
+) {
+    let ServiceResult::Registration(Some(snapshot)) = result else {
+        return;
+    };
+    let Some(installing) = snapshot.installing.as_ref().map(|worker| worker.version_id) else {
+        return;
+    };
+    let mut bindings = state.service_workers.borrow_mut();
+    if bindings.update_found.get(&snapshot.id) == Some(&installing) {
+        return;
+    }
+    let Some((entity, target)) = bindings
+        .entities
+        .iter()
+        .filter(|(_, entity)| matches!(entity.kind,Kind::Registration(id) if id==snapshot.id))
+        .find_map(|(id, entity)| entity.object.to_local(scope).map(|target| (*id, target)))
+    else {
+        return;
+    };
+    bindings.update_found.insert(snapshot.id, installing);
+    bindings.publications.push_back(Publication {
+        payload: PublicationPayload::Event(entity, "updatefound"),
+        _target: v8::Global::new(scope, target),
+        dispatch: None,
+    });
+}
 fn result_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &Rc<V8BindingState>,
@@ -1164,10 +1211,13 @@ pub(super) fn poll(
         if !pending.settled {
             let resolver = v8::Local::new(scope, &pending.resolver);
             match pending.result.as_ref().unwrap() {
-                Ok(value) => {
-                    let value = result_value(scope, state, value.clone())?;
+                Ok(result) => {
+                    let value = result_value(scope, state, result.clone())?;
                     if resolver.resolve(scope, value) != Some(true) {
                         return Err(V8BindingError::JavaScriptException);
+                    }
+                    if pending.update_found {
+                        queue_update_found(scope, state, result);
                     }
                 }
                 Err(error) => {
@@ -1279,8 +1329,24 @@ pub(super) fn poll(
                             .map(|worker| worker.version_id)
                 })
                 && registration.installing.is_some();
-            if update
-                && let Some((id,_))=bindings.entities.iter().find(|(_,entity)|matches!(entity.kind,Kind::Registration(id) if id==registration.id)){events.push((*id,"updatefound"));}
+            if update {
+                let entity = bindings
+                    .entities
+                    .iter()
+                    .find(|(_, entity)| matches!(entity.kind,Kind::Registration(id) if id==registration.id))
+                    .map(|(id, _)| *id);
+                let installing = registration
+                    .installing
+                    .as_ref()
+                    .map(|worker| worker.version_id);
+                // Not again for a worker already announced with the promise
+                // of the register() or update() that installed it.
+                if let (Some(entity), Some(installing)) = (entity, installing)
+                    && bindings.update_found.insert(registration.id, installing) != Some(installing)
+                {
+                    events.push((entity, "updatefound"));
+                }
+            }
             for worker in [
                 &registration.installing,
                 &registration.waiting,
@@ -1367,6 +1433,11 @@ pub(super) fn poll(
         bindings.registrations.retain(|id, _| {
             current_registrations.contains(id) || retained_registrations.contains(id)
         });
+        let bindings = &mut *bindings;
+        let registrations = &bindings.registrations;
+        bindings
+            .update_found
+            .retain(|id, _| registrations.contains_key(id));
     }
     count += drain_publications(scope, state, &mut batch)?;
     Ok(count)
@@ -2140,6 +2211,7 @@ mod publication_tests {
         for (operation, resolver) in [(11, first), (12, second)] {
             state.service_workers.borrow_mut().pending.push(Pending {
                 settled: false,
+                update_found: false,
                 operation,
                 resolver: v8::Global::new(scope, resolver),
                 result: None,
@@ -2177,6 +2249,85 @@ mod publication_tests {
             v8::PromiseState::Fulfilled
         );
         assert!(second.get_promise(scope).result(scope).is_true());
+    }
+    #[test]
+    fn register_result_with_an_installing_worker_fires_updatefound_after_its_reactions() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        install_prototypes(scope, &state, true).unwrap();
+        let transport = transport();
+        state.set_worker_transport(transport.clone(), Some(Creator::Agent(AgentId(1))), None);
+        let mut installing = registration_snapshot();
+        installing.installing = Some(WorkerSnapshot {
+            version_id: ServiceVersionId([3; 16]),
+            id: AgentId(9),
+            script_url: "https://example.test/service.js".into(),
+            state: WorkerState::Installing,
+        });
+        transport.results.lock().unwrap().extend([
+            (11, ServiceResult::Registration(Some(installing.clone()))),
+            (12, ServiceResult::Registration(Some(installing.clone()))),
+            (13, ServiceResult::Registration(Some(installing))),
+        ]);
+        // `kept` holds the one registration object across the three results.
+        eval(scope, "globalThis.seen=[];globalThis.kept=[]");
+        fn settle(
+            scope: &mut v8::PinScope,
+            context: v8::Local<v8::Context>,
+            state: &Rc<V8BindingState>,
+            operation: u64,
+            update_found: bool,
+        ) {
+            let resolver = v8::PromiseResolver::new(scope).unwrap();
+            let key = v8::String::new(scope, "pending").unwrap();
+            let promise = resolver.get_promise(scope);
+            context
+                .global(scope)
+                .create_data_property(scope, key.into(), promise.into());
+            eval(
+                scope,
+                "pending.then(registration=>{kept.push(registration);seen.push('resolved');registration.addEventListener('updatefound',()=>seen.push('updatefound'))})",
+            );
+            state.service_workers.borrow_mut().pending.push(Pending {
+                settled: false,
+                update_found,
+                operation,
+                resolver: v8::Global::new(scope, resolver),
+                result: None,
+            });
+            poll(scope, state).unwrap();
+        }
+        // getRegistration(): the worker was installing before this object
+        // existed, and no event is owed to it.
+        settle(scope, context, &state, 11, false);
+        assert!(eval(scope, "seen.join(',')==='resolved'").is_true());
+        // register(): the listener added by the promise reaction hears it,
+        // and so does the one the same object already had.
+        settle(scope, context, &state, 12, true);
+        assert!(
+            eval(
+                scope,
+                "seen.join(',')==='resolved,resolved,updatefound,updatefound'"
+            )
+            .is_true()
+        );
+        // A second register() joining the same installing worker adds nothing.
+        settle(scope, context, &state, 13, true);
+        assert!(eval(scope, "kept[0]===kept[1]&&kept[1]===kept[2]").is_true());
+        assert!(
+            eval(
+                scope,
+                "seen.join(',')==='resolved,resolved,updatefound,updatefound,resolved'"
+            )
+            .is_true()
+        );
     }
     #[test]
     fn service_message_queue_waits_for_start_messages_without_blocking_controller_metadata() {

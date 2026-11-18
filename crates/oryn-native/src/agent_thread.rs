@@ -54,6 +54,20 @@ fn invalid(message: &str) -> WorkerError {
 fn quota() -> WorkerError {
     WorkerError::new("QuotaExceededError", "worker mailbox limit")
 }
+/// How long an event waits for room in a full mailbox before it is refused.
+/// The limits themselves are unchanged; the owner is taking events throughout.
+#[cfg(not(test))]
+const EVENT_ROOM_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const EVENT_ROOM_WAIT: Duration = Duration::from_millis(500);
+fn event_room(state: &State, bytes: usize, shared: &Shared) -> bool {
+    state.events.values.len() < shared.max_messages
+        && state
+            .events
+            .bytes
+            .checked_add(bytes)
+            .is_some_and(|total| total <= shared.max_bytes)
+}
 
 // Count the actual wire encoding without creating another attacker-sized copy.
 struct Counter {
@@ -173,6 +187,19 @@ impl AgentEndpoint {
             .state
             .lock()
             .map_err(|_| invalid("worker mailbox poisoned"))?;
+        if !event_room(&state, bytes, &self.shared) {
+            // A run of events faster than the owner takes them is delayed,
+            // not dropped: the owner's own queue applies the same pressure.
+            // `poll` and `terminate` both wake this wait.
+            state = self
+                .shared
+                .changed
+                .wait_timeout_while(state, EVENT_ROOM_WAIT, |state| {
+                    !state.stopping && !state.finished && !event_room(state, bytes, &self.shared)
+                })
+                .map_err(|_| invalid("worker mailbox poisoned"))?
+                .0;
+        }
         if state.stopping || state.finished {
             return Err(invalid("worker has stopped"));
         }
@@ -406,6 +433,10 @@ impl AgentProcess for AgentThreadProcess {
                 None => break,
             }
         }
+        if !events.is_empty() {
+            // An event waiting for room in `emit`.
+            self.shared.changed.notify_all();
+        }
         Ok(events)
     }
     fn terminate(&mut self) -> Result<(), WorkerError> {
@@ -545,6 +576,44 @@ mod tests {
             Some(AgentEvent::Ready)
         ));
         assert_eq!(state.events.bytes, 0);
+    }
+    #[test]
+    fn full_mailbox_delays_an_event_until_the_owner_takes_one() {
+        let shared = shared(1, 1024);
+        let endpoint = AgentEndpoint {
+            shared: shared.clone(),
+        };
+        endpoint.emit(AgentEvent::Ready).unwrap();
+        let mut process = AgentThreadProcess {
+            shared: shared.clone(),
+            interrupt: Arc::new(|| {}),
+            cleanup: Arc::new(|_| Ok(())),
+            thread: None,
+        };
+        let owner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            process.poll(1).unwrap()
+        });
+        endpoint.emit(AgentEvent::Closed).unwrap();
+        assert!(matches!(
+            owner.join().unwrap().as_slice(),
+            [AgentEvent::Ready]
+        ));
+        let mut state = shared.state.lock().unwrap();
+        assert!(matches!(
+            dequeue(&mut state.events),
+            Some(AgentEvent::Closed)
+        ));
+        // A stopping worker does not wait for room.
+        enqueue(&mut state.events, AgentEvent::Ready, 8, &shared).unwrap();
+        state.stopping = true;
+        drop(state);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            endpoint.emit(AgentEvent::Closed).unwrap_err().name,
+            "InvalidStateError"
+        );
+        assert!(started.elapsed() < EVENT_ROOM_WAIT);
     }
     #[test]
     fn cancellation_preempts_queued_messages() {

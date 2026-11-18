@@ -178,6 +178,11 @@ const PENDING_JAVASCRIPT_EXCEPTION_TEXT: &str = "JavaScript argument conversion 
 /// reads the same at each of its many lookup sites.
 const MISSING_PLATFORM_OBJECT_TEXT: &str = "V8 failed to allocate platform object record";
 
+/// What that binding text means. Nothing was allocated: a native task,
+/// completion or call named a platform object id whose record does not exist
+/// (released with its collected wrapper, or never registered).
+const MISSING_PLATFORM_OBJECT_DETAIL: &str = "platform object record is missing (a native task or call named a released or unknown platform object; not an allocation failure)";
+
 /// Stringify a failure from a native (non-callback) entry point.
 ///
 /// A pending JavaScript exception carries no detail of its own: its text is
@@ -187,8 +192,11 @@ const MISSING_PLATFORM_OBJECT_TEXT: &str = "V8 failed to allocate platform objec
 #[cfg_attr(not(feature = "v8-host"), allow(dead_code))]
 #[track_caller]
 pub(crate) fn host_execution_error(error: &dyn std::fmt::Display) -> HostError {
-    let detail = error.to_string();
+    let mut detail = error.to_string();
     if detail == PENDING_JAVASCRIPT_EXCEPTION_TEXT || detail == MISSING_PLATFORM_OBJECT_TEXT {
+        if detail == MISSING_PLATFORM_OBJECT_TEXT {
+            detail = MISSING_PLATFORM_OBJECT_DETAIL.into();
+        }
         let caller = std::panic::Location::caller();
         return HostError::Execution(format!(
             "{detail} (native caller {}:{})",
@@ -227,13 +235,14 @@ mod host_execution_error_tests {
         let missing = host_execution_error(&super::MISSING_PLATFORM_OBJECT_TEXT);
         let expected = format!(
             "{} (native caller {}:{line})",
-            super::MISSING_PLATFORM_OBJECT_TEXT,
+            super::MISSING_PLATFORM_OBJECT_DETAIL,
             file!()
         );
         assert!(
             matches!(&missing, HostError::Execution(detail) if *detail == expected),
             "{missing:?}"
         );
+        assert!(!expected.contains("failed to allocate"));
         let plain = host_execution_error(&"generated binding X.y is not implemented");
         assert!(
             matches!(&plain, HostError::Execution(detail)

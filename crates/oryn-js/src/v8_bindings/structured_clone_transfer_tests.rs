@@ -445,6 +445,278 @@ fn unreachable_entangled_peer_collects_and_delivers_one_close() {
     }
 }
 
+fn message_port_ids(state: &V8BindingState) -> Vec<u64> {
+    state
+        .platform_objects
+        .borrow()
+        .iter()
+        .filter_map(|(id, record)| {
+            matches!(record, PlatformObjectRecord::MessagePort(_)).then_some(*id)
+        })
+        .collect()
+}
+
+// Replaces the whole function `port_tasks_queued_for_a_collected_port_are_dropped_with_its_record`
+// in crates/oryn-js/src/v8_bindings/structured_clone_transfer_tests.rs (keep `message_port_ids`),
+// and adds one function after it. Not compiled, not run.
+
+/// The order behind the close-event regression: a port task is queued for a
+/// port whose wrapper is already dead, and the release of that wrapper is
+/// reclaimed before the task runs. The task must be dropped with the record.
+#[test]
+fn port_tasks_queued_for_a_collected_port_are_dropped_with_its_record() {
+    super::super::tests::initialize_v8();
+    for native in [false, true] {
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        if native {
+            state.set_message_transport(std::sync::Arc::new(Messages(std::sync::Mutex::new(
+                MessageHub::default(),
+            ))));
+        }
+        // Everything that can create a handle to a port wrapper runs in its
+        // own handle scope: `reconcile_activity` and event dispatch make
+        // locals in the caller's scope (the page scheduler opens one per
+        // task), and a local left in the test's outer scope would keep the
+        // wrapper alive through the collection below.
+        {
+            v8::scope!(let inner,scope);
+            eval(
+                inner,
+                "(()=>{const channel=new MessageChannel();channel.port1.start();channel.port2.start();channel.port1.close()})()",
+            );
+            platform_listener_graph::reconcile_activity(inner, &state);
+        }
+        // Whatever the explicit close queued is delivered while both wrappers
+        // are still alive, so only the tasks queued below remain afterwards.
+        {
+            v8::scope!(let inner,scope);
+            state.poll_external_ports(inner).unwrap();
+        }
+        for _ in 0..2 {
+            v8::scope!(let inner,scope);
+            state.drain_platform_completions(inner, 16).unwrap();
+        }
+        assert!(state.deferred_platform_tasks.borrow().is_empty());
+        let ports = message_port_ids(&state);
+        assert_eq!(ports.len(), 2);
+        for port_id in &ports {
+            assert!(
+                !state.platform_listener_roots.borrow().contains_key(port_id),
+                "port {port_id} is still an activity root (native={native})"
+            );
+        }
+        // The wrappers die; their finalizers only queue the releases.
+        scope.low_memory_notification();
+        scope.low_memory_notification();
+        assert_eq!(message_port_ids(&state), ports);
+        for port_id in &ports {
+            assert!(
+                state
+                    .platform_wrappers
+                    .borrow()
+                    .get(port_id)
+                    .is_none_or(|wrapper| wrapper.is_empty()),
+                "port {port_id} wrapper survived the collection (native={native})"
+            );
+        }
+        // Tasks arrive for the dead wrappers before the releases are reclaimed.
+        for port_id in &ports {
+            state
+                .deferred_platform_tasks
+                .borrow_mut()
+                .push_back(DeferredPlatformTask::PortMessage { port_id: *port_id });
+            state
+                .deferred_platform_tasks
+                .borrow_mut()
+                .push_back(DeferredPlatformTask::Event {
+                    target_id: *port_id,
+                    event_type: "close",
+                });
+        }
+        // The drain reclaims the releases first, then runs what is queued.
+        {
+            v8::scope!(let inner,scope);
+            state.drain_platform_completions(inner, 16).unwrap();
+        }
+        assert!(message_port_ids(&state).is_empty(), "native={native}");
+        assert!(state.deferred_platform_tasks.borrow().is_empty());
+        // A message task that was already taken from the queue when the
+        // record went away is dropped as well.
+        {
+            v8::scope!(let inner,scope);
+            message_ports::deliver(inner, &state, ports[0]).unwrap();
+        }
+        state.retire_execution();
+    }
+}
+
+/// The same release step without a collection: releasing a port's record
+/// removes the message and close tasks queued for it, and only those.
+#[test]
+fn releasing_a_port_record_removes_its_queued_tasks() {
+    super::super::tests::initialize_v8();
+    for native in [false, true] {
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        if native {
+            state.set_message_transport(std::sync::Arc::new(Messages(std::sync::Mutex::new(
+                MessageHub::default(),
+            ))));
+        }
+        {
+            v8::scope!(let inner,scope);
+            eval(inner, "(()=>{new MessageChannel()})()");
+        }
+        assert!(state.deferred_platform_tasks.borrow().is_empty());
+        let ports = message_port_ids(&state);
+        assert_eq!(ports.len(), 2);
+        for port_id in &ports {
+            state
+                .deferred_platform_tasks
+                .borrow_mut()
+                .push_back(DeferredPlatformTask::PortMessage { port_id: *port_id });
+            state
+                .deferred_platform_tasks
+                .borrow_mut()
+                .push_back(DeferredPlatformTask::Event {
+                    target_id: *port_id,
+                    event_type: "close",
+                });
+        }
+        // Releasing the first port leaves the second port's tasks queued.
+        message_ports::release_collected(&state, ports[0]);
+        assert_eq!(message_port_ids(&state), vec![ports[1]]);
+        assert_eq!(state.deferred_platform_tasks.borrow().len(), 2);
+        assert!(state.deferred_platform_tasks.borrow().iter().all(|task| {
+            matches!(task, DeferredPlatformTask::PortMessage { port_id } if *port_id == ports[1])
+                || matches!(task, DeferredPlatformTask::Event { target_id, event_type: "close" }
+                    if *target_id == ports[1])
+        }));
+        message_ports::release_collected(&state, ports[1]);
+        assert!(message_port_ids(&state).is_empty());
+        assert!(state.deferred_platform_tasks.borrow().is_empty());
+        {
+            v8::scope!(let inner,scope);
+            message_ports::deliver(inner, &state, ports[0]).unwrap();
+        }
+        state.retire_execution();
+    }
+}
+
+/// An unreachable port with only a close listener stays alive until the
+/// closure of its peer has been delivered to it, also when the peer was
+/// closed explicitly before the collection.
+#[test]
+fn close_listener_keeps_an_unreachable_port_until_its_close_event() {
+    super::super::tests::initialize_v8();
+    for native in [false, true] {
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        if native {
+            state.set_message_transport(std::sync::Arc::new(Messages(std::sync::Mutex::new(
+                MessageHub::default(),
+            ))));
+        }
+        // Both ports unreachable, the peer already closed (the first subtest
+        // of close-event/explicitly-closed.tentative.window.js).
+        {
+            v8::scope!(let inner,scope);
+            eval(
+                inner,
+                "globalThis.closes=0;(()=>{const channel=new MessageChannel();channel.port1.start();channel.port2.start();channel.port2.onclose=()=>closes++;channel.port1.close()})()",
+            );
+            platform_listener_graph::reconcile_activity(inner, &state);
+        }
+        scope.low_memory_notification();
+        state.process_weak_releases().unwrap();
+        state.poll_external_ports(scope).unwrap();
+        state.drain_platform_completions(scope, 16).unwrap();
+        state.drain_platform_completions(scope, 16).unwrap();
+        assert!(eval(scope, "closes===1").is_true());
+        // The listening port unreachable, its peer closed after a collection.
+        {
+            v8::scope!(let inner,scope);
+            eval(
+                inner,
+                "globalThis.later=0;(()=>{const channel=new MessageChannel();globalThis.closer=channel.port1;channel.port2.start();channel.port2.onclose=()=>later++})()",
+            );
+            platform_listener_graph::reconcile_activity(inner, &state);
+        }
+        scope.low_memory_notification();
+        state.process_weak_releases().unwrap();
+        {
+            v8::scope!(let inner,scope);
+            eval(inner, "closer.close()");
+            platform_listener_graph::reconcile_activity(inner, &state);
+        }
+        state.poll_external_ports(scope).unwrap();
+        state.drain_platform_completions(scope, 16).unwrap();
+        state.drain_platform_completions(scope, 16).unwrap();
+        assert!(eval(scope, "later===1&&closes===1").is_true());
+        state.retire_execution();
+    }
+}
+
+/// A close event queued for a port that is transferred before the event
+/// fires belongs to the transferred port, not to the detached wrapper.
+#[test]
+fn queued_close_event_follows_a_port_transferred_before_it_fires() {
+    super::super::tests::initialize_v8();
+    let dom = Rc::new(RefCell::new(
+        oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+    ));
+    let mut isolate = v8::Isolate::new(Default::default());
+    v8::scope!(let scope,&mut isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+    eval(
+        scope,
+        "globalThis.oldCloses=0;globalThis.movedCloses=0;globalThis.channel=new MessageChannel();globalThis.carrier=new MessageChannel();channel.port1.start();channel.port1.onclose=()=>oldCloses++;carrier.port2.onmessage=e=>{globalThis.moved=e.ports[0];moved.onclose=()=>movedCloses++;moved.start()};channel.port2.close();",
+    );
+    // The close event of port1 is queued and has not fired.
+    assert!(state.deferred_platform_tasks.borrow().iter().any(|task| {
+        matches!(
+            task,
+            DeferredPlatformTask::Event {
+                event_type: "close",
+                ..
+            }
+        )
+    }));
+    eval(scope, "carrier.port1.postMessage(null,[channel.port1]);");
+    for _ in 0..3 {
+        state.drain_platform_completions(scope, 16).unwrap();
+    }
+    assert!(
+        eval(
+            scope,
+            "moved!==channel.port1&&oldCloses===0&&movedCloses===1"
+        )
+        .is_true()
+    );
+    state.retire_execution();
+}
+
 struct ModuleOriginTransport([u8; 32]);
 impl crate::worker_wire::WorkerTransport for ModuleOriginTransport {
     fn request(
