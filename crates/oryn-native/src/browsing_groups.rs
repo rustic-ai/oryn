@@ -40,6 +40,16 @@ impl Coop {
             _ => Self::UnsafeNone,
         }
     }
+    /// HTML "obtain a cross-origin opener policy": a response whose
+    /// environment is not a secure context has the default policy, whatever
+    /// its header says.
+    pub(crate) fn for_response(secure_context: bool, headers: &[(String, String)]) -> Self {
+        if secure_context {
+            Self::from_headers(headers)
+        } else {
+            Self::UnsafeNone
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub(crate) struct DocumentGroup {
@@ -193,6 +203,30 @@ mod tests {
             !groups.related(opener, popup, Some(token)),
             "returning to an origin cannot resurrect old group identity"
         );
+    }
+    #[test]
+    fn insecure_response_header_neither_sets_a_policy_nor_severs_its_popup() {
+        let header = vec![(
+            "Cross-Origin-Opener-Policy".to_string(),
+            "same-origin".to_string(),
+        )];
+        assert!(Coop::for_response(true, &header) == Coop::SameOrigin);
+        assert!(Coop::for_response(false, &header) == Coop::UnsafeNone);
+        let mut groups = BrowsingGroups::default();
+        let (opener, popup) = (PageId(1), PageId(2));
+        groups.register(opener, None, "a".into()).unwrap();
+        assert!(
+            !groups
+                .commit(opener, "a".into(), Coop::for_response(false, &header))
+                .unwrap()
+        );
+        groups.register(popup, Some(opener), "a".into()).unwrap();
+        assert!(
+            !groups
+                .commit(popup, "a".into(), Coop::for_response(false, &[]))
+                .unwrap()
+        );
+        assert!(groups.related(opener, popup, None));
     }
     #[test]
     fn allow_popups_exception_does_not_apply_to_later_navigations() {

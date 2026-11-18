@@ -139,6 +139,7 @@ impl LinkActivation {
                         name,
                         &navigation.url,
                         navigation.noopener,
+                        true,
                     ) {
                         Ok(target) => target,
                         Err(error) => {
@@ -149,6 +150,15 @@ impl LinkActivation {
                     if matches!(navigation.navigation_target, SubmissionTarget::Denied) {
                         self.cancel();
                         return Ok(true);
+                    }
+                    // URL and File API resolve a blob URL entry when the URL
+                    // is parsed. A link that opens a new page asks the parent
+                    // for it only after this script has returned, when the
+                    // URL may already be revoked: capture the entry now.
+                    if matches!(navigation.navigation_target, SubmissionTarget::New)
+                        && navigation.download.is_none()
+                    {
+                        super::super::capture_blob_link_open(&state, &navigation.url);
                     }
                     self.phase = 1;
                 }

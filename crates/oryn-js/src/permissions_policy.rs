@@ -709,6 +709,25 @@ impl Snapshot {
     pub fn allowlist(&self, feature: &str) -> Vec<String> {
         self.effective(feature).strings()
     }
+    /// Report-only admission of the document's own response field. The first
+    /// constraint is that response: a producer may retain its
+    /// `Permissions-Policy-Report-Only` fields there, which enforcement never
+    /// reads. An absent declaration, a container snapshot or an opaque origin
+    /// reports nothing. Ancestor report-only fields are not carried.
+    pub fn report_only_allows(&self, feature: &str) -> bool {
+        let Some(Constraint::Header { origin, headers }) = self.constraints.first() else {
+            return true;
+        };
+        if self.container || origin != &self.origin || valid_origin(origin).is_none() {
+            return true;
+        }
+        let fields = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("permissions-policy-report-only"))
+            .map(|(_, value)| ("permissions-policy".to_owned(), value.clone()))
+            .collect::<Vec<_>>();
+        fields.is_empty() || allows_feature(&fields, feature, origin, origin)
+    }
     pub fn iframe(&self, origin: String, source: String, allow: String) -> Self {
         let mut result = self.clone();
         result.container = true;
@@ -838,6 +857,45 @@ mod snapshot_tests {
             ));
         }
         assert!(snapshot.allows("picture-in-picture", None));
+    }
+    #[test]
+    fn report_only_reads_only_the_own_response_declaration() {
+        let report_only = |value: &str| {
+            let mut snapshot = root("");
+            if let Constraint::Header { headers, .. } = &mut snapshot.constraints[0] {
+                headers.push(("Permissions-Policy-Report-Only".into(), value.into()));
+            }
+            snapshot
+        };
+        let snapshot = report_only("fullscreen=(), sync-xhr=(), midi=(self)");
+        assert!(!snapshot.report_only_allows("fullscreen"));
+        // Not an enforced feature: the report-only declaration alone decides.
+        assert!(!snapshot.report_only_allows("sync-xhr"));
+        assert!(snapshot.report_only_allows("midi"));
+        assert!(snapshot.report_only_allows("geolocation"));
+        assert!(snapshot.allows("fullscreen", None));
+        // An enforcing field is not a report-only declaration.
+        assert!(root("fullscreen=()").report_only_allows("fullscreen"));
+        // A child or container snapshot does not inherit the parent's field.
+        let child = snapshot.child(
+            "https://child.test".into(),
+            Vec::new(),
+            "fullscreen".into(),
+            "https://child.test/frame".into(),
+        );
+        assert!(child.report_only_allows("fullscreen"));
+        let container = snapshot.iframe(
+            "https://child.test".into(),
+            "https://child.test/frame".into(),
+            String::new(),
+        );
+        assert!(container.report_only_allows("fullscreen"));
+        let mut opaque = report_only("fullscreen=()");
+        opaque.origin = "null".into();
+        if let Constraint::Header { origin, .. } = &mut opaque.constraints[0] {
+            *origin = "null".into();
+        }
+        assert!(opaque.report_only_allows("fullscreen"));
     }
 }
 

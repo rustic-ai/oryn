@@ -11,7 +11,9 @@ impl std::fmt::Debug for NavigationTargetReceipt {
     }
 }
 
-/// Noopener turns a named auxiliary target into a fresh unnamed context.
+/// Noopener turns a named auxiliary target into a fresh unnamed context
+/// when a context has to be created. It does not hide an existing navigable
+/// of that name: callers look one up by the requested name first.
 /// Empty target follows the normal self-target default.
 pub fn effective_navigation_target(target: &str, noopener: bool) -> &str {
     if noopener

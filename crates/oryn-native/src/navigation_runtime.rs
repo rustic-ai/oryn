@@ -72,6 +72,57 @@ mod data_navigation_generation_tests {
         page.close().await.unwrap();
     }
 
+    // WebDriver New Window / New Session create the window with about:blank;
+    // the first Navigate To replaces that entry, later ones push.
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_controlled_navigation_replaces_the_initial_blank_entry() {
+        use crate::navigation_control::*;
+        let context = Browser::in_process_probe().new_context();
+        let page = context.new_page();
+        page.goto("about:blank").await.unwrap();
+        assert_eq!(page.evaluate("history.length").await.unwrap(), "1");
+        for (url, length) in [
+            ("data:text/html,%3Ctitle%3EFirst%3C/title%3E", "1"),
+            ("data:text/html,%3Ctitle%3ESecond%3C/title%3E", "2"),
+        ] {
+            let job = page
+                .navigation_control()
+                .unwrap()
+                .begin(NavigationRequest {
+                    command: NavigationCommand::Navigate { url: url.into() },
+                    strategy: PageLoadStrategy::Normal,
+                    timeout_ms: None,
+                })
+                .unwrap();
+            page.run_controlled_navigation(job.clone()).await.unwrap();
+            let progress = job.wait_ready().await.unwrap();
+            assert!(progress.stopped.is_none(), "{progress:?}");
+            assert_eq!(page.evaluate("history.length").await.unwrap(), length);
+        }
+        // An explicit second about:blank is an ordinary document: its entry
+        // is pushed and the navigation away from it pushes as well.
+        let other = context.new_page();
+        other.goto("about:blank").await.unwrap();
+        other.goto("about:blank").await.unwrap();
+        assert_eq!(other.evaluate("history.length").await.unwrap(), "2");
+        let job = other
+            .navigation_control()
+            .unwrap()
+            .begin(NavigationRequest {
+                command: NavigationCommand::Navigate {
+                    url: "data:text/html,%3Ctitle%3EThird%3C/title%3E".into(),
+                },
+                strategy: PageLoadStrategy::Normal,
+                timeout_ms: None,
+            })
+            .unwrap();
+        other.run_controlled_navigation(job.clone()).await.unwrap();
+        job.wait_ready().await.unwrap();
+        assert_eq!(other.evaluate("history.length").await.unwrap(), "3");
+        other.close().await.unwrap();
+        page.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn blank_navigation_inherits_native_origin_and_document_base() {
         let context = Browser::in_process_probe().new_context();
@@ -1112,7 +1163,8 @@ impl PageState {
         #[cfg(feature = "v8-host")]
         let result = match request.command.clone() {
             NavigationCommand::Navigate { url } => {
-                self.begin_browser_navigation(url, HistoryUpdate::Push, None, None, None)
+                let history = self.initial_blank_history_update();
+                self.begin_browser_navigation(url, history, None, None, None)
             }
             NavigationCommand::Back => self.begin_history_navigation(-1),
             NavigationCommand::Forward => self.begin_history_navigation(1),

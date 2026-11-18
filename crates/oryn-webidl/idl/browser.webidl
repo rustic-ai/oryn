@@ -60,6 +60,7 @@ interface Window : EventTarget {
   undefined alert(DOMString message);
   boolean confirm(optional DOMString message = "");
   DOMString? prompt(optional DOMString message = "", optional DOMString defaultValue = "");
+  undefined print();
   undefined captureEvents();
   undefined releaseEvents();
   [Replaceable, SameObject] readonly attribute External external;

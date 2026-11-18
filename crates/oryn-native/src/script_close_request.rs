@@ -2,6 +2,27 @@
 //! after exact native eligibility; its retained job performs departure later.
 use super::*;
 use oryn_js::worker_wire::Creator;
+/// One record per refused `window.close()`: the refusal is an ordinary
+/// successful reply, so nothing else shows why a page stayed open.
+fn close_refused(
+    source: PageId,
+    target: PageId,
+    reason: &'static str,
+    web_created: Option<bool>,
+    history_entries: Option<usize>,
+) {
+    crate::native_timing::point(
+        "script_close_refused",
+        serde_json::json!({
+            "source_page_id": source.0,
+            "page_id": target.0,
+            "reason": reason,
+            "web_created": web_created,
+            "history_entries": history_entries,
+            "completion_inferred": false
+        }),
+    );
+}
 impl BrowserContext {
     pub(crate) fn request_script_close(
         &self,
@@ -23,9 +44,11 @@ impl BrowserContext {
         }
         let target_creator = self.root_navigation_creator(target)?;
         if !self.script_close_familiar(source, creator, target, &target_creator, expected)? {
+            close_refused(source, target, "not_familiar", None, None);
             return Ok(false);
         }
         if !self.script_close_sandbox_allowed(source, creator, target, &target_creator)? {
+            close_refused(source, target, "sandbox", None, None);
             return Ok(false);
         }
         let web_created = self
@@ -37,8 +60,12 @@ impl BrowserContext {
             .get(&target)
             .ok_or(RuntimeError::PageNotFound(target))?
             .created_by_web_content;
-        if !web_created && self.wait_script_close_history(target, &target_creator)? != 1 {
-            return Ok(false);
+        if !web_created {
+            let entries = self.wait_script_close_history(target, &target_creator)?;
+            if entries != 1 {
+                close_refused(source, target, "history", Some(false), Some(entries));
+                return Ok(false);
+            }
         }
         // Establish runnable custody before publishing sticky closing. A
         // resource failure must leave the target eligible for a later attempt.
@@ -99,7 +126,16 @@ impl BrowserContext {
                         .and_then(|projection| projection.count(&target_creator))
                     {
                         Some(1) => {}
-                        Some(_) => return Ok(false),
+                        Some(entries) => {
+                            close_refused(
+                                source,
+                                target,
+                                "history_at_admission",
+                                Some(false),
+                                Some(entries),
+                            );
+                            return Ok(false);
+                        }
                         None => {
                             return Err(RuntimeError::ContextService(
                                 "history projection changed during close admission; retry required"

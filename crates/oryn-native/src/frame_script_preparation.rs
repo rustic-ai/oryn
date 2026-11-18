@@ -5676,7 +5676,7 @@ mod tests {
     }
 
     #[test]
-    fn srcdoc_history_restores_native_source_after_element_attribute_is_removed() {
+    fn srcdoc_history_restores_native_source_and_keeps_element_attribute() {
         let (mut page, realm, _, _, _) = frame_fixture();
         let owner = page.frame_realms[&realm].clone();
         let first = page.agent.host.navigation_history_snapshot().unwrap();
@@ -5719,7 +5719,7 @@ mod tests {
             .unwrap()
             .0;
         page.agent.host.activate_realm(restored).unwrap();
-        assert_eq!(page.agent.host.evaluate_string("String(document.getElementById('a')!==null&&frameElement.getAttribute('srcdoc')===null)").unwrap(),"true");
+        assert_eq!(page.agent.host.evaluate_string("String(document.getElementById('a')!==null&&frameElement.getAttribute('srcdoc')!==null&&frameElement.getAttribute('src')===null)").unwrap(),"true");
         let history = page.agent.host.navigation_history_snapshot().unwrap();
         assert_eq!(history.entries[history.current].id, id);
     }

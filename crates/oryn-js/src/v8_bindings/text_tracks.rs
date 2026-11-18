@@ -3004,6 +3004,30 @@ mod tests {
     }
 
     #[test]
+    fn track_element_cuechange_handler_attribute_round_trips() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        assert!(eval(scope, r#"
+            (()=>{
+                const track=document.createElement('track');
+                if(track.oncuechange!==null)return false;
+                const handler=()=>{};
+                track.oncuechange=handler;
+                if(track.oncuechange!==handler)return false;
+                track.oncuechange=null;
+                return track.oncuechange===null;
+            })()
+        "#).is_true());
+    }
+
+    #[test]
     fn adoption_keeps_track_cue_and_live_list_wrappers() {
         super::super::tests::initialize_v8();
         let mut isolate = v8::Isolate::new(Default::default());

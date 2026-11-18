@@ -51,7 +51,7 @@ mod tests {
             const throwsType = fn => { try { fn(); return false; } catch(e) { return e instanceof TypeError; } };
             let converted = 0;
             const value = {toString() { ++converted; return 'ignored'; }};
-            for (const name of ['captureEvents', 'releaseEvents']) {
+            for (const name of ['captureEvents', 'releaseEvents', 'print']) {
                 const f = globalThis[name];
                 if (f.name !== name || f.length !== 0 ||
                     !throwsType(() => f.call({})) ||

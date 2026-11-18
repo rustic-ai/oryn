@@ -12,6 +12,68 @@ pub(super) struct State {
     callbacks: BTreeMap<u32, v8::Global<v8::Function>>,
 }
 
+/// HTML "flush autofocus candidates". The DOM records a candidate when an
+/// element carrying `autofocus` becomes connected and owns the document's
+/// autofocus processed flag; this module keeps no state and never searches
+/// the tree. A rendering step is wanted only while this Window's document
+/// has a recorded candidate and its flag is unset: for a document that never
+/// had an `autofocus` element that is one emptiness test, on native state.
+fn autofocus_pending(state: &V8BindingState) -> bool {
+    state.binding_global == BindingGlobal::Window
+        && state
+            .dom
+            .try_borrow()
+            .is_ok_and(|dom| dom.has_autofocus_candidates(state.document_root()))
+        && !native_platform::published_hidden(state)
+}
+/// Run by the rendering step after reveal and before animation callbacks.
+/// Every recorded candidate of the document is consumed by one call, so the
+/// step is not requested again until another candidate is inserted.
+/// Focusing uses the same steps as `element.focus()`; nothing else changes.
+fn flush_autofocus(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<(), V8BindingError> {
+    let document = state.document_root();
+    if state.binding_global != BindingGlobal::Window
+        || !state.dom.borrow().has_autofocus_candidates(document)
+    {
+        return Ok(());
+    }
+    // Only a top-level document flushes; a nested document's candidates are
+    // dropped. Something already focused, or a `:target` selected by the URL
+    // fragment, also ends autofocus for the document.
+    let top_level = state.global_object.to_local(scope).is_some_and(|window| {
+        window_document::native_parent(scope, window).strict_equals(window.into())
+    });
+    let settled = !top_level || {
+        let dom = state.dom.borrow();
+        dom.focused().is_some_and(|node| node != document)
+            || dom.document_target(document)?.is_some()
+    };
+    if settled {
+        state.dom.borrow_mut().set_autofocus_processed(document);
+        return Ok(());
+    }
+    let candidates = state.dom.borrow_mut().take_autofocus_candidates(document);
+    for node in candidates {
+        // A candidate that is not focusable now is discarded, as in HTML.
+        if !focus_navigation::eligible_for(state, node, false)?
+            || css_suppresses_focus_in_scope(scope, state, node)?
+        {
+            continue;
+        }
+        state.dom.borrow_mut().set_autofocus_processed(document);
+        focus_html_element(scope, state, node, false)?;
+        if scope.is_execution_terminating() {
+            return Err(V8BindingError::JavaScriptException);
+        }
+        scope.perform_microtask_checkpoint();
+        return state.finish_platform_task_checkpoint();
+    }
+    Ok(())
+}
+
 struct Reveal {
     identity: Rc<()>,
     generation: u64,
@@ -246,6 +308,7 @@ pub(super) fn delay(state: &V8BindingState) -> Option<std::time::Duration> {
         || playback.is_some()
         || css
         || !frames.callbacks.is_empty()
+        || autofocus_pending(state)
         || resize_observers::needs_render(state)
         || intersection_observers::needs_render(state);
     sampling_delay(
@@ -273,6 +336,12 @@ pub(super) fn run(
         return font_loading::drain_events(scope,state);
     }
     if !reveal(scope, state)? {
+        return Ok(());
+    }
+    // HTML update-the-rendering: autofocus candidates are flushed before the
+    // resize, animation and callback steps (order relied on from memory).
+    flush_autofocus(scope, state)?;
+    if !rendering_allowed(state) {
         return Ok(());
     }
     struct RenderingClockGuard<'a>(&'a V8BindingState);
@@ -460,5 +529,127 @@ mod scheduling_tests {
         assert!(reveal(scope, &state).unwrap());
         assert!(execute(scope, "calls.join()==='first,first,second'"));
         assert!(delay(&state).is_none());
+    }
+}
+
+#[cfg(test)]
+mod autofocus_tests {
+    use super::*;
+    fn eval(scope: &mut v8::PinScope, source: &str) -> bool {
+        let source = v8::String::new(scope, source).unwrap();
+        v8::Script::compile(scope, source, None)
+            .unwrap()
+            .run(scope)
+            .unwrap()
+            .is_true()
+    }
+    fn fixture(scope: &mut v8::PinScope, source: &str) -> Rc<V8BindingState> {
+        let context = scope.get_current_context();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(source).into_runtime().unwrap(),
+        ));
+        install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap()
+    }
+    #[test]
+    fn document_without_autofocus_elements_requests_no_rendering_step() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = fixture(scope, "<!doctype html><body><input id=a></body>");
+        let document = state.document_root();
+        assert!(!autofocus_pending(&state));
+        // Once the page is revealed nothing else wants a rendering step, so
+        // the whole delay is idle; it stays idle across DOM changes, and
+        // across an `autofocus` attribute that is set but never inserted.
+        assert!(reveal(scope, &state).unwrap());
+        assert!(delay(&state).is_none());
+        assert!(eval(
+            scope,
+            "for(let i=0;i<64;i++){const e=document.createElement('input');document.body.append(e);e.setAttribute('data-n',i)}document.getElementById('a').remove();document.createElement('input').autofocus=true;true",
+        ));
+        assert!(!state.dom.borrow().has_autofocus_candidates(document));
+        assert!(!autofocus_pending(&state));
+        assert!(delay(&state).is_none());
+        // The flush has nothing recorded: no focus, and the flag stays unset.
+        flush_autofocus(scope, &state).unwrap();
+        assert_eq!(state.dom.borrow().focused(), None);
+        assert!(!state.dom.borrow().autofocus_processed(document));
+        assert!(delay(&state).is_none());
+        // Inserting an element that carries the attribute is what asks.
+        assert!(eval(
+            scope,
+            "const d=document.createElement('input');d.autofocus=true;document.body.append(d);true",
+        ));
+        assert!(autofocus_pending(&state));
+        assert!(delay(&state).is_some());
+    }
+    #[test]
+    fn rendering_step_focuses_the_first_focusable_candidate_once() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = fixture(
+            scope,
+            "<body><input id=a autofocus disabled><input id=b autofocus><input id=c autofocus></body>",
+        );
+        assert!(eval(
+            scope,
+            "globalThis.seen=[];for(const id of ['a','b','c'])document.getElementById(id).addEventListener('focus',()=>seen.push(id));true",
+        ));
+        assert!(autofocus_pending(&state));
+        flush_autofocus(scope, &state).unwrap();
+        let b = state.dom.borrow().find_by_id("b").unwrap();
+        assert_eq!(state.dom.borrow().focused(), Some(b));
+        assert!(eval(
+            scope,
+            "seen.join()==='b'&&document.activeElement===document.getElementById('b')",
+        ));
+        // The processed flag is set: no later candidate or step focuses again.
+        let document = state.document_root();
+        assert!(state.dom.borrow().autofocus_processed(document));
+        assert!(!autofocus_pending(&state));
+        assert!(eval(
+            scope,
+            "document.getElementById('b').blur();const d=document.createElement('input');d.autofocus=true;document.body.append(d);true",
+        ));
+        assert!(!autofocus_pending(&state));
+        flush_autofocus(scope, &state).unwrap();
+        assert!(eval(scope, "seen.join()==='b'"));
+    }
+    #[test]
+    fn unfocusable_candidates_are_consumed_and_existing_focus_ends_autofocus() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = fixture(
+            scope,
+            "<body><input id=a><input id=x autofocus disabled></body>",
+        );
+        let document = state.document_root();
+        // The only candidate cannot be focused: it is consumed, the flag
+        // stays unset and no further rendering step is requested for it.
+        assert!(autofocus_pending(&state));
+        flush_autofocus(scope, &state).unwrap();
+        assert_eq!(state.dom.borrow().focused(), None);
+        assert!(!state.dom.borrow().autofocus_processed(document));
+        assert!(!autofocus_pending(&state));
+        // Script focuses another element, then inserts a candidate: the
+        // flush sets the flag instead of moving focus.
+        assert!(eval(
+            scope,
+            "document.getElementById('a').focus();const d=document.createElement('input');d.id='d';d.autofocus=true;document.body.append(d);true",
+        ));
+        assert!(autofocus_pending(&state));
+        flush_autofocus(scope, &state).unwrap();
+        let a = state.dom.borrow().find_by_id("a").unwrap();
+        assert_eq!(state.dom.borrow().focused(), Some(a));
+        assert!(state.dom.borrow().autofocus_processed(document));
+        assert!(!autofocus_pending(&state));
     }
 }

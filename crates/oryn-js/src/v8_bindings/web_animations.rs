@@ -93,6 +93,12 @@ impl PromiseCell {
             return;
         }
         self.settled = true;
+        if reject && let Some(resolver) = self.resolver.to_local(scope) {
+            // Web Animations: a ready/finished promise rejected by cancel()
+            // has [[PromiseIsHandled]] set, so it never becomes an unhandled
+            // rejection. Mark it before the queued rejection is delivered.
+            resolver.get_promise(scope).mark_as_handled();
+        }
         if let Some(owner) = self.owner.upgrade() {
             owner
                 .web_animations
@@ -2688,14 +2694,17 @@ fn operation<'s>(
             "finish" => finish_animation(scope, &state, args.this(), &mut animation)?,
             "cancel" => {
                 let active = animation.play_state() != "idle";
-                let error = dom_exception_value(scope, "AbortError")?;
-                if animation.pending.is_some() {
-                    animation.ready.settle(scope, error, true);
-                    renew_promise(scope, &state, args.this(), &mut animation, true)?;
-                    animation.ready.settle(scope, args.this().into(), false);
+                // An idle animation keeps its current promises.
+                if active {
+                    let error = dom_exception_value(scope, "AbortError")?;
+                    if animation.pending.is_some() {
+                        animation.ready.settle(scope, error, true);
+                        renew_promise(scope, &state, args.this(), &mut animation, true)?;
+                        animation.ready.settle(scope, args.this().into(), false);
+                    }
+                    animation.finished.settle(scope, error, true);
+                    renew_promise(scope, &state, args.this(), &mut animation, false)?;
                 }
-                animation.finished.settle(scope, error, true);
-                renew_promise(scope, &state, args.this(), &mut animation, false)?;
                 animation.pending = None;
                 animation.hold = None;
                 animation.start = None;
@@ -3445,6 +3454,49 @@ mod tests {
             .unwrap()
             .run(scope)
             .unwrap()
+    }
+    #[test]
+    fn cancel_rejections_are_marked_handled_and_idle_cancel_keeps_promises() {
+        thread_local! {
+            static UNHANDLED: Cell<u32> = const { Cell::new(0) };
+        }
+        extern "C" fn on_reject(message: v8::PromiseRejectMessage) {
+            if matches!(
+                message.get_event(),
+                v8::PromiseRejectEvent::PromiseRejectWithNoHandler
+            ) {
+                UNHANDLED.with(|count| count.set(count.get() + 1));
+            }
+        }
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><div id='target'></div>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        isolate.set_promise_reject_callback(on_reject);
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        // animate() leaves a pending play: cancel() rejects both promises. The
+        // second cancel() finds an idle animation and changes nothing.
+        assert!(eval(scope, r#"(()=>{
+            globalThis.log=[];
+            globalThis.a=document.getElementById('target').animate([{opacity:'0'},{opacity:'1'}],{duration:100});
+            globalThis.finished=a.finished;
+            globalThis.ready=a.ready;
+            a.cancel();
+            globalThis.idleFinished=a.finished;
+            a.cancel();
+            finished.then(()=>log.push('finished fulfilled'),e=>log.push('finished '+e.name));
+            ready.then(()=>log.push('ready fulfilled'),e=>log.push('ready '+e.name));
+            return a.playState==='idle'&&finished!==idleFinished&&a.finished===idleFinished;
+        })()"#).is_true());
+        scope.perform_microtask_checkpoint();
+        assert!(eval(scope, "log.sort().join()==='finished AbortError,ready AbortError'").is_true());
+        UNHANDLED.with(|count| assert_eq!(count.get(), 0));
     }
     #[test]
     fn native_animation_objects_promises_and_pseudo_samples_follow_playback() {

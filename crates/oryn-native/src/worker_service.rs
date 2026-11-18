@@ -315,12 +315,25 @@ impl BrowserContext {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        // The document's own report-only field rides with its own response
+        // constraint (never an ancestor's). Enforcement reads only
+        // `permissions-policy`; keep within the snapshot's header bound.
+        let mut own = fields(&policy.headers);
+        let report_only = policy
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("permissions-policy-report-only"))
+            .cloned()
+            .collect::<Vec<_>>();
+        if own.len() + report_only.len() <= 256 {
+            own.extend(report_only);
+        }
         let mut result = Snapshot {
             origin: origin.serialized.clone(),
             container: false,
             constraints: vec![Constraint::Header {
                 origin: origin.serialized,
-                headers: fields(&policy.headers),
+                headers: own,
             }],
         };
         let mut current = owner.clone();
@@ -4342,6 +4355,60 @@ impl BrowserContext {
             resource,
         )
     }
+    /// The document `initiator` follows a hyperlink to `url` that opens a new
+    /// page. The entry is the one the unchanged `resolve_native_blob` rule
+    /// gives that document now; it is kept for that document's link page
+    /// open (`take_blob_link_open`) and for nothing else.
+    pub(crate) fn capture_native_blob_link_open(
+        &self,
+        initiator: &AgentOwner,
+        url: &str,
+    ) -> Result<(), WorkerError> {
+        let resource = self.resolve_native_blob(initiator, url)?;
+        self.retain_blob_capture(
+            initiator.clone(),
+            url,
+            blob_capture::Consumer::LinkOpen,
+            resource,
+        )
+    }
+    /// Page-open admission of a hyperlink's blob destination from the entry
+    /// captured when the document `creator` of `opener` followed the link.
+    /// The document is identified exactly as in `resolve_blob_page_open`; the
+    /// capture is consumed and honoured only while that document is still
+    /// the active one and the entry's creator is retained.
+    pub(crate) fn take_blob_link_open(
+        &self,
+        opener: PageId,
+        creator: &oryn_js::worker_wire::Creator,
+        url: &str,
+    ) -> Option<blob_capture::BlobPageOpen> {
+        let oryn_js::worker_wire::Creator::Window {
+            target,
+            document_generation,
+            stream_epoch,
+        } = creator
+        else {
+            return None;
+        };
+        let parsed = self.resolve_page_url(opener, url).ok()?;
+        if parsed.scheme() != "blob" {
+            return None;
+        }
+        let (initiator, _, _) = self
+            .window_worker_creator(opener, target, *document_generation, *stream_epoch)
+            .ok()?;
+        let resource = self.take_blob_capture(
+            blob_capture::Claim::LinkOpen(&initiator),
+            opener,
+            parsed.as_str(),
+        )?;
+        Some(blob_capture::BlobPageOpen {
+            initiator,
+            url: parsed.into(),
+            resource,
+        })
+    }
     /// The document `initiator` starts a script navigation of the navigable
     /// whose current document is `target`. A blob destination is captured for
     /// that navigable; any other destination ends an earlier capture for it.
@@ -4779,6 +4846,86 @@ mod blob_authority_tests {
         start(&opener, &url);
         assert_eq!(captures(&context), 1);
         retire_root(&context, &target_page);
+        assert_eq!(captures(&context), 0);
+    }
+
+    // url-in-tags-revoke: <a target=_blank>.click() then revokeObjectURL().
+    #[test]
+    fn link_open_started_before_revocation_keeps_its_blob_entry_once() {
+        use oryn_js::worker_wire::Creator;
+        let context = Browser::new().new_context();
+        let (opener_page, opener) = page(&context, "https://a.test/opener");
+        let (foreign_page, foreign) = page(&context, "https://b.test/foreign");
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let register = || {
+            context
+                .register_native_blob(opener.clone(), b"<p>popup".to_vec(), "text/html".into())
+                .unwrap()
+        };
+        // Revoked before the link is followed: nothing is captured.
+        let early = register();
+        context.revoke_native_blob(&opener, &early).unwrap();
+        assert!(
+            context
+                .capture_native_blob_link_open(&opener, &early)
+                .is_err()
+        );
+        assert!(
+            context
+                .take_blob_link_open(opener_page.page_id(), &creator, &early)
+                .is_none()
+        );
+        // A document that cannot read the entry cannot capture it.
+        let url = register();
+        assert!(
+            context
+                .capture_native_blob_link_open(&foreign, &url)
+                .is_err()
+        );
+        assert_eq!(captures(&context), 0);
+        context
+            .capture_native_blob_link_open(&opener, &url)
+            .unwrap();
+        context.revoke_native_blob(&opener, &url).unwrap();
+        assert!(
+            context
+                .resolve_blob_page_open(opener_page.page_id(), &creator, &url)
+                .is_none()
+        );
+        // Not an element load or a navigation of the document, and not a
+        // link open of another page's document.
+        assert!(context.take_blob_script_capture(&opener, &url).is_none());
+        assert!(
+            context
+                .take_blob_frame_capture(&opener, None, &url)
+                .is_none()
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&opener, &url)
+                .is_none()
+        );
+        assert!(
+            context
+                .take_blob_link_open(foreign_page.page_id(), &creator, &url)
+                .is_none()
+        );
+        assert_eq!(captures(&context), 1);
+        let open = context
+            .take_blob_link_open(opener_page.page_id(), &creator, &format!("{url}#fragment"))
+            .unwrap();
+        assert!(open.initiator == opener);
+        assert_eq!(open.resource.bytes, b"<p>popup");
+        assert!(
+            context
+                .take_blob_link_open(opener_page.page_id(), &creator, &url)
+                .is_none(),
+            "single use"
+        );
         assert_eq!(captures(&context), 0);
     }
 

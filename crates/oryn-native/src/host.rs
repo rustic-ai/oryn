@@ -4429,6 +4429,79 @@ mod raw_v8 {
         }
     }
 
+    // HTML queueMicrotask(). The callback runs as its own microtask and an
+    // exception it throws is reported to the callback's global (an `error`
+    // event), never turned into a promise rejection. Installed per realm at
+    // run time, not through install_host_functions!: that macro also builds
+    // the startup snapshot, whose callbacks need an external-reference entry.
+    fn install_queue_microtask(
+        scope: &mut v8::PinScope<'_, '_, ()>,
+        context: v8::Local<v8::Context>,
+    ) {
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let (Some(function), Some(name)) = (
+            v8::Function::builder(queue_microtask_callback)
+                .length(1)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope),
+            v8::String::new(scope, "queueMicrotask"),
+        ) else {
+            return;
+        };
+        function.set_name(name);
+        context
+            .global(scope)
+            .set(scope, name.into(), function.into());
+    }
+
+    fn queue_microtask_callback(
+        scope: &mut v8::PinScope,
+        args: v8::FunctionCallbackArguments,
+        _return_value: v8::ReturnValue<v8::Value>,
+    ) {
+        let Ok(callback) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+            throw_type_error(scope, "queueMicrotask callback must be callable");
+            return;
+        };
+        let Some(job) = v8::Function::builder(run_queued_microtask)
+            .data(callback.into())
+            .build(scope)
+        else {
+            return;
+        };
+        scope.enqueue_microtask(job);
+    }
+
+    fn run_queued_microtask(
+        scope: &mut v8::PinScope,
+        args: v8::FunctionCallbackArguments,
+        _return_value: v8::ReturnValue<v8::Value>,
+    ) {
+        let Ok(callback) = v8::Local::<v8::Function>::try_from(args.data()) else {
+            return;
+        };
+        v8::tc_scope!(let scope, scope);
+        let callback = v8::Local::new(scope, callback);
+        let receiver = v8::undefined(scope).into();
+        if callback.call(scope, receiver, &[]).is_some() || scope.is_execution_terminating() {
+            return;
+        }
+        let exception = scope.exception();
+        let message = scope.message();
+        scope.reset();
+        // A retired global reports nothing, as for its other callbacks.
+        if callback
+            .get_creation_context(scope)
+            .and_then(|context| context.get_slot::<V8BindingState>())
+            .is_some_and(|state| state.execution_retired())
+        {
+            return;
+        }
+        if let Some(exception) = exception {
+            let _ = report_timer_exception(scope, callback, exception, message);
+        }
+    }
+
     fn install_generated_binding_metadata(scope: &mut v8::ContextScope<v8::HandleScope>) {
         let interfaces = oryn_js::generated::GENERATED_INTERFACES
             .iter()
@@ -4600,6 +4673,7 @@ mod raw_v8 {
             .insert(realm, (environment, endpoints));
         install_native_window_lifecycle(scope, context)?;
         install_host_functions!(scope, context);
+        install_queue_microtask(scope, context);
         record_realm_memory(scope, "realm_context_created_memory", realm);
         let weak_context = v8::Weak::new(scope, context);
         scope
@@ -7231,6 +7305,16 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 .get(&self.active_realm)
                 .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
                 .reschedule_dynamic_frame(frame);
+            Ok(())
+        }
+
+        /// The active realm embeds a frame whose content is about to
+        /// navigate to `url`; see the binding-state method.
+        pub fn capture_frame_navigation_blob(&mut self, url: &str) -> Result<(), HostError> {
+            self.binding_states
+                .get(&self.active_realm)
+                .ok_or_else(|| HostError::Execution("active Rust DOM is unavailable".into()))?
+                .capture_frame_navigation_blob(url);
             Ok(())
         }
 
@@ -10049,6 +10133,13 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 .get(&self.active_realm)
                 .is_some_and(|state| state.has_sticky_user_activation())
         }
+        /// HTML "completely loaded": false until the load and pageshow events
+        /// of the realm's document have been dispatched.
+        pub fn realm_document_completely_loaded(&self, realm: RealmId) -> bool {
+            self.binding_states
+                .get(&realm)
+                .is_some_and(|state| state.document_completely_loaded())
+        }
         pub fn realm_is_initial_navigation_document(&self, realm: RealmId) -> bool {
             self.binding_states
                 .get(&realm)
@@ -10482,6 +10573,48 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                     report_wasm: report,
                 }));
             }
+            Ok(())
+        }
+
+        /// Narrow the active realm's string and WebAssembly compilation
+        /// decisions by its own response policy. A frame document starts with
+        /// its creator's decisions; a response policy that lacks
+        /// `'unsafe-eval'` / `'wasm-unsafe-eval'` must still gate the frame.
+        /// This only ever removes a grant or adds an owed report, so an
+        /// inherited restriction is never lifted here.
+        pub fn constrain_code_generation(
+            &mut self,
+            allow_eval: bool,
+            allow_wasm: bool,
+            report_wasm: bool,
+        ) -> Result<(), HostError> {
+            if allow_eval && allow_wasm && !report_wasm {
+                return Ok(());
+            }
+            let context = self
+                .contexts
+                .get(&self.active_realm)
+                .ok_or_else(|| HostError::Execution("active realm context is unavailable".into()))?
+                .clone();
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let context = v8::Local::new(handle_scope, &context);
+            let current = context.get_slot::<DocumentCodePolicy>();
+            let allow_eval = allow_eval && current.as_ref().is_none_or(|policy| policy.allow_eval);
+            let allow_wasm = allow_wasm && current.as_ref().is_none_or(|policy| policy.allow_wasm);
+            let report_wasm =
+                report_wasm || current.as_ref().is_some_and(|policy| policy.report_wasm);
+            context.set_allow_generation_from_strings(allow_eval);
+            context.set_slot(Rc::new(DocumentCodePolicy {
+                trusted_types: current
+                    .as_ref()
+                    .map(|policy| policy.trusted_types.clone())
+                    .unwrap_or_default(),
+                allow_eval,
+                allow_wasm,
+                report_wasm,
+            }));
+            let scope = &mut v8::ContextScope::new(handle_scope, context);
+            sync_code_generation_gate(scope, context, allow_eval);
             Ok(())
         }
 
@@ -25353,6 +25486,27 @@ mod tests {
         );
         assert_eq!(host.evaluate_string("1 + 1").unwrap(), "2");
         assert_eq!(host.drain_scheduled_timers(false).unwrap(), 0);
+    }
+
+    #[test]
+    fn queue_microtask_is_native_ordered_and_survives_a_throwing_callback() {
+        let mut host = RawV8Host::new();
+        assert_eq!(
+            host.evaluate_string(
+                "[typeof queueMicrotask,queueMicrotask.length,queueMicrotask.name,(()=>{try{queueMicrotask(1);return 'missed'}catch(e){return e.name}})(),(()=>{try{new queueMicrotask(()=>{});return 'missed'}catch(e){return e.name}})()].join('|')"
+            )
+            .unwrap(),
+            "function|1|queueMicrotask|TypeError|TypeError"
+        );
+        host.execute("globalThis.order=[];queueMicrotask(()=>{order.push('first');throw new Error('boom')});queueMicrotask(()=>order.push('second'));Promise.resolve().then(()=>order.push('third'));order.push('sync')")
+            .unwrap();
+        host.run_microtask_checkpoint().unwrap();
+        assert_eq!(
+            host.evaluate_string("order.join(',')").unwrap(),
+            "sync,first,second,third"
+        );
+        // The thrown exception is reported, not converted into a rejection.
+        assert!(host.take_unhandled_promise_rejections().is_empty());
     }
 
     #[test]

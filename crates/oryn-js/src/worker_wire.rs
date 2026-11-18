@@ -388,10 +388,13 @@ pub enum AgentServiceRequest {
     /// blob URL `url` now: a classic or module script (`script`), otherwise
     /// an iframe/frame navigation. The parent keeps the entry it resolves for
     /// that document for the one load; nothing is returned to present later.
+    /// `link`: the document followed a hyperlink to `url` that opens a new
+    /// page; the entry is kept for that document's link page open instead.
     BlobCapture {
         creator: Creator,
         url: String,
         script: bool,
+        link: bool,
     },
     Create(AgentCreation),
     Post {

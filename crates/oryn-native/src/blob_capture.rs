@@ -41,6 +41,8 @@ pub(crate) enum Consumer {
     /// A classic or module script element load started by the initiating
     /// document.
     Script,
+    /// The page open of a hyperlink the initiating document followed.
+    LinkOpen,
 }
 impl Consumer {
     /// The navigable a navigation capture is for: page and frame token.
@@ -54,7 +56,10 @@ impl Consumer {
                     WindowTarget::Frame(token) => Some(token.as_str()),
                 },
             )),
-            Self::Target(AgentOwner::Agent(_)) | Self::FrameElement | Self::Script => None,
+            Self::Target(AgentOwner::Agent(_))
+            | Self::FrameElement
+            | Self::Script
+            | Self::LinkOpen => None,
         }
     }
     fn pending(&self) -> bool {
@@ -75,6 +80,8 @@ pub(crate) enum Claim<'a> {
     },
     FrameElement(&'a AgentOwner),
     Script(&'a AgentOwner),
+    /// A link page open whose source document is this one.
+    LinkOpen(&'a AgentOwner),
 }
 
 /// A blob destination admitted for a page open, resolved once for the opener.
@@ -135,7 +142,8 @@ impl Capture {
                 },
             ) => page == claimed && epoch == root_epoch,
             (Consumer::FrameElement, Claim::FrameElement(owner))
-            | (Consumer::Script, Claim::Script(owner)) => &self.initiator == *owner,
+            | (Consumer::Script, Claim::Script(owner))
+            | (Consumer::LinkOpen, Claim::LinkOpen(owner)) => &self.initiator == *owner,
             _ => false,
         }
     }
@@ -389,6 +397,62 @@ mod tests {
             assert_eq!(captures.len(), 0);
             assert_eq!(captures.bytes(), 0);
         }
+    }
+
+    #[test]
+    fn link_open_capture_is_single_use_and_bound_to_the_activating_document() {
+        let now = Instant::now();
+        let owner = root(1);
+        let mut captures = Captures::default();
+        insert(&mut captures, &owner, Consumer::LinkOpen, now).unwrap();
+        // Another page, another realm of the page and a later document of
+        // the realm do not match.
+        for foreign in [
+            root(2),
+            window(1, WindowTarget::Frame("f".into()), 1),
+            window(1, WindowTarget::Root, 2),
+        ] {
+            assert!(captures.take(Claim::LinkOpen(&foreign), URL, now).is_none());
+        }
+        // It is not an element load or a navigation capture of the document,
+        // and an element load capture is not a link capture.
+        for script in [true, false] {
+            assert!(captures.take(load(script, &owner), URL, now).is_none());
+        }
+        assert!(captures.take(navigation(&owner, 0), URL, now).is_none());
+        assert!(
+            captures
+                .take(Claim::LinkOpen(&owner), "blob:https://a.test/other", now)
+                .is_none()
+        );
+        assert_eq!(captures.len(), 1);
+        let mut elements = Captures::default();
+        insert(&mut elements, &owner, Consumer::FrameElement, now).unwrap();
+        assert!(elements.take(Claim::LinkOpen(&owner), URL, now).is_none());
+        // It does not belong to a navigable: another navigation of the
+        // document's own navigable leaves it in place.
+        captures.release_navigable(PageId(1), None);
+        assert_eq!(captures.len(), 1);
+        let (initiator, taken) = captures
+            .take(Claim::LinkOpen(&owner), &format!("{URL}#fragment"), now)
+            .unwrap();
+        assert_eq!(initiator, owner);
+        assert_eq!(taken.bytes, vec![7; 3]);
+        assert!(
+            captures.take(Claim::LinkOpen(&owner), URL, now).is_none(),
+            "replay"
+        );
+        assert_eq!(captures.bytes(), 0);
+        // Deadline and retirement of the activating document end it.
+        insert(&mut captures, &owner, Consumer::LinkOpen, now).unwrap();
+        assert!(
+            captures
+                .take(Claim::LinkOpen(&owner), URL, now + Duration::from_secs(30))
+                .is_none()
+        );
+        insert(&mut captures, &owner, Consumer::LinkOpen, now).unwrap();
+        captures.release_owner(&owner);
+        assert_eq!(captures.len(), 0);
     }
 
     #[test]

@@ -198,6 +198,7 @@ impl NativeAgentRuntime {
             )));
             if bootstrap.kind != AgentKind::AudioWorklet {
                 install_host_functions!(handles, context);
+                install_queue_microtask(handles, context);
             }
             let scope = &mut v8::ContextScope::new(handles, context);
             let dom = oryn_dom::html::parse("<!doctype html>")
@@ -258,12 +259,21 @@ impl NativeAgentRuntime {
             )
             .ok_or_else(|| agent_error("worker name allocation"))?;
             let key = v8::String::new(scope, "name").unwrap();
-            context.global(scope).define_own_property(
-                scope,
-                key.into(),
-                name.into(),
-                v8::PropertyAttribute::READ_ONLY,
-            );
+            // `name` is [Replaceable] on DedicatedWorkerGlobalScope and
+            // SharedWorkerGlobalScope (script may assign or redeclare it) and
+            // is not a member of ServiceWorkerGlobalScope.
+            if bootstrap.kind != AgentKind::Service {
+                context.global(scope).define_own_property(
+                    scope,
+                    key.into(),
+                    name.into(),
+                    if bootstrap.kind == AgentKind::AudioWorklet {
+                        v8::PropertyAttribute::READ_ONLY
+                    } else {
+                        v8::PropertyAttribute::NONE
+                    },
+                );
+            }
             // No PageId-based native context callback or legacy same-isolate
             // worker bridge is available to an independently owned agent.
             for name in [
@@ -402,8 +412,19 @@ impl NativeAgentRuntime {
             Object.defineProperty(WorkerLocation.prototype,'toString',{{value:function toString(){{if(this!==location)throw new TypeError('WorkerLocation receiver');return parts.href}},writable:true,configurable:true}});
             Object.defineProperty(WorkerLocation.prototype,Symbol.toStringTag,{{value:'WorkerLocation',configurable:true}});
             globalThis.WorkerLocation=WorkerLocation;Object.defineProperty(globalThis,'location',{{value:location,writable:false,enumerable:true,configurable:false}});
-            globalThis.setTimeout=(fn,delay=0,...args)=>schedule(fn,delay,false,args);
-            globalThis.setInterval=(fn,delay=0,...args)=>schedule(fn,delay,true,args);
+            // TimerHandler is (DOMString or Function): anything not callable is
+            // converted to a string when the timer is set and compiled as script
+            // (same handling as the Window bootstrap; an eval-blocking policy
+            // makes the call return 0 without scheduling).
+            const compile=globalThis.Function;
+            const handler=fn=>{{if(typeof fn==='function')return fn;try{{return compile(String(fn))}}catch(error){{if(!(error instanceof EvalError))throw error;return null}}}};
+            globalThis.setTimeout=(fn,delay=0,...args)=>{{fn=handler(fn);return fn===null?0:schedule(fn,delay,false,args)}};
+            globalThis.setInterval=(fn,delay=0,...args)=>{{fn=handler(fn);return fn===null?0:schedule(fn,delay,true,args)}};
+            // NavigatorID / NavigatorLanguage / NavigatorOnLine /
+            // NavigatorConcurrentHardware values, matching the Window bootstrap.
+            const identity={{appCodeName:'Mozilla',appName:'Netscape',appVersion:'Oryn/0.1',platform:'MacIntel',product:'Gecko',userAgent:'Oryn/0.1',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,hardwareConcurrency:1}};
+            const navigator=globalThis.navigator;
+            for(const key of Object.keys(identity))Object.defineProperty(WorkerNavigator.prototype,key,{{get(){{if(this!==navigator)throw new TypeError('WorkerNavigator receiver');return identity[key]}},enumerable:true,configurable:true}});
             globalThis.clearTimeout=globalThis.clearInterval=id=>cancel(Number(id));
         }})()"#)).map_err(agent_error)?;
         }
@@ -537,6 +558,10 @@ impl NativeAgentRuntime {
                         return None;
                     }
                     let promise = evaluate_module_once(scope, module)?;
+                    // The agent reports a rejection of the root evaluation
+                    // promise itself (as the worker's error); it must not also
+                    // be notified as an author-unhandled rejection.
+                    promise.mark_as_handled();
                     scope.perform_microtask_checkpoint();
                     if promise.state() == v8::PromiseState::Rejected {
                         if self.bootstrap.kind == AgentKind::AudioWorklet {
@@ -1080,6 +1105,18 @@ impl AgentRuntime for NativeAgentRuntime {
                             "worker external task interrupted",
                         ));
                     }
+                }
+                if self.tasks_stopped(&endpoint) {
+                    break;
+                }
+                // HTML "notify about rejected promises" for the worker global:
+                // this queues the unhandledrejection / rejectionhandled tasks,
+                // which the next platform-task drain dispatches. The returned
+                // diagnostics have no consumer in a worker (the rejection is
+                // already recorded by native timing). Worklets have no such
+                // events and keep the previous behaviour.
+                if self.bootstrap.kind != AgentKind::AudioWorklet {
+                    let _ = self.host.take_unhandled_promise_rejections();
                 }
                 pump.observe(progress != 0, || {
                     let state = self.host.binding_states.get(&self.host.active_realm);
@@ -2096,6 +2133,17 @@ mod agent_runtime_tests {
             assert!(alive);
             process.terminate().unwrap();
         }
+    }
+
+    #[test]
+    fn worker_unhandled_rejection_fires_event_in_worker_realm() {
+        let source = "addEventListener('unhandledrejection',e=>{e.preventDefault();postMessage('unhandled:'+e.reason+':'+(e.promise instanceof Promise));close()});Promise.reject('boom');";
+        let mut process = launch(
+            bootstrap(source, AgentKind::Dedicated, ScriptType::Classic),
+            BTreeMap::new(),
+        );
+        verify(message(&mut process), "received==='unhandled:boom:true'");
+        process.terminate().unwrap();
     }
 
     #[test]
@@ -3192,6 +3240,46 @@ mod agent_runtime_tests {
             "[false,false]", "service workers retain URL parsing, not object URL lifecycle methods");
         assert_eq!(runtime.host.evaluate_string("new URL('/a','https://example.test/root').href").unwrap(),
             "https://example.test/a");
+    }
+    #[test]
+    fn worker_globals_have_replaceable_name_navigator_identity_and_queue_microtask() {
+        for kind in [AgentKind::Dedicated, AgentKind::Shared, AgentKind::Service] {
+            let mut runtime = inline(
+                kind,
+                "'use strict';for(var name in {replaced:1}){}globalThis.probe=[name,typeof queueMicrotask,queueMicrotask.length,typeof navigator.userAgent,navigator.appName,navigator.product,'vendor' in navigator].join('|');",
+            );
+            assert_eq!(
+                runtime.host.evaluate_string("probe").unwrap(),
+                "replaced|function|1|string|Netscape|Gecko|false"
+            );
+        }
+        let mut service = inline(
+            AgentKind::Service,
+            "globalThis.own=Object.hasOwn(self,'name');",
+        );
+        assert_eq!(service.host.evaluate_string("String(own)").unwrap(), "false");
+    }
+    #[test]
+    fn worker_timers_accept_stringifiable_handlers() {
+        // The inner string timer is set while the outer handler is converted,
+        // with a shorter delay, so it runs first.
+        let source = r#"var log=[];setTimeout({toString(){setTimeout("log.push('ONE')",0);return "log.push('TWO');postMessage(log.join(' '));close()"}},20);"#;
+        let mut process = launch(
+            bootstrap(source, AgentKind::Dedicated, ScriptType::Classic),
+            BTreeMap::new(),
+        );
+        verify(message(&mut process), "received==='ONE TWO'");
+        process.terminate().unwrap();
+    }
+    #[test]
+    fn worker_microtask_exception_fires_error_event_not_rejection() {
+        let source = "addEventListener('unhandledrejection',()=>postMessage('rejection'));addEventListener('error',e=>{e.preventDefault();postMessage('error:'+(String(e.message).includes('boom')||(!!e.error&&e.error.message==='boom')));close()});queueMicrotask(()=>{throw new Error('boom')});";
+        let mut process = launch(
+            bootstrap(source, AgentKind::Dedicated, ScriptType::Classic),
+            BTreeMap::new(),
+        );
+        verify(message(&mut process), "received==='error:true'");
+        process.terminate().unwrap();
     }
     #[test]
     fn independent_worker_globals_have_distinct_scope_and_native_platform_bindings() {

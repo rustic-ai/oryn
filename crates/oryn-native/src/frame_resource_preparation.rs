@@ -794,6 +794,7 @@ fn frame_context_bytes(context: &FrameNavigationContext) -> Result<usize, String
         &context.download,
         &context.initiator_url,
         &context.referrer_policy,
+        &context.target_url,
     ] {
         bytes.optional(value)?;
     }
@@ -1132,6 +1133,7 @@ mod tests {
             initiator_url: None,
             referrer_policy: None,
             post: None,
+            target_url: None,
             before_unload_checked: false,
         }
     }
@@ -1444,6 +1446,7 @@ mod tests {
             initiator_url: None,
             referrer_policy: None,
             post: None,
+            target_url: None,
             before_unload_checked: false,
         };
         let state = oryn_common::navigation_request::NavigationRequestState {
@@ -1585,6 +1588,7 @@ mod tests {
             initiator_url: Some("https://example.test/source".into()),
             referrer_policy: None,
             post: None,
+            target_url: None,
             before_unload_checked: false,
         });
         sender
@@ -2170,6 +2174,7 @@ mod tests {
                 initiator_url: None,
                 referrer_policy: None,
                 post: None,
+                target_url: None,
                 before_unload_checked: false,
             });
             sender
@@ -2260,13 +2265,189 @@ mod tests {
         page.agent.host.adopt_created_realms();
         page.drain_frame_location_navigations().unwrap();
         assert!(page.pending_frame_navigations[&(parent, frame)].replace);
+        // The navigation carries its own target; the owner's content
+        // attribute keeps the value author script gave it.
+        assert_eq!(
+            page.pending_frame_navigations[&(parent, frame)]
+                .target_url
+                .as_deref(),
+            Some("https://example.test/next")
+        );
         page.agent.host.activate_realm(parent).unwrap();
         assert_eq!(
             page.agent
                 .host
                 .evaluate_string("f.getAttribute('src')")
                 .unwrap(),
-            "https://example.test/next"
+            "https://example.test/no-content"
         );
+    }
+
+    fn source_attribute_fixture() -> (RustExecutableDocument, NodeId) {
+        let resources = [
+            (
+                "https://a.test/first".into(),
+                "<!doctype html><p>first</p>".into(),
+            ),
+            (
+                "https://a.test/second".into(),
+                "<!doctype html><p>second</p>".into(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut page = RustExecutableDocument::load_with_resources(
+            "<!doctype html><iframe id=f src='https://a.test/first'></iframe>",
+            &resources,
+        )
+        .unwrap();
+        settle_frames(&mut page);
+        let frame = page.node_by_id("f").unwrap();
+        (page, frame)
+    }
+    fn settle_frames(page: &mut RustExecutableDocument) {
+        for _ in 0..64 {
+            page.drain_tasks().unwrap();
+            if !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+    }
+    fn child_url(page: &mut RustExecutableDocument) -> String {
+        let realm = page
+            .automation_realms()
+            .into_iter()
+            .find(|realm| realm.parent_realm.is_some() && realm.live)
+            .unwrap()
+            .realm;
+        page.agent.host.activate_realm(realm).unwrap();
+        let url = page.agent.host.location_url().unwrap();
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        url
+    }
+    fn owner_source(page: &mut RustExecutableDocument, frame: NodeId) -> String {
+        let attribute = page
+            .agent
+            .dom
+            .borrow()
+            .attribute(frame, "src")
+            .unwrap()
+            .map(str::to_owned);
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        let reflected = page
+            .agent
+            .host
+            .evaluate_string(
+                "document.getElementById('f').getAttribute('src')+'|'+document.getElementById('f').src",
+            )
+            .unwrap();
+        format!("{}|{reflected}", attribute.unwrap_or_default())
+    }
+    fn navigate_child(page: &mut RustExecutableDocument, script: &str) {
+        let realm = page
+            .automation_realms()
+            .into_iter()
+            .find(|realm| realm.parent_realm.is_some() && realm.live)
+            .unwrap()
+            .realm;
+        page.agent.host.activate_realm(realm).unwrap();
+        page.agent.host.execute(script).unwrap();
+        page.drain_frame_location_navigations().unwrap();
+    }
+
+    // HTML: navigating a child navigable changes its active document and URL,
+    // never the container's content attributes. Only author script or markup
+    // changes `src`.
+    #[test]
+    fn child_location_navigation_keeps_owner_source_attribute() {
+        const FIRST: &str = "https://a.test/first|https://a.test/first|https://a.test/first";
+        let (mut page, frame) = source_attribute_fixture();
+        assert_eq!(child_url(&mut page), "https://a.test/first");
+        let parent = page.top_realm;
+        navigate_child(&mut page, "location.href='https://a.test/second'");
+        assert_eq!(
+            page.pending_frame_navigations[&(parent, frame)]
+                .target_url
+                .as_deref(),
+            Some("https://a.test/second")
+        );
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/second");
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+    }
+
+    // A navigation aimed at the frame from outside its document (a form or
+    // link with a `target`, or the driver) is admitted through
+    // navigate_automation_frame_resource and equally leaves `src` alone.
+    #[test]
+    fn targeted_frame_navigation_keeps_owner_source_attribute() {
+        const FIRST: &str = "https://a.test/first|https://a.test/first|https://a.test/first";
+        let (mut page, frame) = source_attribute_fixture();
+        let parent = page.top_realm;
+        let selected = page
+            .automation_realms()
+            .into_iter()
+            .find(|realm| realm.parent_realm.is_some() && realm.live)
+            .unwrap();
+        page.navigate_automation_frame(
+            &selected,
+            "https://a.test/second".into(),
+            "https://a.test/first".into(),
+            "strict-origin-when-cross-origin".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            page.pending_frame_navigations[&(parent, frame)]
+                .target_url
+                .as_deref(),
+            Some("https://a.test/second")
+        );
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/second");
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+    }
+
+    // A joint-history traversal of the child is a navigation of its content
+    // too: it restores the earlier document without touching `src`.
+    #[test]
+    fn child_history_traversal_keeps_owner_source_attribute() {
+        const FIRST: &str = "https://a.test/first|https://a.test/first|https://a.test/first";
+        let (mut page, frame) = source_attribute_fixture();
+        navigate_child(&mut page, "location.assign('https://a.test/second')");
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/second");
+        let receipt = page.begin_joint_history_delta(-1).unwrap().unwrap();
+        for _ in 0..64 {
+            page.drain_tasks().unwrap();
+            page.checkpoint().unwrap();
+            if receipt.poll().is_some() {
+                break;
+            }
+        }
+        assert_eq!(receipt.poll(), Some(Ok(())));
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/first");
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+    }
+
+    // HTML "process the iframe attributes" runs whenever `src` is set, even to
+    // the value it already has. After the child navigated away, assigning the
+    // unchanged attribute value navigates it back to that resource.
+    #[test]
+    fn setting_source_attribute_to_its_current_value_navigates_child_again() {
+        const FIRST: &str = "https://a.test/first|https://a.test/first|https://a.test/first";
+        let (mut page, frame) = source_attribute_fixture();
+        navigate_child(&mut page, "location.href='https://a.test/second'");
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/second");
+        assert_eq!(owner_source(&mut page, frame), FIRST);
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        page.execute("document.getElementById('f').src='https://a.test/first'")
+            .unwrap();
+        settle_frames(&mut page);
+        assert_eq!(child_url(&mut page), "https://a.test/first");
+        assert_eq!(owner_source(&mut page, frame), FIRST);
     }
 }

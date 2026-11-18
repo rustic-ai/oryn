@@ -125,6 +125,7 @@ pub(super) fn promise<'s>(
     let resolver =
         v8::PromiseResolver::new(scope).ok_or(V8BindingError::Allocation("PiP promise"))?;
     let promise = resolver.get_promise(scope);
+    let enforce_reported = Cell::new(false);
     let result = (|| -> Result<(), V8BindingError> {
         if state.execution_retired()
             || state.execution_suspended()
@@ -147,10 +148,11 @@ pub(super) fn promise<'s>(
             return Ok(());
         }
         state.refresh_native_container_policy()?;
-        if !state.native_permissions_report_only_allows("picture-in-picture") {
+        if native_platform::report_only_violation(state, "picture-in-picture") {
             reporting::permission_native(state, "picture-in-picture", "report");
         }
         if !enabled(state) {
+            enforce_reported.set(true);
             reporting::permission_native(state, "picture-in-picture", "enforce");
             return Err(error("SecurityError"));
         }
@@ -237,6 +239,16 @@ pub(super) fn promise<'s>(
             }
             _ => "NotSupportedError",
         };
+        // The page worker has no local policy callback: the native owner
+        // refuses the request. Attribute that refusal, once, when the
+        // committed policy disables the feature. Admission is unchanged.
+        if !exit
+            && name == "SecurityError"
+            && !enforce_reported.get()
+            && native_platform::policy_disables(state, "picture-in-picture")
+        {
+            reporting::permission_native(state, "picture-in-picture", "enforce");
+        }
         let value = dom_exception_value(scope, name)?;
         resolver
             .reject(scope, value)

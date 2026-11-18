@@ -9805,7 +9805,16 @@ impl BrowserContext {
             .commit(
                 page_id,
                 origin.security_token_key(),
-                crate::browsing_groups::Coop::from_headers(headers),
+                // An about:blank or other local Document has its creator's
+                // origin, so the committed origin decides for it; a sandboxed
+                // (opaque) response Document is judged by its URL.
+                crate::browsing_groups::Coop::for_response(
+                    oryn_js::realm::potentially_trustworthy_origin(&origin)
+                        || oryn_js::realm::potentially_trustworthy_origin(
+                            &SecurityOrigin::from_url(&document_url),
+                        ),
+                    headers,
+                ),
             )
             .map_err(RuntimeError::ContextService)?;
         if switched {
@@ -15513,6 +15522,12 @@ struct PageState {
     // Cache-Control: no-store. That document is never kept for traversal.
     #[cfg(feature = "v8-host")]
     no_store_generation: Option<u64>,
+    // Generation of the about:blank root document committed while the page
+    // had no session history entry: the document a new automation window is
+    // created with. The first automation navigation away from it replaces
+    // its entry (`initial_blank_history_update`).
+    #[cfg(feature = "v8-host")]
+    initial_blank_generation: Option<u64>,
     #[cfg(feature = "v8-host")]
     retired_agent_documents: std::collections::VecDeque<RetiredAgentDocument>,
     semantic_deltas: BTreeMap<u64, crate::semantic::SemanticGraphChanges>,
@@ -15553,6 +15568,9 @@ struct PageState {
     csp: crate::csp::CspPolicySet,
     script_isolation: crate::agent_isolation::DocumentIsolationPolicy,
     response_policy_headers: Vec<(String, String)>,
+    /// `Refresh` field of the network response the next root Document is
+    /// constructed from. Not policy: never retained, cached or inherited.
+    response_refresh: Option<String>,
     referrer_policy: crate::referrer::ReferrerPolicy,
 }
 
@@ -16379,6 +16397,25 @@ fn take_script_navigation(
 }
 
 impl PageState {
+    /// History handling of an automation Navigate command. HTML navigate: a
+    /// navigable whose active document is the initial about:blank is always
+    /// navigated with "replace". Here that is the about:blank document a new
+    /// window was created with, while it is still the active document and its
+    /// entry is the only one; every other navigation pushes.
+    #[cfg(feature = "v8-host")]
+    fn initial_blank_history_update(&self) -> HistoryUpdate {
+        let initial = self.initial_blank_generation == Some(self.document_generation)
+            && self.history_index == Some(0)
+            && self.history.len() == 1
+            && self.history[0].url == "about:blank"
+            && self.url == "about:blank";
+        if initial {
+            HistoryUpdate::Replace
+        } else {
+            HistoryUpdate::Push
+        }
+    }
+
     #[cfg(feature = "v8-host")]
     fn resolve_history_target(
         &self,
@@ -16877,6 +16914,8 @@ impl PageState {
             #[cfg(feature = "v8-host")]
             no_store_generation: None,
             #[cfg(feature = "v8-host")]
+            initial_blank_generation: None,
+            #[cfg(feature = "v8-host")]
             retired_agent_documents: Default::default(),
             semantic_deltas: BTreeMap::new(),
             semantic_v6_deltas: BTreeMap::new(),
@@ -16912,6 +16951,7 @@ impl PageState {
             csp: crate::csp::CspPolicySet::new("about:blank"),
             script_isolation: Default::default(),
             response_policy_headers: Vec::new(),
+            response_refresh: None,
             referrer_policy: crate::referrer::ReferrerPolicy::default(),
         }
     }
@@ -18222,6 +18262,8 @@ impl PageState {
                 crate::referrer::ReferrerPolicy::default().after_response(&headers);
             self.set_challenge_assessment(ChallengeAssessment::default());
         }
+        // Only the response committed below may schedule a refresh.
+        self.response_refresh = None;
         if let Some(headers) = response_policy
             && let Err(failure) =
                 self.install_navigation_response_policy(&url, &headers, response_grant.as_ref())
@@ -18457,6 +18499,10 @@ impl PageState {
                     serde_json::to_string(&self.response_policy_headers)
                         .map_err(|error| RuntimeError::Script(error.to_string()))?,
                 );
+                // One Document only: every construction clears it first.
+                if let Some(refresh) = &self.response_refresh {
+                    resources.insert("oryn:response-refresh".into(), refresh.clone());
+                }
                 resources.insert(
                     "oryn:script-isolation".into(),
                     serde_json::to_string(&self.script_isolation)
@@ -18811,6 +18857,13 @@ impl PageState {
             ) {
                 self.evict_cached_document(next_history_index);
             }
+            // The first entry of the page, when it is about:blank, is the
+            // window's initial document. Any later commit ends that.
+            self.initial_blank_generation = (self.history.is_empty()
+                && self.history_index.is_none()
+                && next_history.len() == 1
+                && next_history[next_history_index].url == "about:blank")
+                .then_some(self.document_generation);
             self.history = next_history;
             self.history_index = Some(next_history_index);
             if let Some(update) = self
@@ -19125,6 +19178,12 @@ impl PageState {
         });
         self.response_policy_headers =
             crate::standalone_document_policy::retained_headers(response_headers);
+        // The retained policy headers deliberately carry no `Refresh`; the
+        // frame path passes its whole response, the root path passes this.
+        self.response_refresh = response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("refresh"))
+            .map(|(_, value)| value.clone());
         self.script_isolation =
             crate::agent_isolation::DocumentIsolationPolicy::from_headers(response_headers);
         self.referrer_policy =
@@ -45110,6 +45169,25 @@ mod popup_sandbox_worker_policy_tests {
         result.unwrap();
         assert!(page.csp.sandbox().is_none());
         assert!(page.csp.is_empty());
+    }
+
+    #[test]
+    fn worker_keeps_a_root_refresh_header_apart_from_the_retained_policy_headers() {
+        let (context, _, popup) = popup_of("sandbox allow-popups allow-popups-to-escape-sandbox");
+        let mut page = worker_page();
+        let headers = vec![("Refresh".to_string(), "0; url=/next".to_string())];
+        let (result, _) = commit(
+            &mut page,
+            URL,
+            &headers,
+            published(&context, popup, URL, &headers),
+        );
+        result.unwrap();
+        assert_eq!(page.response_refresh.as_deref(), Some("0; url=/next"));
+        assert!(page.response_policy_headers.is_empty());
+        let (result, _) = commit(&mut page, URL, &[], published(&context, popup, URL, &[]));
+        result.unwrap();
+        assert_eq!(page.response_refresh, None);
     }
 
     #[test]

@@ -250,10 +250,10 @@ fn request(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
                 return Err(error("InvalidStateError"));
             }
             state.refresh_native_container_policy()?;
-            if !state.native_permissions_report_only_allows("encrypted-media") {
+            if native_platform::report_only_violation(&state, "encrypted-media") {
                 reporting::permission_native(&state, "encrypted-media", "report");
             }
-            if !state.native_permissions_policy_allows("encrypted-media") {
+            if native_platform::policy_refuses(&state, "encrypted-media") {
                 reporting::permission_native(&state, "encrypted-media", "enforce");
                 return Err(error("SecurityError"));
             }
@@ -481,6 +481,64 @@ mod binding_tests {
         );
         scope.perform_microtask_checkpoint();
         assert!(eval(scope, "outcome==='NotSupportedError'").is_true());
+    }
+    #[test]
+    fn committed_policy_snapshot_refuses_key_system_access_without_a_local_policy_callback() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.secure_context.set(true);
+        let global = context.global(scope);
+        let navigator = field(scope, global, "navigator")
+            .unwrap()
+            .to_object(scope)
+            .unwrap();
+        install(scope, context, navigator).unwrap();
+        state.set_message_transport(Arc::new(Messages));
+        state.set_native_platform_backend(Arc::new(Backend(AtomicBool::new(true))));
+        eval(
+            scope,
+            "globalThis.reports=new ReportingObserver(()=>{},{types:['permissions-policy-violation']});reports.observe();globalThis.config=[{initDataTypes:['webm'],videoCapabilities:[{contentType:'video/webm;codecs=vp8'}]}];globalThis.outcome='';",
+        );
+        // As in the page worker: no local policy callback. The backend above
+        // refuses the snapshot request, which refuses the feature.
+        eval(
+            scope,
+            "navigator.requestMediaKeySystemAccess('org.w3.clearkey',config).then(()=>outcome='ok',e=>outcome=e.name)",
+        );
+        scope.perform_microtask_checkpoint();
+        assert!(eval(scope, "outcome==='SecurityError'").is_true());
+        for (policy, expected) in [
+            ("encrypted-media=()", "SecurityError"),
+            ("fullscreen=()", "ok"),
+        ] {
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: "https://a.test".into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: "https://a.test".into(),
+                        headers: vec![("permissions-policy".into(), policy.into())],
+                    }],
+                })
+            }));
+            eval(
+                scope,
+                "outcome='';reports.takeRecords();navigator.requestMediaKeySystemAccess('org.w3.clearkey',config).then(()=>outcome='ok',e=>outcome=e.name)",
+            );
+            scope.perform_microtask_checkpoint();
+            let source = format!(
+                "outcome==='{expected}'&&reports.takeRecords().some(r=>r.body.featureId==='encrypted-media'&&r.body.disposition==='enforce')==={}",
+                expected == "SecurityError"
+            );
+            assert!(eval(scope, &source).is_true(), "{policy}");
+        }
     }
 }
 

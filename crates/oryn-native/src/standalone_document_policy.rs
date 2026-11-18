@@ -87,9 +87,20 @@ impl DocumentPolicy {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        // Own report-only field only; see `Snapshot::report_only_allows`.
+        let mut own = fields(&self.headers);
+        let report_only = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("permissions-policy-report-only"))
+            .cloned()
+            .collect::<Vec<_>>();
+        if own.len() + report_only.len() <= 256 {
+            own.extend(report_only);
+        }
         let mut constraints = vec![Constraint::Header {
             origin: self.origin.clone(),
-            headers: fields(&self.headers),
+            headers: own,
         }];
         for edge in &self.edges {
             constraints.push(Constraint::Gate {

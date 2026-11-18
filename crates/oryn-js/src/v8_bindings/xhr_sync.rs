@@ -265,6 +265,12 @@ pub(super) fn send(
         PlatformObjectRecord::XMLHttpRequest(xhr) => xhr.deadline,
         _ => return Err(V8BindingError::Allocation("XHR record")),
     };
+    // Report only: synchronous XHR is not a policy-enforced feature here.
+    if state.binding_global == BindingGlobal::Window
+        && native_platform::report_only_violation(state, "sync-xhr")
+    {
+        reporting::permission_native(state, "sync-xhr", "report");
+    }
     let result = (|| {
         // Blob URLs are realm-owned capabilities, using the same lookup as the
         // asynchronous path. No host request is needed for their immutable data.

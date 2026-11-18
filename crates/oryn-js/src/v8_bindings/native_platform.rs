@@ -209,6 +209,13 @@ pub(super) fn record_compatibility_event_delivery(
 pub(super) fn initialize_prerender_hidden(state: &V8BindingState) {
     state.native_platform.borrow_mut().hidden = true;
 }
+/// The published `document.hidden` state. No platform request is made.
+pub(super) fn published_hidden(state: &V8BindingState) -> bool {
+    state
+        .native_platform
+        .try_borrow()
+        .is_ok_and(|platform| platform.hidden)
+}
 pub(super) fn effective_hidden(state: &V8BindingState, backend: bool) -> bool {
     backend || state.native_platform.borrow().lifecycle_hidden || state.document_prerendering()
 }
@@ -2253,6 +2260,11 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
                     {
                         reporting::permission_native(state, "geolocation", "enforce");
                     }
+                    // The same holds for a report-only declaration: the use is
+                    // observed here, once, whatever the permission answer was.
+                    if report_only_violation(state, "geolocation") {
+                        reporting::permission_native(state, "geolocation", "report");
+                    }
                     Err(crate::platform_control::PositionError {
                         code: 1,
                         message: "Geolocation permission is not granted".into(),
@@ -2265,6 +2277,17 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
                         message: "Geolocation acquisition timed out".into(),
                     })
                 } else {
+                    // With a local policy callback the request gate below
+                    // reports this acquisition; without one nothing else does.
+                    if state
+                        .native_platform
+                        .borrow()
+                        .permissions_report_only
+                        .is_none()
+                        && snapshot_report_only_violation(state, "geolocation")
+                    {
+                        reporting::permission_native(state, "geolocation", "report");
+                    }
                     let started = std::time::Instant::now();
                     let response = match request(state, Request::Geolocation) {
                         Ok(response) => response,
@@ -2424,6 +2447,70 @@ impl V8BindingState {
             .permissions_report_only
             .clone();
         policy.is_none_or(|policy| policy(feature))
+    }
+}
+/// Whether a use of `feature` violates the document's report-only policy.
+/// A realm with a local policy callback asks it. The sandboxed page worker has
+/// none: its committed snapshot carries the document's own report-only field.
+/// Never an admission decision; it only selects whether a report is queued.
+pub(super) fn report_only_violation(state: &V8BindingState, feature: &str) -> bool {
+    let local = state
+        .native_platform
+        .borrow()
+        .permissions_report_only
+        .clone();
+    match local {
+        Some(check) => !check(feature),
+        None => snapshot_report_only_violation(state, feature),
+    }
+}
+fn snapshot_report_only_violation(state: &V8BindingState, feature: &str) -> bool {
+    state.binding_global == BindingGlobal::Window
+        && state
+            .native_permissions_policy_snapshot()
+            .is_ok_and(|snapshot| !snapshot.report_only_allows(feature))
+}
+/// Whether the committed policy disables `feature` for this document. Used to
+/// attribute a rejection that already happened; it never rejects by itself.
+pub(super) fn policy_disables(state: &V8BindingState, feature: &str) -> bool {
+    !state.native_permissions_policy_allows(feature)
+        || (state.binding_global == BindingGlobal::Window
+            && state
+                .native_permissions_policy_snapshot()
+                .is_ok_and(|snapshot| {
+                    url::Url::parse(&snapshot.origin).is_ok() && !snapshot.allows(feature, None)
+                }))
+}
+/// Admission of a policy-controlled feature that the realm itself enforces
+/// (fullscreen, encrypted-media, autoplay): true when the use must be refused.
+/// A realm with a local policy callback asks it, as before. The sandboxed page
+/// worker has none; its committed snapshot decides, and a snapshot the native
+/// owner cannot produce refuses the feature. Two cases stay admitted: a realm
+/// with no policy authority at all, and an opaque origin, which the snapshot
+/// cannot evaluate. This is the document's own conformance check and its
+/// error surface, never an authority another process may rely on.
+pub(super) fn policy_refuses(state: &V8BindingState, feature: &str) -> bool {
+    let (local, authority) = {
+        let platform = state.native_platform.borrow();
+        (
+            platform.permissions_policy.clone(),
+            platform.permissions_snapshot.is_some() || platform.backend.is_some(),
+        )
+    };
+    if let Some(check) = local {
+        return !check(feature);
+    }
+    if state.binding_global != BindingGlobal::Window || !authority {
+        return false;
+    }
+    match state.native_permissions_policy_snapshot() {
+        // Only a tuple origin can be evaluated: `Snapshot::allows` answers no
+        // for every feature of an opaque or file origin.
+        Ok(snapshot) => {
+            url::Url::parse(&snapshot.origin).is_ok_and(|url| url.origin().is_tuple())
+                && !snapshot.allows(feature, None)
+        }
+        Err(_) => true,
     }
 }
 impl V8BindingState {
@@ -4574,6 +4661,125 @@ mod tests {
             poll(scope, &state).unwrap();
             poll(scope, &state).unwrap();
             assert!(eval(scope,if disabled{"received.length===1&&received[0].type==='permissions-policy-violation'&&received[0].body.featureId==='geolocation'&&received[0].body.disposition==='enforce'&&received[0].body.lineNumber===0&&received[0].body.columnNumber===0&&received[0].body.sourceFile===received[0].url"}else{"received.length===0"}).is_true());
+            eval(scope, "observer.disconnect()");
+        }
+    }
+    #[test]
+    fn policy_refusal_uses_local_callback_then_snapshot_and_fails_closed() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let install = |origin: &'static str, policy: &'static str| {
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: origin.into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: origin.into(),
+                        headers: vec![("permissions-policy".into(), policy.into())],
+                    }],
+                })
+            }));
+        };
+        // No policy authority of any kind: nothing is refused.
+        assert!(!policy_refuses(&state, "fullscreen"));
+        // Snapshot only, as in the page worker.
+        install("https://a.test", "fullscreen=(), autoplay=(self)");
+        assert!(policy_refuses(&state, "fullscreen"));
+        assert!(!policy_refuses(&state, "autoplay"));
+        assert!(!policy_refuses(&state, "encrypted-media"));
+        // Report-only declarations never refuse.
+        state.set_native_permissions_policy_snapshot(Rc::new(|| {
+            Ok(crate::permissions_policy::Snapshot {
+                origin: "https://a.test".into(),
+                container: false,
+                constraints: vec![crate::permissions_policy::Constraint::Header {
+                    origin: "https://a.test".into(),
+                    headers: vec![(
+                        "permissions-policy-report-only".into(),
+                        "fullscreen=()".into(),
+                    )],
+                }],
+            })
+        }));
+        assert!(!policy_refuses(&state, "fullscreen"));
+        // Origins the snapshot cannot evaluate stay admitted.
+        install("null", "fullscreen=()");
+        assert!(!policy_refuses(&state, "fullscreen"));
+        install("file://", "fullscreen=()");
+        assert!(!policy_refuses(&state, "fullscreen"));
+        // An unavailable snapshot refuses.
+        state.set_native_permissions_policy_snapshot(Rc::new(|| {
+            Err("SecurityError: policy ancestor unavailable".into())
+        }));
+        assert!(policy_refuses(&state, "fullscreen"));
+        // A local callback, where one exists, decides alone.
+        state.set_native_permissions_policy(Rc::new(|feature| feature == "fullscreen"));
+        assert!(!policy_refuses(&state, "fullscreen"));
+        assert!(policy_refuses(&state, "autoplay"));
+    }
+    #[test]
+    fn report_only_geolocation_declaration_queues_one_report_without_local_policy() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        context.set_slot(Rc::new(crate::realm::SecureContextState(true)));
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.set_message_transport(Arc::new(Messages));
+        state.set_worker_transport(Arc::new(Messages), None, None);
+        state.set_native_platform_backend(Arc::new(TestBackend(Mutex::new((
+            PermissionState::Denied,
+            false,
+            1,
+        )))));
+        // No local report-only callback is installed: the committed snapshot
+        // carries the document's own report-only field. The user denial still
+        // answers the request; the declaration only adds the report.
+        for disabled in [false, true] {
+            let headers: Vec<(String, String)> = if disabled {
+                vec![(
+                    "Permissions-Policy-Report-Only".into(),
+                    "geolocation=()".into(),
+                )]
+            } else {
+                Vec::new()
+            };
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: "https://a.test".into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: "https://a.test".into(),
+                        headers: headers.clone(),
+                    }],
+                })
+            }));
+            eval(
+                scope,
+                "globalThis.received=[];globalThis.observer=new ReportingObserver(batch=>received.push(...batch),{types:['permissions-policy-violation']});observer.observe();globalThis.code=0;navigator.geolocation.getCurrentPosition(()=>{code=-1},error=>{code=error.code})",
+            );
+            poll(scope, &state).unwrap();
+            assert!(eval(scope, "code===1").is_true());
+            assert!(state.native_platform.borrow().positions.is_empty());
+            // The report is a later task than the error callback's poll stage.
+            poll(scope, &state).unwrap();
+            poll(scope, &state).unwrap();
+            assert!(eval(scope,if disabled{"received.length===1&&received[0].type==='permissions-policy-violation'&&received[0].body.featureId==='geolocation'&&received[0].body.disposition==='report'&&received[0].body.lineNumber===0&&received[0].body.columnNumber===0&&received[0].body.sourceFile===received[0].url"}else{"received.length===0"}).is_true());
             eval(scope, "observer.disconnect()");
         }
     }

@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn standalone_inline_style_violation_is_deferred_trusted_and_not_repeated_by_layout_reads() {
         let mut page=RustExecutableDocument::load(r#"<meta http-equiv='Content-Security-Policy' content="style-src 'none'"><div id=probe></div>"#).unwrap();
-        assert_eq!(page.agent.host.evaluate_string(r#"globalThis.violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push([e.effectiveDirective,e.isTrusted,e.target===document]));const p=document.getElementById('probe');p.setAttribute('style','margin-left:73px');getComputedStyle(p).marginLeft;getComputedStyle(p).marginLeft;violations.length"#).unwrap(),"0");
+        assert_eq!(page.agent.host.evaluate_string(r#"globalThis.violations=[];document.addEventListener('securitypolicyviolation',e=>violations.push([e.effectiveDirective,e.isTrusted,e.target===document.getElementById('probe')]));const p=document.getElementById('probe');p.setAttribute('style','margin-left:73px');getComputedStyle(p).marginLeft;getComputedStyle(p).marginLeft;violations.length"#).unwrap(),"0");
         page.checkpoint().unwrap();
         assert_eq!(
             page.agent

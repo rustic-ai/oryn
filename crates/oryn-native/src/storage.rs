@@ -1198,11 +1198,27 @@ fn memory_entries(
     }
 }
 
+// Quota accounting runs on every write. Sum the area in place: cloning every
+// key and value (as `memory_entries` must for a snapshot) made filling an area
+// quadratic in its byte size. One origin's (and, for a session, one page's)
+// rows are contiguous in key order, starting at the empty item key.
 fn memory_area_bytes(state: &MemoryState, area: StorageArea, scope: &StorageScope) -> usize {
-    memory_entries(state, area, scope)
-        .iter()
-        .map(|(key, value)| key.len() + value.len())
-        .sum()
+    match area {
+        StorageArea::Local => state
+            .local
+            .range((scope.origin.clone(), String::new())..)
+            .take_while(|((origin, _), _)| origin == &scope.origin)
+            .map(|((_, key), value)| key.len() + value.len())
+            .sum(),
+        StorageArea::Session => state
+            .session
+            .range((scope.top_level_page_id, scope.origin.clone(), String::new())..)
+            .take_while(|((page_id, origin, _), _)| {
+                *page_id == scope.top_level_page_id && origin == &scope.origin
+            })
+            .map(|((_, _, key), value)| key.len() + value.len())
+            .sum(),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4262,6 +4278,51 @@ mod tests {
                 })
                 .unwrap(),
             StorageResponse::Value { value: None }
+        ));
+    }
+
+    #[test]
+    fn storage_quota_counts_only_the_written_area() {
+        let store = SharedContextStore::memory(StorageLimits {
+            web_storage_bytes_per_origin: 16,
+            indexed_db_bytes_per_origin: 128,
+        });
+        let other = |page| StorageScope {
+            // Sorts directly after `scope`'s origin and shares its prefix.
+            origin: "https://example.test.other".into(),
+            top_level_page_id: PageId(page),
+        };
+        let set = |area, scope, key: &str, value: &str| {
+            store.execute(StorageRequest::Set {
+                area,
+                scope,
+                key: key.into(),
+                value: value.into(),
+            })
+        };
+        // Neighbouring origins, another page's session and the other area are
+        // each filled to 12 of 16 bytes.
+        for (area, scope) in [
+            (StorageArea::Local, other(1)),
+            (StorageArea::Session, other(1)),
+            (StorageArea::Session, scope(2)),
+            (StorageArea::Local, scope(1)),
+        ] {
+            set(area, scope, "k", "0123456789a").expect("neighbouring area");
+        }
+        // The session area of page 1 is empty: exactly 16 bytes fit, and a
+        // replacement is counted once.
+        set(StorageArea::Session, scope(1), "key", "0123456789abc").expect("exact fit");
+        set(StorageArea::Session, scope(1), "key", "0123456789ABC").expect("replacement");
+        assert!(matches!(
+            set(StorageArea::Session, scope(1), "k", ""),
+            Err(StorageError::QuotaExceeded { limit: 16, .. })
+        ));
+        // The local area already holds 12 bytes.
+        set(StorageArea::Local, scope(1), "abc", "d").expect("exact local fit");
+        assert!(matches!(
+            set(StorageArea::Local, scope(1), "e", ""),
+            Err(StorageError::QuotaExceeded { limit: 16, .. })
         ));
     }
 

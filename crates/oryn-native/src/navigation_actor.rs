@@ -2620,11 +2620,31 @@ impl PageState {
             task.acknowledge();
             return self.begin_refresh_navigation().map(Some);
         }
-        self.executable
+        let delta = task.delta();
+        let result = self
+            .executable
             .as_mut()
             .ok_or(RuntimeError::EvaluationUnavailable)?
             .run_history_task(task, None)
-            .map_err(map_host_error)?;
+            .map_err(map_host_error);
+        // One record per script traversal task taken by the page (the task
+        // of whichever realm was active when the page collected its signals).
+        // A following root traversal shows as script_navigation_actor_admission;
+        // none means the joint plan had no root step or the task failed.
+        crate::native_timing::point(
+            "page_history_task",
+            serde_json::json!({
+                "page_id": self.page_id.0,
+                "delta": delta,
+                "ok": result.is_ok(),
+                "error": result
+                    .as_ref()
+                    .err()
+                    .map(|error| error.to_string().chars().take(160).collect::<String>()),
+                "completion_inferred": false
+            }),
+        );
+        result?;
         Ok(None)
     }
 
@@ -2801,6 +2821,31 @@ impl PageState {
         &mut self,
         transaction: &mut NavigationTransaction,
     ) -> Result<Option<NavigationResult>, RuntimeError> {
+        // One record per javascript: navigation of a root that is dropped
+        // before its source runs, with the missing precondition. A form
+        // submission or a link without script authority ends here silently.
+        let refused = if transaction.script_authority.is_none() {
+            Some("no_script_authority")
+        } else if transaction.network_source.is_none() {
+            Some("no_network_source")
+        } else if transaction.post.is_some() {
+            Some("post")
+        } else if transaction.download.is_some() {
+            Some("download")
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            crate::native_timing::point(
+                "javascript_navigation_refused",
+                serde_json::json!({
+                    "page_id": self.page_id.0,
+                    "reason": reason,
+                    "form_authority": transaction.form_authority.is_some(),
+                    "completion_inferred": false
+                }),
+            );
+        }
         let admission = transaction
             .script_authority
             .clone()

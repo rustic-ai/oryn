@@ -1395,12 +1395,8 @@ impl RustExecutableDocument {
             self.agent.host.active_dom().ok_or_else(|| {
                 HostError::Execution("restored frame parent DOM unavailable".into())
             })?;
-        dom.borrow_mut()
-            .remove_attribute(owner.frame, "srcdoc")
-            .map_err(|error| HostError::Execution(error.to_string()))?;
-        dom.borrow_mut()
-            .set_attribute(owner.frame, "src", destination.url.clone())
-            .map_err(|error| HostError::Execution(error.to_string()))?;
+        let target_url = destination.url.clone();
+        self.agent.host.capture_frame_navigation_blob(&target_url)?;
         self.pending_frame_navigations.insert(
             (owner.parent_realm, owner.frame),
             FrameNavigationContext {
@@ -1417,6 +1413,7 @@ impl RustExecutableDocument {
                 initiator_url: None,
                 referrer_policy: None,
                 post,
+                target_url: Some(target_url),
                 before_unload_checked: false,
             },
         );

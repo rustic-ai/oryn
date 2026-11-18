@@ -7830,6 +7830,15 @@ impl V8BindingState {
         self.schedule_dynamic_frame(frame);
     }
 
+    /// A navigation of a frame's content does not rewrite the owner's source
+    /// attribute, so scheduling cannot find a blob: target there. Capture it
+    /// for this embedding document exactly as scheduling does for `src`.
+    pub fn capture_frame_navigation_blob(&self, url: &str) {
+        if let Ok(url) = Url::parse(url) {
+            capture_blob_element_load(self, &url, false);
+        }
+    }
+
     fn mark_script_subtree_inert(&self, root: NodeId) -> Result<(), V8BindingError> {
         let scripts = {
             let dom = self.dom.borrow();
@@ -15965,6 +15974,19 @@ fn blob_url_revoke_callback(
 /// Nothing is returned: the parent finds the entry again from the document
 /// identity it authenticates on the load request.
 fn capture_blob_element_load(state: &V8BindingState, url: &Url, script: bool) {
+    capture_blob_load(state, url, script, false);
+}
+
+/// This document follows a hyperlink to `url` that opens a new page. The
+/// page open is requested after the activating script has returned, so the
+/// parent keeps the entry this document can read now for that one request.
+fn capture_blob_link_open(state: &V8BindingState, url: &str) {
+    if let Ok(url) = Url::parse(url) {
+        capture_blob_load(state, &url, false, true);
+    }
+}
+
+fn capture_blob_load(state: &V8BindingState, url: &Url, script: bool, link: bool) {
     if url.scheme() != "blob" {
         return;
     }
@@ -15980,6 +16002,7 @@ fn capture_blob_element_load(state: &V8BindingState, url: &Url, script: bool) {
         creator,
         url: key.into(),
         script,
+        link,
     });
 }
 
@@ -19792,13 +19815,22 @@ fn generated_operation_impl<'s>(
         throw_type_error(scope, "XPath value is not an EventTarget");
         return;
     }
-    if interface == "Window" && matches!(member, "captureEvents" | "releaseEvents") {
+    if interface == "Window" && matches!(member, "captureEvents" | "releaseEvents" | "print") {
         if state.binding_global != BindingGlobal::Window || !global_events::is_global(scope, &state, args.this()) {
-            throw_type_error(scope, "legacy event capture requires a Window receiver");
+            throw_type_error(
+                scope,
+                if member == "print" {
+                    "print requires a Window receiver"
+                } else {
+                    "legacy event capture requires a Window receiver"
+                },
+            );
         } else {
             global_events::check_window_access(scope, &state, args.this());
         }
-        // HTML specifies these obsolete operations do nothing.
+        // HTML specifies these obsolete operations do nothing. print() has no
+        // printing user interface in this headless engine: it returns at once,
+        // which is also the required result while unloading.
         return;
     }
     if interface == "Node" && xpath::is_namespace(scope, args.this()) {
@@ -36544,6 +36576,7 @@ fn get_attribute_value<'s>(
             | "HTMLInstallElement"
             | "HTMLMediaElement"
             | "HTMLVideoElement"
+            | "HTMLTrackElement"
             | "Document"
             | "SVGElement"
     ) && member.starts_with("on")
@@ -39332,6 +39365,7 @@ fn set_attribute_value<'s>(
             | "HTMLInstallElement"
             | "HTMLMediaElement"
             | "HTMLVideoElement"
+            | "HTMLTrackElement"
             | "Document"
             | "SVGElement"
     ) && member.starts_with("on")

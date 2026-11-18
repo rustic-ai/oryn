@@ -474,7 +474,21 @@ impl Notification {
         let event = v8::Local::new(scope, self.event.as_ref().unwrap());
         let id = event_id(scope, event)?;
         if matches!(self.payload, Payload::Dom { .. }) {
-            return self.prepare_dom_path(scope, state, event, id);
+            return self.prepare_dom_path(scope, state, event, id, None);
+        }
+        // A refused inline style reports at its element; the event then
+        // bubbles to the document and Window as before. The refusal stays
+        // pending until preparation succeeds, so a retry selects it again.
+        if state.binding_global == BindingGlobal::Window
+            && let Payload::Csp(value) | Payload::LocalCsp(value) = &self.payload
+            && let Some(key) = inline_style_policy::violation_target(state, value)
+        {
+            let value = value.clone();
+            let element = wrap_node(scope, state, key.0)?;
+            self.prepare_dom_path(scope, state, event, id, Some(element))?;
+            inline_style_policy::violation_target_used(state, key);
+            reporting::csp(state, &value);
+            return Ok(());
         }
         let phases = self.phases(state);
         // Capture phases begin at an ancestor, not at the event target. An
@@ -578,15 +592,17 @@ impl Notification {
         state: &Rc<V8BindingState>,
         event: v8::Local<'s, v8::Object>,
         id: u64,
+        element: Option<v8::Local<'s, v8::Object>>,
     ) -> Result<(), V8BindingError> {
         // DOM and platform notifications share the same preparation boundary;
         // neither has begun dispatch when this injected failure is observed.
         #[cfg(test)]
         fail_at(FailurePoint::Prepare)?;
-        let Payload::Dom { target, .. } = &self.payload else {
-            unreachable!()
+        let target = match (element, &self.payload) {
+            (Some(element), _) => element,
+            (None, Payload::Dom { target, .. }) => v8::Local::new(scope, target),
+            (None, _) => unreachable!(),
         };
-        let target = v8::Local::new(scope, target);
         let (owner, node) = node_identity::argument(scope, target.into())?
             .ok_or(V8BindingError::Allocation("notification DOM target"))?;
         if !Rc::ptr_eq(&owner.dom, &state.dom) {

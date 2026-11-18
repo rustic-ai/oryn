@@ -455,7 +455,9 @@ impl ConnectionUpdate {
             match self.phase {
                 0 => {
                     if self.connected {
-                        dom.connected.insert(node);
+                        if dom.connected.insert(node) {
+                            dom.note_autofocus_candidate(node);
+                        }
                     } else {
                         self.was_connected = dom.connected.remove(&node);
                         if !self.preserve_focus {

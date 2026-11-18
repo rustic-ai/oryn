@@ -81798,7 +81798,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
     },
     GeneratedMember {
         id: GeneratedMemberId(23003142),
-        name: "captureEvents",
+        name: "print",
         kind: GeneratedMemberKind::Operation,
         arity: 0,
         readonly: false,
@@ -81823,7 +81823,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
     },
     GeneratedMember {
         id: GeneratedMemberId(23003143),
-        name: "releaseEvents",
+        name: "captureEvents",
         kind: GeneratedMemberKind::Operation,
         arity: 0,
         readonly: false,
@@ -81848,6 +81848,31 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
     },
     GeneratedMember {
         id: GeneratedMemberId(23003144),
+        name: "releaseEvents",
+        kind: GeneratedMemberKind::Operation,
+        arity: 0,
+        readonly: false,
+        static_member: false,
+        indexed_getter: false,
+        named_getter: false,
+        value_iterable: false,
+        constant_value: None,
+        type_name: Some("undefined"),
+        secure_context: false,
+        same_object: false,
+        new_object: false,
+        ce_reactions: false,
+        unscopable: false,
+        unforgeable: false,
+        replaceable: false,
+        exposed: &[],
+        put_forwards: None,
+        reflect_attribute: None,
+        legacy_null_to_empty_string: false,
+        legacy_lenient_this: false,
+    },
+    GeneratedMember {
+        id: GeneratedMemberId(23003145),
         name: "external",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81872,7 +81897,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003145),
+        id: GeneratedMemberId(23003146),
         name: "status",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81897,7 +81922,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003146),
+        id: GeneratedMemberId(23003147),
         name: "locationbar",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81922,7 +81947,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003147),
+        id: GeneratedMemberId(23003148),
         name: "menubar",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81947,7 +81972,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003148),
+        id: GeneratedMemberId(23003149),
         name: "personalbar",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81972,7 +81997,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003149),
+        id: GeneratedMemberId(23003150),
         name: "scrollbars",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -81997,7 +82022,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003150),
+        id: GeneratedMemberId(23003151),
         name: "statusbar",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82022,7 +82047,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003151),
+        id: GeneratedMemberId(23003152),
         name: "toolbar",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82047,7 +82072,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003152),
+        id: GeneratedMemberId(23003153),
         name: "navigator",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82072,7 +82097,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003153),
+        id: GeneratedMemberId(23003154),
         name: "clientInformation",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82097,7 +82122,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003154),
+        id: GeneratedMemberId(23003155),
         name: "getSelection",
         kind: GeneratedMemberKind::Operation,
         arity: 0,
@@ -82122,7 +82147,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003155),
+        id: GeneratedMemberId(23003156),
         name: "customElements",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82147,7 +82172,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003156),
+        id: GeneratedMemberId(23003157),
         name: "requestAnimationFrame",
         kind: GeneratedMemberKind::Operation,
         arity: 1,
@@ -82172,7 +82197,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003157),
+        id: GeneratedMemberId(23003158),
         name: "cancelAnimationFrame",
         kind: GeneratedMemberKind::Operation,
         arity: 1,
@@ -82197,7 +82222,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003158),
+        id: GeneratedMemberId(23003159),
         name: "screenX",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82222,7 +82247,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003159),
+        id: GeneratedMemberId(23003160),
         name: "screenY",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82247,7 +82272,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003160),
+        id: GeneratedMemberId(23003161),
         name: "screenLeft",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82272,7 +82297,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003161),
+        id: GeneratedMemberId(23003162),
         name: "screenTop",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82297,7 +82322,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003162),
+        id: GeneratedMemberId(23003163),
         name: "innerWidth",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82322,7 +82347,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003163),
+        id: GeneratedMemberId(23003164),
         name: "innerHeight",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82347,7 +82372,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003164),
+        id: GeneratedMemberId(23003165),
         name: "devicePixelRatio",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82372,7 +82397,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003165),
+        id: GeneratedMemberId(23003166),
         name: "outerWidth",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82397,7 +82422,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003166),
+        id: GeneratedMemberId(23003167),
         name: "outerHeight",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82422,7 +82447,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003167),
+        id: GeneratedMemberId(23003168),
         name: "navigation",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82447,7 +82472,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003168),
+        id: GeneratedMemberId(23003169),
         name: "history",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82472,7 +82497,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003169),
+        id: GeneratedMemberId(23003170),
         name: "visualViewport",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82497,7 +82522,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003170),
+        id: GeneratedMemberId(23003171),
         name: "name",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82522,7 +82547,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003171),
+        id: GeneratedMemberId(23003172),
         name: "length",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82547,7 +82572,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003172),
+        id: GeneratedMemberId(23003173),
         name: "location",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82572,7 +82597,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003173),
+        id: GeneratedMemberId(23003174),
         name: "caches",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,
@@ -82597,7 +82622,7 @@ pub const WINDOW_MEMBERS: &[GeneratedMember] = &[
         legacy_lenient_this: false,
     },
     GeneratedMember {
-        id: GeneratedMemberId(23003174),
+        id: GeneratedMemberId(23003175),
         name: "indexedDB",
         kind: GeneratedMemberKind::Attribute,
         arity: 0,

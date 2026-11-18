@@ -752,11 +752,17 @@ fn blob_request(
             context.revoke_native_blob(&owner, &url)?;
             Ok(AgentServiceResponse::Done)
         }
-        AgentServiceRequest::BlobCapture { url, script, .. } => {
+        AgentServiceRequest::BlobCapture {
+            url, script, link, ..
+        } => {
             // Best effort by design: a refused capture (unresolvable for this
             // document, count or byte bound) leaves the later load on the
             // live lookup, and the answer tells the worker nothing.
-            let _ = context.capture_native_blob_load(&owner, &url, script);
+            let _ = if link {
+                context.capture_native_blob_link_open(&owner, &url)
+            } else {
+                context.capture_native_blob_load(&owner, &url, script)
+            };
             Ok(AgentServiceResponse::Done)
         }
         _ => Err(error("invalid blob request")),

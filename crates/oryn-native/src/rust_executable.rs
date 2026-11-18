@@ -7611,7 +7611,8 @@ const __oryn_time_origin=__oryn_performance_time_origin;
 const __oryn_now=__oryn_performance_now;
 // Performance and its resource timeline are installed by native bindings.
 globalThis.navigator=Object.freeze(Object.assign(globalThis.navigator||{},{userAgent:'Oryn/0.1',appVersion:'Oryn/0.1',platform:'MacIntel',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,cookieEnabled:true,hardwareConcurrency:1,maxTouchPoints:0}));
-globalThis.queueMicrotask=callback=>Promise.resolve().then(callback);
+// queueMicrotask is native (host.rs); this only covers a realm without it.
+if(typeof globalThis.queueMicrotask!=='function')globalThis.queueMicrotask=callback=>Promise.resolve().then(callback);
 globalThis.__oryn_console=[];
 globalThis.console={
   log:(...values)=>__oryn_console.push({level:'log',message:values.map(String).join(' ')}),
@@ -7896,6 +7897,12 @@ pub struct RustExecutableDocument {
     document_publications: BTreeMap<RealmId, Rc<PendingDocumentPublication>>,
     document_load_stopped: bool,
     pending_frame_navigations: BTreeMap<(RealmId, NodeId), FrameNavigationContext>,
+    /// Frames whose container attribute (src / srcdoc) started a navigation
+    /// while the frame's active document was not completely loaded. HTML
+    /// "navigate an iframe or frame": such a navigation replaces the entry.
+    /// Recorded when the navigation is first taken, because the old document
+    /// can finish loading while the new response is fetched.
+    frame_attribute_replacements: BTreeSet<(RealmId, NodeId)>,
     action_frame_navigation: Option<action_frame_navigation::Capture>,
     base_url: Option<Url>,
     resources: BTreeMap<String, String>,
@@ -7972,6 +7979,12 @@ struct FrameNavigationContext {
     initiator_url: Option<String>,
     referrer_policy: Option<String>,
     post: Option<oryn_js::navigation::PostResource>,
+    /// The URL this navigation loads. A navigation of the frame's content
+    /// never rewrites the owner element's source attribute (HTML: only
+    /// author script or markup changes `src`/`data`/`srcdoc`), so the target
+    /// travels with the navigation instead. `None` means the owner's
+    /// attributes name the resource.
+    target_url: Option<String>,
     /// The producer already ran the prompt-to-unload steps for the departing
     /// frame Document, so its departure must not dispatch beforeunload again.
     before_unload_checked: bool,
@@ -8167,6 +8180,7 @@ impl RustExecutableDocument {
             retained_default_actions: std::collections::VecDeque::new(),
             default_action_retry: None,
             pending_frame_navigations: BTreeMap::new(),
+            frame_attribute_replacements: BTreeSet::new(),
             action_frame_navigation: None,
             base_url: Some(root.url),
             resources: BTreeMap::new(),
@@ -8258,6 +8272,7 @@ impl RustExecutableDocument {
             retained_default_actions: std::collections::VecDeque::new(),
             default_action_retry: None,
             pending_frame_navigations: BTreeMap::new(),
+            frame_attribute_replacements: BTreeSet::new(),
             action_frame_navigation: None,
             base_url: Some(root.url),
             resources: BTreeMap::new(),
@@ -10040,8 +10055,13 @@ impl RustExecutableDocument {
                 ))?;
             }
             if let Some(serialized) = resources.get("oryn:response-policy-headers") {
-                let headers: Vec<(String, String)> = serde_json::from_str(serialized)
+                let mut headers: Vec<(String, String)> = serde_json::from_str(serialized)
                     .map_err(|error| HostError::Execution(error.to_string()))?;
+                // The retained policy headers never include `Refresh`; a root
+                // network response's field arrives on its own.
+                if let Some(refresh) = resources.get("oryn:response-refresh") {
+                    headers.push(("refresh".into(), refresh.clone()));
+                }
                 host.prepare_refresh_headers(&headers)?;
                 host.prepare_module_preload_headers(&headers)?;
             }
@@ -10170,6 +10190,7 @@ impl RustExecutableDocument {
                     document_publications: BTreeMap::new(),
                     document_load_stopped: false,
                     pending_frame_navigations: BTreeMap::new(),
+                    frame_attribute_replacements: BTreeSet::new(),
                     action_frame_navigation: None,
                     archived_frame_sources: BTreeMap::new(),
                     archived_frame_controls: BTreeMap::new(),
@@ -11481,23 +11502,11 @@ impl RustExecutableDocument {
             ));
         }
         self.agent.host.activate_realm(parent)?;
-        let dom = self
-            .agent
+        self.agent
             .host
             .active_dom()
             .ok_or_else(|| HostError::Execution("frame navigation parent retired".into()))?;
-        {
-            let mut dom = dom.borrow_mut();
-            dom.remove_attribute(frame, "srcdoc")
-                .map_err(|error| HostError::Execution(error.to_string()))?;
-            {
-                let attribute = dom
-                    .embedded_content_kind(frame)
-                    .map_or("src", |kind| kind.source_attribute());
-                dom.set_attribute(frame, attribute, &url)
-            }
-            .map_err(|error| HostError::Execution(error.to_string()))?;
-        }
+        self.agent.host.capture_frame_navigation_blob(&url)?;
         self.pending_frame_navigations.insert(
             (parent, frame),
             FrameNavigationContext {
@@ -11514,6 +11523,7 @@ impl RustExecutableDocument {
                 initiator_url,
                 referrer_policy,
                 post,
+                target_url: Some(url),
                 before_unload_checked: true,
             },
         );
@@ -13893,6 +13903,7 @@ impl RustExecutableDocument {
         self.pending_document_loads.clear();
         self.document_publications.clear();
         self.pending_frame_navigations.clear();
+        self.frame_attribute_replacements.clear();
         let local_registry = self.dynamic_scripts.local_registry.clone();
         let source_bytes = self.dynamic_scripts.source_bytes.clone();
         let graph_slots = self.dynamic_scripts.graph_slots.clone();
@@ -15912,8 +15923,18 @@ impl RustExecutableDocument {
                             .expect("open action capture")
                             .observe_joint(receipt)?;
                     }
-                } else {
-                    self.agent.host.run_history_task(task, None)?;
+                } else if let Err(error) = self.agent.host.run_history_task(task, None) {
+                    // The error leaves this drain before the record below.
+                    crate::native_timing::point(
+                        "frame_history_task_failed",
+                        serde_json::json!({
+                            "realm": realm.0,
+                            "delta": history_task_delta,
+                            "error": error.to_string().chars().take(160).collect::<String>(),
+                            "completion_inferred": false
+                        }),
+                    );
+                    return Err(error);
                 }
                 // One record per script traversal task of a frame document:
                 // whether it produced a cross-document request for this frame.
@@ -16043,6 +16064,24 @@ impl RustExecutableDocument {
                     request.download,
                     request.execution_observer,
                 ));
+            } else {
+                // A Location navigation of a frame document that was taken
+                // from its queue and starts nothing (for example about:srcdoc
+                // without an archived source). Scheme only: no URL disclosure.
+                crate::native_timing::point(
+                    "frame_location_navigation_dropped",
+                    serde_json::json!({
+                        "realm": realm.0,
+                        "scheme": Url::parse(&href)
+                            .map(|url| url.scheme().to_owned())
+                            .unwrap_or_default(),
+                        "about_srcdoc": href.starts_with("about:srcdoc"),
+                        "replace": request.replace,
+                        "reload": request.reload,
+                        "traversal": request.navigation_destination.is_some(),
+                        "completion_inferred": false
+                    }),
+                );
             }
         }
         for (
@@ -16064,21 +16103,10 @@ impl RustExecutableDocument {
         ) in navigations
         {
             self.agent.host.activate_realm(owner.parent_realm)?;
-            let dom = self.agent.host.active_dom().ok_or_else(|| {
+            self.agent.host.active_dom().ok_or_else(|| {
                 HostError::Execution("frame-navigation parent DOM is unavailable".into())
             })?;
-            {
-                let mut dom = dom.borrow_mut();
-                dom.remove_attribute(owner.frame, "srcdoc")
-                    .map_err(|error| HostError::Execution(error.to_string()))?;
-                {
-                    let attribute = dom
-                        .embedded_content_kind(owner.frame)
-                        .map_or("src", |kind| kind.source_attribute());
-                    dom.set_attribute(owner.frame, attribute, href)
-                }
-                .map_err(|error| HostError::Execution(error.to_string()))?;
-            }
+            self.agent.host.capture_frame_navigation_blob(&href)?;
             self.pending_frame_navigations.insert(
                 (owner.parent_realm, owner.frame),
                 FrameNavigationContext {
@@ -16095,6 +16123,7 @@ impl RustExecutableDocument {
                     initiator_url,
                     referrer_policy,
                     post,
+                    target_url: Some(href),
                     before_unload_checked: false,
                 },
             );
@@ -17059,6 +17088,7 @@ impl RustExecutableDocument {
                     }
                     self.completed_frame_departures.remove(&(owner, node));
                     self.frame_resource_preparations.remove(&(owner, node));
+                    self.frame_attribute_replacements.remove(&(owner, node));
                 }
                 let mut pending = pending
                     .into_iter()
@@ -17340,6 +17370,31 @@ impl RustExecutableDocument {
                 let parent_dom = self.agent.host.active_dom().ok_or_else(|| {
                     HostError::Execution("dynamic-frame realm DOM is unavailable".into())
                 })?;
+                // First take of an attribute-driven navigation (no Location,
+                // form or traversal context, nothing fetched yet): remember
+                // whether the frame's active document is still loading. A job
+                // returning from its departure keeps the recorded answer.
+                if resource_completion.is_none()
+                    && !self
+                        .completed_frame_departures
+                        .contains_key(&(parent_realm, frame))
+                {
+                    if navigation_context.is_none()
+                        && parent_dom
+                            .borrow()
+                            .embedded_content_kind(frame)
+                            .is_some_and(|kind| kind.creates_initial_document())
+                        && replaced_realms.first().is_some_and(|realm| {
+                            !self.agent.host.realm_document_completely_loaded(*realm)
+                        })
+                    {
+                        self.frame_attribute_replacements
+                            .insert((parent_realm, frame));
+                    } else {
+                        self.frame_attribute_replacements
+                            .remove(&(parent_realm, frame));
+                    }
+                }
                 self.agent.host.activate_realm(document_realm)?;
                 let parent_url = Some(
                     Url::parse(&self.agent.host.request_initiator_url()?)
@@ -17358,7 +17413,7 @@ impl RustExecutableDocument {
                     .ok_or_else(|| HostError::Execution("embedded owner type changed".into()))?;
                 let (
                     requested,
-                    mut srcdoc,
+                    srcdoc,
                     opaque_sandbox,
                     forms_allowed,
                     element_referrer_policy,
@@ -17401,6 +17456,20 @@ impl RustExecutableDocument {
                         element_referrer_policy,
                         sandbox.map(str::to_owned),
                     )
+                };
+                // A navigation of the frame's content loads its own target;
+                // the owner's src/data/srcdoc attributes keep the author's
+                // values and name the resource only for element-initiated
+                // loads (no navigation target).
+                let (requested, mut srcdoc) = match navigation_context
+                    .as_ref()
+                    .and_then(|context| context.target_url.clone())
+                {
+                    Some(target) => (
+                        Some(target).filter(|value| embedded_kind.loads_source(Some(value))),
+                        None,
+                    ),
+                    None => (requested, srcdoc),
                 };
                 if embedded_kind.selects_response_representation() && requested.is_none() {
                     self.agent.host.clear_embedded_representation(frame)?;
@@ -17666,6 +17735,16 @@ impl RustExecutableDocument {
                                 .as_ref()
                                 .is_some_and(|context| context.script_authority.is_some()),
                             "error": error.chars().take(120).collect::<String>(),
+                            // The cause of a wrapped transport failure is the
+                            // end of the chain, which the head cuts off.
+                            "error_tail": error
+                                .chars()
+                                .rev()
+                                .take(160)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<String>(),
                             "completion_inferred": false
                         }),
                     );
@@ -18108,7 +18187,9 @@ impl RustExecutableDocument {
                 }
                 let replaces_initial_document = replaced_realms.first().is_some_and(|realm| {
                     self.agent.host.realm_is_initial_navigation_document(*realm)
-                });
+                }) || self
+                    .frame_attribute_replacements
+                    .contains(&(parent_realm, frame));
                 let mut previous_frame_session = navigation_context
                     .as_ref()
                     .and_then(|context| context.session.clone())
@@ -18358,6 +18439,21 @@ impl RustExecutableDocument {
                             .sandbox()
                             .is_none_or(|sandbox| sandbox.allow_scripts),
                 )?;
+                if !navigation_failed {
+                    // The frame realm starts with its creator's compilation
+                    // decisions. Its own response policy narrows them: without
+                    // this a framed document whose policy lacks 'unsafe-eval'
+                    // or 'wasm-unsafe-eval' compiled freely and reported
+                    // nothing whenever its embedder was unrestricted.
+                    let response_csp =
+                        crate::csp::CspPolicySet::from_headers(&url, &response_headers);
+                    let wasm = response_csp.allows_eval(true);
+                    self.agent.host.constrain_code_generation(
+                        response_csp.allows_eval(false).allowed,
+                        wasm.allowed,
+                        wasm.allowed && !wasm.violations.is_empty(),
+                    )?;
+                }
                 let committed_url = if navigation_failed {
                     url.clone()
                 } else if inherited_about_blank {
@@ -31632,7 +31728,11 @@ mod tests {
     }
 
     #[test]
-    fn noopener_links_and_forms_do_not_capture_existing_named_frames() {
+    fn noopener_links_capture_existing_named_frames_and_forms_do_not() {
+        // HTML "rules for choosing a navigable": the name is looked up among
+        // existing navigables first; noopener only affects the creation of a
+        // new top-level traversable. Form submissions keep the earlier rule.
+        use oryn_js::v8_bindings::submissions::SubmissionTarget;
         for rel in ["noopener", "noreferrer opener"] {
             let mut page = RustExecutableDocument::load_with_environment(
                 &format!("<iframe name=receipt srcdoc='<body></body>'></iframe><a id=link href=/link target=receipt rel='{rel}'>go</a><form id=f action=/form target=receipt rel='{rel}'></form>"),
@@ -31641,20 +31741,28 @@ mod tests {
             page.agent.host.execute("link.click();f.submit()").unwrap();
             let actions = page.agent.host.take_pending_default_actions().unwrap();
             assert_eq!(actions.len(), 2);
+            let (mut links, mut forms) = (0, 0);
             for (_, action) in actions {
-                let target = match action {
+                match action {
                     oryn_js::v8_bindings::PendingDefaultAction::Click(click) => {
-                        click.navigation.unwrap().navigation_target
+                        links += 1;
+                        let target = click.navigation.unwrap().navigation_target;
+                        assert!(
+                            matches!(target, SubmissionTarget::Frame { .. }),
+                            "rel={rel}: link selected {target:?}"
+                        );
                     }
                     oryn_js::v8_bindings::PendingDefaultAction::Submit(form) => {
-                        form.navigation_target.clone()
+                        forms += 1;
+                        assert!(
+                            matches!(form.navigation_target, SubmissionTarget::New),
+                            "rel={rel}: form selected {:?}",
+                            form.navigation_target
+                        );
                     }
-                };
-                assert!(matches!(
-                    target,
-                    oryn_js::v8_bindings::submissions::SubmissionTarget::New
-                ));
+                }
             }
+            assert_eq!((links, forms), (1, 1));
         }
     }
 

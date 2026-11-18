@@ -2655,6 +2655,20 @@ mod related_actor {
             construct_related_roots(|| {
                 for created in created {
                     if created.actor_route != actor || entries.len() >= 256 {
+                        // Before adoption there is no other record of a
+                        // created auxiliary root that is rolled back.
+                        crate::native_timing::point(
+                            "auxiliary_root_discarded",
+                            serde_json::json!({
+                                "page_id": created.page_id.0,
+                                "reason": if created.actor_route != actor {
+                                    "foreign_actor_route"
+                                } else {
+                                    "actor_capacity"
+                                },
+                                "completion_inferred": false
+                            }),
+                        );
                         if let Some(host) = host.as_mut() {
                             let _ = host.discard_created_auxiliary_root(created.realm);
                         }
@@ -2681,6 +2695,15 @@ mod related_actor {
                     ) {
                         Ok(generation) => generation,
                         Err(_) => {
+                            crate::native_timing::point(
+                                "auxiliary_root_discarded",
+                                serde_json::json!({
+                                    "page_id": page.0,
+                                    "reason": "document_generation",
+                                    "direct": direct,
+                                    "completion_inferred": false
+                                }),
+                            );
                             let _ = owned.discard_created_auxiliary_root(created_realm);
                             continue;
                         }

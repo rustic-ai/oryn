@@ -1392,9 +1392,12 @@ pub(super) fn url_decoded(
         .dom
         .borrow()
         .attribute_in_null_namespace(node, "autoplay")?
-        .is_some()
+        .is_some();
+    // Asked only for an element carrying the attribute, after the DOM borrow
+    // ended: the page worker consults its native owner's policy snapshot.
+    let autoplay = autoplay
         && state.refresh_native_container_policy().is_ok()
-        && state.native_permissions_policy_allows("autoplay");
+        && !native_platform::policy_refuses(state, "autoplay");
     let mut available = media_time_ranges::Ranges::default();
     available
         .insert(0., duration)
@@ -2868,5 +2871,72 @@ mod url_tests {
         messages.assert_lifecycle(0);
         state.retire_execution();
         messages.assert_lifecycle(1);
+    }
+    #[test]
+    fn committed_policy_snapshot_decides_the_autoplay_attribute_without_a_local_policy_callback() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(
+                "<video id=a autoplay muted></video><video id=b autoplay muted></video><video id=c autoplay muted></video><video id=d muted></video>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom.clone(), RealmId(0), 1).unwrap();
+        let messages = Arc::new(Messages::new(
+            state.document_generation(),
+            state.document_authority_epoch(),
+        ));
+        state.set_message_transport(messages);
+        // As in the page worker: a native owner, no local policy callback.
+        state.set_native_platform_backend(Arc::new(Decoder::default()));
+        let asked = Rc::new(Cell::new(0));
+        let install = |policy: &'static str| {
+            let asked = asked.clone();
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                asked.set(asked.get() + 1);
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: "https://a.test".into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: "https://a.test".into(),
+                        headers: vec![("permissions-policy".into(), policy.into())],
+                    }],
+                })
+            }));
+        };
+        let decode = |id: &str| {
+            let node = dom.borrow().find_by_id(id).unwrap();
+            url_decoded(
+                &state,
+                node,
+                &serde_json::json!({"id":id,"duration":10.,"width":1,"height":1,"audio":false}),
+                true,
+            )
+            .unwrap();
+            state.native_media.borrow().playback[&node].paused
+        };
+        // Disabled by the committed policy: the attribute starts nothing.
+        install("autoplay=()");
+        assert!(decode("a"));
+        assert_eq!(asked.get(), 1);
+        // Not mentioned by the policy: the muted element starts.
+        install("fullscreen=()");
+        assert!(!decode("b"));
+        // A snapshot the native owner cannot produce refuses automatic play.
+        state.set_native_permissions_policy_snapshot(Rc::new(|| {
+            Err("SecurityError: policy ancestor unavailable".into())
+        }));
+        assert!(decode("c"));
+        // Without the attribute the policy is never consulted.
+        install("autoplay=()");
+        let before = asked.get();
+        assert!(decode("d"));
+        assert_eq!(asked.get(), before);
+        state.retire_execution();
     }
 }

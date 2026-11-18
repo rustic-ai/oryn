@@ -19,7 +19,7 @@ pub(super) fn enabled(state: &V8BindingState, document: NodeId) -> bool {
     document == state.document_root()
         && !state.execution_retired()
         && state.binding_global == BindingGlobal::Window
-        && state.native_permissions_policy_allows("fullscreen")
+        && !native_platform::policy_refuses(state, "fullscreen")
 }
 fn reserve(state: &V8BindingState) -> Result<(), V8BindingError> {
     let mut registry = state.fullscreen.borrow_mut();
@@ -55,9 +55,11 @@ pub(super) fn request(
 ) -> Result<bool, V8BindingError> {
     state.refresh_native_container_policy()?;
     reconcile_removed(scope, state)?;
+    // Decided before the DOM borrow: the page worker asks its native owner.
+    let admitted = enabled(state, state.document_root());
     let valid = {
         let dom = state.dom.borrow();
-        enabled(state, state.document_root())
+        admitted
             && !state.execution_suspended()
             && dom.node_document(node)? == Some(state.document_root())
             && dom.is_connected(node)?
@@ -65,7 +67,17 @@ pub(super) fn request(
             && !dom.is_element(node, "http://www.w3.org/1999/xhtml", "dialog")
             && !dom.is_popover_open(node)
     };
+    // Reports only: admission stays with `enabled` and the checks above. A
+    // report-only declaration observes every request; an enforce report is
+    // queued only for a request that is rejected in a document whose policy
+    // disables the feature.
+    if native_platform::report_only_violation(state, "fullscreen") {
+        reporting::permission_native(state, "fullscreen", "report");
+    }
     if !valid || !state.has_transient_user_activation() {
+        if native_platform::policy_disables(state, "fullscreen") {
+            reporting::permission_native(state, "fullscreen", "enforce");
+        }
         return reject_request(state, node);
     }
     let mut participants = vec![(state.clone(), node)];
@@ -772,5 +784,136 @@ mod tests {
         messages.assert_lifecycle(0);
         child.retire_execution();
         messages.assert_lifecycle(1);
+    }
+    #[test]
+    fn rejected_request_reports_violations_from_the_committed_policy_snapshot() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<div id=t></div>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(234), 1).unwrap();
+        let messages = Arc::new(Messages::new(
+            state.document_generation(),
+            state.document_authority_epoch(),
+        ));
+        state.set_message_transport(messages.clone());
+        state.set_activation_backend(Arc::new(Activation(AtomicBool::new(false))));
+        let node = state
+            .dom
+            .borrow()
+            .get_element_by_id(state.document_root(), "t")
+            .unwrap()
+            .unwrap();
+        eval(
+            scope,
+            "globalThis.reports=new ReportingObserver(()=>{},{types:['permissions-policy-violation']});reports.observe()",
+        );
+        // No local policy callback, as in the page worker: only the snapshot
+        // knows the response fields. Without activation the request is rejected.
+        for (field, expected) in [
+            ("permissions-policy", "enforce"),
+            ("permissions-policy-report-only", "report"),
+            ("x-unrelated", ""),
+        ] {
+            let headers = vec![(field.to_owned(), "fullscreen=()".to_owned())];
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: "https://a.test".into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: "https://a.test".into(),
+                        headers: headers.clone(),
+                    }],
+                })
+            }));
+            assert!(!request(scope, &state, node).unwrap());
+            let source = if expected.is_empty() {
+                "reports.takeRecords().length===0".to_owned()
+            } else {
+                format!(
+                    "(()=>{{const r=reports.takeRecords();return r.length===1&&r[0].type==='permissions-policy-violation'&&r[0].body.featureId==='fullscreen'&&r[0].body.disposition==='{expected}'}})()"
+                )
+            };
+            assert!(eval(scope, &source).is_true(), "{field}");
+        }
+        state.retire_execution();
+    }
+    #[test]
+    fn committed_policy_snapshot_refuses_fullscreen_without_a_local_policy_callback() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<div id=t></div>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(235), 1).unwrap();
+        let messages = Arc::new(Messages::new(
+            state.document_generation(),
+            state.document_authority_epoch(),
+        ));
+        state.set_message_transport(messages.clone());
+        state.set_activation_backend(Arc::new(Activation(AtomicBool::new(false))));
+        let node = state
+            .dom
+            .borrow()
+            .get_element_by_id(state.document_root(), "t")
+            .unwrap()
+            .unwrap();
+        eval(
+            scope,
+            "globalThis.reports=new ReportingObserver(()=>{},{types:['permissions-policy-violation']});reports.observe()",
+        );
+        // As in the page worker: no local policy callback, only the snapshot.
+        let install = |origin: &'static str, policy: &'static str| {
+            state.set_native_permissions_policy_snapshot(Rc::new(move || {
+                Ok(crate::permissions_policy::Snapshot {
+                    origin: origin.into(),
+                    container: false,
+                    constraints: vec![crate::permissions_policy::Constraint::Header {
+                        origin: origin.into(),
+                        headers: vec![("permissions-policy".into(), policy.into())],
+                    }],
+                })
+            }));
+        };
+        state.notify_user_activation();
+        // Disabled by the committed policy: refused with activation present,
+        // which is not consumed; only `fullscreenerror` is queued.
+        install("https://a.test", "fullscreen=()");
+        assert!(!enabled(&state, state.document_root()));
+        assert!(eval(scope, "document.fullscreenEnabled===false").is_true());
+        assert!(!request(scope, &state, node).unwrap());
+        assert!(state.has_transient_user_activation());
+        assert!(!state.dom.borrow().is_fullscreen(node));
+        assert_eq!(state.fullscreen.borrow().changes.len(), 1);
+        assert_eq!(state.fullscreen.borrow().changes[0].name, "fullscreenerror");
+        // A snapshot the native owner cannot produce refuses as well.
+        state.set_native_permissions_policy_snapshot(Rc::new(|| {
+            Err("SecurityError: policy ancestor unavailable".into())
+        }));
+        assert!(!enabled(&state, state.document_root()));
+        assert!(!request(scope, &state, node).unwrap());
+        assert!(state.has_transient_user_activation());
+        assert_eq!(state.fullscreen.borrow().changes.len(), 2);
+        // An opaque origin cannot be evaluated by the snapshot: unchanged.
+        install("null", "fullscreen=()");
+        assert!(enabled(&state, state.document_root()));
+        // A policy that does not mention the feature admits the request.
+        install("https://a.test", "geolocation=()");
+        assert!(eval(scope, "document.fullscreenEnabled===true").is_true());
+        assert!(request(scope, &state, node).unwrap());
+        assert!(!state.has_transient_user_activation());
+        assert_eq!(element(&state, state.document_root()).unwrap(), Some(node));
+        state.retire_execution();
     }
 }

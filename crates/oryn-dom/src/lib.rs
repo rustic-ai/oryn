@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod attributes;
 mod attribute_presence_journal;
+mod autofocus;
 mod details_groups;
 pub use attribute_presence_journal::{AttributePresenceChange, AttributePresenceRead};
 mod processing_instruction;
@@ -1819,6 +1820,11 @@ pub struct DomRuntime {
     radio_form_owners: BTreeMap<NodeId, Option<NodeId>>,
     /// Native validity flags for registered form-associated custom elements.
     custom_element_validity: BTreeMap<NodeId, BTreeSet<String>>,
+    /// HTML autofocus candidates in recording order; see `autofocus.rs`.
+    /// Identities only: no lease, no tree edge.
+    autofocus_candidates: Vec<NodeId>,
+    /// Documents whose autofocus processed flag is set.
+    autofocus_processed: BTreeSet<NodeId>,
 }
 
 impl DomRuntime {
@@ -1897,6 +1903,8 @@ impl DomRuntime {
         self.radio_form_owners.clear();
         self.arena.form_associated_custom_elements.clear();
         self.custom_element_validity.clear();
+        self.autofocus_candidates.clear();
+        self.autofocus_processed.clear();
         self.rebuild_document_indexes()?;
         self.initialize_checkedness()?;
         self.initialize_selects()?;
@@ -5860,6 +5868,9 @@ impl DomRuntime {
         let document = self.document();
         let mut pending = vec![document];
         let mut connected = BTreeSet::new();
+        // Parser-inserted autofocus elements, in the tree order of this
+        // existing walk; published only with the validated index.
+        let mut autofocus = Vec::new();
         while let Some(node) = pending.pop() {
             // Validate a parsed/snapshot graph before publishing its index.
             // A repeated retention edge is invalid, including a hosted cycle.
@@ -5867,10 +5878,16 @@ impl DomRuntime {
                 return Err(DomError::Cycle);
             }
             let record = self.arena.get(node)?;
+            if record.attributes.contains_null("autofocus") {
+                autofocus.push(node);
+            }
             pending.extend(record.children.iter().rev().copied());
             pending.extend(self.arena.hosted_document(node));
         }
         self.connected.extend(connected);
+        for node in autofocus {
+            self.note_autofocus_candidate(node);
+        }
         Ok(())
     }
 

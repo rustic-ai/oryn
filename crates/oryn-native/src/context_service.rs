@@ -7361,28 +7361,43 @@ impl ParentContextService {
                         "target name exceeds native bound".into(),
                     ));
                 }
+                // HTML "rules for choosing a navigable": an existing navigable
+                // is looked up by the requested name first; noopener only
+                // decides how a new top-level traversable is created. A
+                // deferred selection (the only request that supplies the
+                // source actor's local forest, which the named lookup needs)
+                // is therefore looked up by the name as requested, with the
+                // unchanged familiarity rule. A context that has to be
+                // created, and every other request, uses the effective
+                // (unnamed) noopener target as before.
+                let requested_name = target_name;
                 let target_name =
-                    oryn_js::navigation::effective_navigation_target(&target_name, noopener)
+                    oryn_js::navigation::effective_navigation_target(&requested_name, noopener)
                         .to_owned();
+                let lookup_name = if defer_navigation {
+                    requested_name.as_str()
+                } else {
+                    target_name.as_str()
+                };
                 let existing = if let Some(receipt) = &selected_target {
                     Some(context_owner.resolve_navigation_target_with_local(
                         opener_page_id,
                         receipt,
                         &local_inventory,
                     )?)
-                } else if !target_name.is_empty() && !target_name.eq_ignore_ascii_case("_blank") {
+                } else if !lookup_name.is_empty() && !lookup_name.eq_ignore_ascii_case("_blank") {
                     if let Some(source) = &document_source {
                         context_owner.named_familiar_document_navigation_target(
                             opener_page_id,
                             source,
-                            &target_name,
+                            lookup_name,
                             &local_inventory,
                         )?
                     } else {
                         context_owner.named_familiar_navigation_target_with_local(
                             opener_page_id,
                             &creator,
-                            &target_name,
+                            lookup_name,
                             &local_inventory,
                         )?
                     }
@@ -7456,7 +7471,18 @@ impl ParentContextService {
                         .validate_page_url(self.source_page_id, url)
                 {
                     blob_open = if post.is_none() && form_authority.is_none() {
-                        context_owner.resolve_blob_page_open(opener_page_id, &creator, url)
+                        // A link that creates its page here was followed
+                        // before this request: the entry its document
+                        // captured then (blob_capture `LinkOpen`) comes
+                        // first, so a URL revoked since still opens.
+                        (link_navigation && !defer_navigation && selected_target.is_none())
+                            .then(|| {
+                                context_owner.take_blob_link_open(opener_page_id, &creator, url)
+                            })
+                            .flatten()
+                            .or_else(|| {
+                                context_owner.resolve_blob_page_open(opener_page_id, &creator, url)
+                            })
                     } else {
                         None
                     };
@@ -8881,7 +8907,24 @@ impl ParentContextService {
                 creator,
                 url,
                 protocols,
-            } => self.open_websocket(page_id, &url, &protocols, creator.as_ref(), request_id),
+            } => {
+                let opened =
+                    self.open_websocket(page_id, &url, &protocols, creator.as_ref(), request_id);
+                // Failed-RPC text is capped per process; a handshake that
+                // fails late in a test is otherwise invisible.
+                if let Err(error) = &opened {
+                    crate::native_timing::point(
+                        "websocket_open_failed",
+                        serde_json::json!({
+                            "page_id": page_id.0,
+                            "secure": url.starts_with("wss:"),
+                            "error": error.to_string().chars().take(120).collect::<String>(),
+                            "completion_inferred": false
+                        }),
+                    );
+                }
+                opened
+            }
             ContextServiceRequest::WebSocketSend {
                 page_id,
                 creator,
@@ -9241,10 +9284,41 @@ impl ParentContextService {
             if Instant::now() >= deadline {
                 return Err(RuntimeError::Network("HTTP fetch deadline exceeded".into()));
             }
+            let mut pre_upgrade_reports = Vec::new();
             if let Some(upgraded) = match &native_csp {
                 Some(policy) => policy.upgraded_url(&target),
                 None => self.context_owner()?.upgrade_csp_url(page_id, &target)?,
             } {
+                // Fetch "main fetch" reports CSP violations for the request
+                // before it upgrades the request URL; only the blocking
+                // check runs on the upgraded URL. A report-only policy that
+                // the insecure URL of this hop violates therefore still owes
+                // its report. Nothing here changes the enforced decision.
+                let insecure = crate::csp::CspRequest {
+                    destination,
+                    url: target.to_string(),
+                    nonce: template_nonce.flatten().map(str::to_owned),
+                    inline_source: None,
+                    parser_inserted: template_nonce.is_some(),
+                    initiated_by_trusted_script: false,
+                };
+                pre_upgrade_reports = match &native_csp {
+                    Some(policy) => policy.authorize_redirect_from(
+                        &insecure,
+                        redirects != 0,
+                        &original_request_url,
+                    ),
+                    None => self.context_owner()?.authorize_csp_redirect_from(
+                        page_id,
+                        &insecure,
+                        redirects != 0,
+                        &original_request_url,
+                    )?,
+                }
+                .violations;
+                pre_upgrade_reports.retain(|violation| {
+                    violation.disposition == crate::csp::CspDisposition::Report
+                });
                 target = upgraded;
             }
             upgrade_mixed_image(
@@ -9264,7 +9338,7 @@ impl ParentContextService {
                 parser_inserted: template_nonce.is_some(),
                 initiated_by_trusted_script: false,
             };
-            let csp = match &native_csp {
+            let mut csp = match &native_csp {
                 Some(policy) => policy.authorize_redirect_from(
                     &csp_request,
                     redirects != 0,
@@ -9277,6 +9351,16 @@ impl ParentContextService {
                     &original_request_url,
                 )?,
             };
+            // One report per report-only policy and directive for this hop:
+            // a policy the upgraded URL violates too is already in the list.
+            pre_upgrade_reports.retain(|insecure| {
+                !csp.violations.iter().any(|upgraded| {
+                    upgraded.disposition == insecure.disposition
+                        && upgraded.original_policy == insecure.original_policy
+                        && upgraded.effective_directive == insecure.effective_directive
+                })
+            });
+            csp.violations.append(&mut pre_upgrade_reports);
             if !csp.violations.is_empty() {
                 if let Some(policy) = native_csp.as_ref() {
                     if let Some(frozen) = &frozen {

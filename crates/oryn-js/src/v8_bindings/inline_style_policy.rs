@@ -7,6 +7,8 @@ use super::*;
 pub(super) type Policy = dyn Fn(&V8BindingState, &str, Option<&str>, bool) -> Result<bool, String>;
 static RETAINED_STYLE_SOURCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+// Orders refusals only; it carries no authority.
+static REFUSAL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub(super) struct Check {
     document: NodeId,
     epoch: u64,
@@ -15,6 +17,9 @@ pub(super) struct Check {
     nonce: Option<String>,
     cssom: bool,
     charged: usize,
+    /// Set while an enforced refusal of this source still awaits its
+    /// violation event. Not part of the decision identity.
+    refusal: Option<u64>,
 }
 impl PartialEq for Check {
     fn eq(&self, other: &Self) -> bool {
@@ -222,6 +227,7 @@ impl V8BindingState {
                 live.insert(key);
                 let mut check = Check {
                     charged: 0,
+                    refusal: None,
                     document,
                     epoch,
                     revision: if attribute {
@@ -250,6 +256,10 @@ impl V8BindingState {
                 let allowed = check.cssom
                     || policy(self, &check.source, check.nonce.as_deref(), attribute)
                         .map_err(V8BindingError::EventCallback)?;
+                if !allowed {
+                    check.refusal =
+                        Some(REFUSAL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                }
                 {
                     let mut dom = self.dom.borrow_mut();
                     let record = dom.arena_mut().get_mut(node)?;
@@ -261,13 +271,73 @@ impl V8BindingState {
                 }
                 self.inline_publication_cursor.set(None);
                 self.layout_cache_key.borrow_mut().take();
+                let refused_sheet = (!attribute && !allowed).then_some(check.revision);
                 self.inline_style_checks.borrow_mut().insert(key, check);
+                // A stylesheet owner whose inline source the policy refused
+                // creates no sheet. Report that to the element as a failed
+                // load, as other engines do (HTML names no event here). One
+                // task per refused source revision: the decision above is
+                // retained until the source changes, and the task is bound to
+                // this revision, so a later edit cancels it. Admission of the
+                // style is not affected by a full queue.
+                if let Some(revision) = refused_sheet
+                    && self.dom.borrow().arena().is_css_stylesheet_owner(node)?
+                    && self.stylesheet_event_tasks.borrow().len() < 1024
+                    && let Ok(task) = stylesheet_event_task::Task::new(self, node, revision, false)
+                {
+                    self.stylesheet_event_tasks.borrow_mut().push_back(task);
+                }
             }
         }
         self.inline_style_checks
             .borrow_mut()
             .retain(|key, _| live.contains(key));
         Ok(())
+    }
+}
+
+/// The element whose refused inline style produced `event`, when that is
+/// still known: the oldest refusal of the same kind (style element or style
+/// attribute) in the current document that awaits its violation and whose
+/// source begins with the reported sample. CSP fires an inline violation at
+/// its element (wording relied on from memory); anything else keeps the
+/// document target. This selects an event target only, never a decision.
+pub(super) fn violation_target(
+    state: &V8BindingState,
+    event: &crate::platform_control::CspEvent,
+) -> Option<(NodeId, bool)> {
+    if event.blocked_uri != "inline" || event.disposition != "enforce" {
+        return None;
+    }
+    let attribute = match event.effective_directive.as_str() {
+        "style-src-attr" => true,
+        "style-src-elem" => false,
+        _ => return None,
+    };
+    let document = state.document_root();
+    let epoch = state.document_stream_epoch();
+    let key = state
+        .inline_style_checks
+        .borrow()
+        .iter()
+        .filter(|((_, kind), check)| {
+            *kind == attribute
+                && check.refusal.is_some()
+                && check.document == document
+                && check.epoch == epoch
+                && check.source.starts_with(event.sample.as_str())
+        })
+        .min_by_key(|(_, check)| check.refusal)
+        .map(|(key, _)| *key)?;
+    let dom = state.dom.borrow();
+    (dom.node_document(key.0).ok().flatten() == Some(document)
+        && dom.is_connected(key.0).unwrap_or(false))
+    .then_some(key)
+}
+/// The violation for this refusal has been prepared for dispatch.
+pub(super) fn violation_target_used(state: &V8BindingState, key: (NodeId, bool)) {
+    if let Some(check) = state.inline_style_checks.borrow_mut().get_mut(&key) {
+        check.refusal = None;
     }
 }
 
@@ -378,6 +448,120 @@ mod tests {
         assert!(matches!(
             state.reconcile_inline_style_policy(),
             Err(V8BindingError::Allocation("inline style policy input size"))
+        ));
+    }
+
+    #[test]
+    fn refused_inline_stylesheet_queues_one_error_event_per_source_revision() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            html::parse(
+                "<head><style id=s>p{color:red}</style></head><body><p id=p style=\"color:blue\"></p></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state =
+            install_generated_bindings(scope, context, dom.clone(), RealmId(941), 1).unwrap();
+        fn eval(scope: &mut v8::PinScope, source: &str) -> bool {
+            let source = v8::String::new(scope, source).unwrap();
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true()
+        }
+        assert!(eval(
+            scope,
+            "globalThis.seen=[];for(const id of ['s','p'])for(const name of ['load','error'])document.getElementById(id).addEventListener(name,e=>seen.push(id+':'+name+':'+e.isTrusted));true",
+        ));
+        state.set_inline_style_policy(Rc::new(|_, _, _, _| Ok(false)));
+        state.reconcile_inline_style_policy().unwrap();
+        // The refused style attribute has no event; the refused sheet has one.
+        assert_eq!(state.stylesheet_event_tasks.borrow().len(), 1);
+        state.reconcile_inline_style_policy().unwrap();
+        assert_eq!(state.stylesheet_event_tasks.borrow().len(), 1);
+        assert!(deliver_stylesheet_event(scope, &state).unwrap());
+        assert!(!state.has_pending_stylesheet_event());
+        assert!(eval(scope, "seen.join()==='s:error:true'"));
+        // A changed source is a new decision and a new failed load.
+        let sheet = dom.borrow().find_by_id("s").unwrap();
+        dom.borrow_mut()
+            .set_text_content(sheet, "p{color:green}")
+            .unwrap();
+        state.reconcile_inline_style_policy().unwrap();
+        assert_eq!(state.stylesheet_event_tasks.borrow().len(), 1);
+        assert!(deliver_stylesheet_event(scope, &state).unwrap());
+        assert!(eval(scope, "seen.join()==='s:error:true,s:error:true'"));
+    }
+
+    #[test]
+    fn refused_inline_style_violation_is_dispatched_at_its_element() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            html::parse(
+                "<head><style id=s>p{color:red}</style></head><body><p id=p style=\"color:blue\"></p><p id=q style=\"color:green\"></p></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(942), 1).unwrap();
+        fn eval(scope: &mut v8::PinScope, source: &str) -> bool {
+            let source = v8::String::new(scope, source).unwrap();
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true()
+        }
+        assert!(eval(
+            scope,
+            "globalThis.seen=[];for(const id of ['s','p','q'])document.getElementById(id).addEventListener('securitypolicyviolation',e=>seen.push(id+':'+(e.target===document.getElementById(id))+':'+e.sample));document.addEventListener('securitypolicyviolation',e=>seen.push('document:'+(e.target.id||'document')));true",
+        ));
+        state.set_inline_style_policy(Rc::new(|_, _, _, _| Ok(false)));
+        state.reconcile_inline_style_policy().unwrap();
+        // The sample selects the refusal; without one the oldest pending
+        // refusal of that kind is used, once. After that no refusal is
+        // pending, and other violations never had one.
+        for (id, (directive, blocked, sample)) in [
+            ("style-src-attr", "inline", "color:green"),
+            ("style-src-attr", "inline", ""),
+            ("style-src-elem", "inline", "p{color"),
+            ("style-src-attr", "inline", ""),
+            ("img-src", "https://example.test/image", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state
+                .queue_native_csp_event(crate::platform_control::CspEvent {
+                    id: id as u64 + 1,
+                    document_uri: "https://example.test/".into(),
+                    referrer: String::new(),
+                    blocked_uri: blocked.into(),
+                    effective_directive: directive.into(),
+                    original_policy: "style-src 'none'".into(),
+                    source_file: String::new(),
+                    sample: sample.into(),
+                    disposition: "enforce".into(),
+                    status_code: 200,
+                    line_number: 0,
+                    column_number: 0,
+                })
+                .unwrap();
+            assert!(deliver_native_csp_event(scope, &state).unwrap(), "{id}");
+        }
+        assert!(eval(
+            scope,
+            "seen.join()==='q:true:color:green,document:q,p:true:,document:p,s:true:p{color,document:s,document:document,document:document'",
         ));
     }
 }

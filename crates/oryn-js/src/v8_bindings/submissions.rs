@@ -446,16 +446,31 @@ fn select_target(
     name: &str,
     url: &str,
     noopener: bool,
+    existing_named_first: bool,
 ) -> Result<SubmissionTarget, V8BindingError> {
     let effective = effective_navigation_target(name, noopener);
     let target = capture_target(scope, state, effective)?;
     if !matches!(target, SubmissionTarget::New) {
         return Ok(target);
     }
+    // HTML "rules for choosing a navigable": a target name is looked up among
+    // existing navigables before noopener is consulted; noopener only decides
+    // how a new top-level traversable is created. A noopener hyperlink with a
+    // real target name therefore still selects a named frame or root of this
+    // document tree, and otherwise asks the parent by the requested name
+    // (below), which creates the unnamed noopener context only when no
+    // familiar navigable has that name.
+    let named_noopener = existing_named_first && noopener && effective != name;
+    if named_noopener {
+        let existing = capture_target(scope, state, name)?;
+        if !matches!(existing, SubmissionTarget::New) {
+            return Ok(existing);
+        }
+    }
     // A new noopener context has no existing identity to retain. Select it only
     // after GET serialization has finalized the URL (or POST has its resource),
     // so an exact prerender candidate can be activated without an extra popup.
-    if noopener && effective.eq_ignore_ascii_case("_blank") {
+    if noopener && effective.eq_ignore_ascii_case("_blank") && !named_noopener {
         return Ok(SubmissionTarget::New);
     }
     let Some(select) = state.navigation_target_selector.get() else {
@@ -1056,6 +1071,7 @@ impl Queue {
                         &prepared.transaction.target,
                         &prepared.url,
                         prepared.transaction.noopener,
+                        false,
                     ) {
                         Ok(target) => target,
                         Err(error) => {
@@ -2046,6 +2062,52 @@ mod parent_selection_tests {
             })
         }));
         state.set_navigation_target_selector(select);
+    }
+    #[test]
+    fn noopener_link_with_a_target_name_asks_for_an_existing_navigable_first() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<p>source</p>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(247), 1).unwrap();
+        state
+            .commit_location("https://selection.test/start")
+            .unwrap();
+        install_source(&state);
+        let document = state.document_root();
+        let url = "https://selection.test/next";
+        // A hyperlink asks the parent by the requested name; the mock selector
+        // records what it was asked in the receipt.
+        let SubmissionTarget::Parent(selected) =
+            select_target(scope, &state, document, "receipt", url, true, true).unwrap()
+        else {
+            panic!("named noopener link must ask for an existing navigable");
+        };
+        assert_eq!(
+            selected.receipt.0,
+            serde_json::to_vec(&("receipt", url, true)).unwrap()
+        );
+        // _blank never names an existing navigable, and form submissions keep
+        // selecting the new noopener context without a request.
+        assert_eq!(
+            select_target(scope, &state, document, "_blank", url, true, true).unwrap(),
+            SubmissionTarget::New
+        );
+        assert_eq!(
+            select_target(scope, &state, document, "receipt", url, true, false).unwrap(),
+            SubmissionTarget::New
+        );
+        // Without noopener nothing changes: the name is asked for as before.
+        assert!(matches!(
+            select_target(scope, &state, document, "receipt", url, false, false).unwrap(),
+            SubmissionTarget::Parent(_)
+        ));
     }
     #[test]
     fn remote_link_is_dispatched_during_activation_without_a_second_default_action() {
