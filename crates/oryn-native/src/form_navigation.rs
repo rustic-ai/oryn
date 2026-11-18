@@ -109,6 +109,42 @@ impl BrowserContext {
                 "native script target navigation denied".into(),
             ));
         }
+        // An admitted script navigation of a page is never its creator's
+        // granted first navigation: that one arrives with document provenance.
+        self.clear_initial_navigation_grant(destination);
+        // Initiation of a script navigation. A blob destination is resolved
+        // for the initiating document now, as URL parsing does, so that a
+        // later `URL.revokeObjectURL()` does not fail this navigation.
+        if let (
+            Creator::Window {
+                target: source_target,
+                document_generation: source_generation,
+                stream_epoch: source_epoch,
+            },
+            Creator::Window {
+                target,
+                document_generation,
+                stream_epoch,
+            },
+            Ok(parsed),
+        ) = (
+            &source_creator,
+            &target_creator,
+            url::Url::parse(&destination_url),
+        ) && let Ok((initiator, _, _)) =
+            self.window_worker_creator(source, source_target, *source_generation, *source_epoch)
+        {
+            self.capture_blob_script_navigation(
+                &initiator,
+                crate::agent_registry::AgentOwner::Window {
+                    page: destination,
+                    target: target.clone(),
+                    generation: *document_generation,
+                    epoch: *stream_epoch,
+                },
+                &parsed,
+            );
+        }
         // Reuse the native metadata snapshot, without applying form-action:
         // the independently signed script token never authorizes a form load.
         let metadata = self.issue_form_authority_with_metadata(
@@ -152,7 +188,14 @@ impl BrowserContext {
             .map_err(|error| RuntimeError::ProtocolViolation(error.to_string()))?
             .to_string();
         let document = self.open_document_source(destination, source)?;
-        if !self.document_target_navigation_allowed(destination, source, &target_creator)? {
+        if !self.document_target_navigation_allowed(destination, source, &target_creator)?
+            && !self.consume_initial_navigation_grant(
+                destination,
+                &document,
+                &target_creator,
+                &destination_url,
+            )?
+        {
             return Err(RuntimeError::ContextService(
                 "document script target navigation denied".into(),
             ));
@@ -1799,6 +1842,16 @@ impl BrowserContext {
         if snapshot.source.source == page && source_window == target_window {
             return Ok(true);
         }
+        // Retirement does not widen reach: a retired source on another page
+        // is held to the same browsing-context-group relatedness as a live one.
+        if snapshot.source.source != page {
+            let groups = self.inner.group.browsing_groups.lock().map_err(|_| {
+                RuntimeError::ContextService("navigation group registry poisoned".into())
+            })?;
+            if !groups.related(snapshot.source.source, page, None) {
+                return Ok(false);
+            }
+        }
         let descendant = {
             let policies = self.inner.worker_policies.lock().map_err(|_| {
                 RuntimeError::ContextService("document target ancestry poisoned".into())
@@ -1982,39 +2035,365 @@ impl BrowserContext {
         let force_blank = self.page_isolation_policy(page)?.same_origin_opener
             && snapshot.origin_key != top.security_token_key();
         let mut noopener = requested_noopener || force_blank;
-        if let Some(url) = url.filter(|url| url.starts_with("blob:")) {
-            let blob = self
-                .inner
-                .worker_policies
-                .lock()
-                .map_err(|_| {
-                    RuntimeError::ContextService("document blob relationship poisoned".into())
-                })?
-                .blobs
-                .get(url)
-                .cloned();
-            if let Some(blob) = blob {
-                self.retained_worker_authority(&blob.owner)
-                    .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
-                let same_site = if blob.origin.authority == top.security_token_key() {
-                    true
-                } else if top.is_opaque() || blob.origin.serialized == "null" {
-                    false
-                } else {
-                    url::Url::parse(&blob.origin.serialized)
-                        .ok()
-                        .and_then(|url| crate::cookies::SchemefulSite::from_url(&url))
-                        .zip(
-                            url::Url::parse(&top.serialize())
-                                .ok()
-                                .and_then(|url| crate::cookies::SchemefulSite::from_url(&url)),
-                        )
-                        .is_some_and(|(a, b)| a == b)
-                };
-                noopener |= !same_site;
-            }
+        if let Some(url) = url {
+            // The opener is the source document's own Window. A source that
+            // is no longer that Window's active document cannot resolve the
+            // entry, which forces noopener like any unresolvable blob URL.
+            let opener = match &snapshot.source.creator {
+                Creator::Window {
+                    target,
+                    document_generation,
+                    stream_epoch,
+                } => self
+                    .window_worker_creator(
+                        snapshot.source.source,
+                        target,
+                        *document_generation,
+                        *stream_epoch,
+                    )
+                    .ok()
+                    .map(|(owner, _, _)| owner),
+                Creator::Agent(_) => None,
+            };
+            noopener |= self.blob_open_forces_noopener(page, opener.as_ref(), &top, url);
         }
         Ok((noopener, force_blank))
+    }
+}
+
+/// The creator's first navigation of a `noopener` auxiliary.
+///
+/// HTML's window open steps and "follow the hyperlink" have the opener-side
+/// Document navigate the traversable it just created, also when `noopener`
+/// (explicit, or forced by a `same-origin` COOP top-level document for a
+/// cross-origin frame) put that traversable in a new browsing context group.
+/// The general navigation check refuses unrelated groups, so that one
+/// navigation is admitted by a grant the parent mints for itself when it
+/// creates the page:
+///
+/// - minted only by `OpenPage`'s page-creating branch (`mint_…`);
+/// - bound to the creating page and exact Document, and to the destination
+///   URL from the creator's own request (`mint_…` or, for deferred selection,
+///   `admit_initial_navigation_request`); never to anything the destination
+///   worker reports;
+/// - spent by exactly one navigation (`admit_…` for a form, `consume_…` for a
+///   link), with every other step of the navigation check still applied;
+/// - ended by the first root commit of the page, any other navigation of it,
+///   retirement of either page or of the creating Document, and
+///   `BrowserConfig::navigation_timeout`.
+///
+/// Nothing else reads it: named lookup, close, focus, messaging and the
+/// target-navigation checks are unchanged, and after the grant is gone the
+/// two pages are unrelated exactly as before.
+impl BrowserContext {
+    /// The destination as every later comparison sees it. `javascript:` is
+    /// never granted: it would run in the destination with creator policy.
+    fn initial_navigation_grant_url(&self, destination: PageId, url: &str) -> Option<String> {
+        if url.len() > 65_536 {
+            return None;
+        }
+        let url = self.resolve_navigation_url(destination, url).ok()?;
+        if url.scheme() == "javascript" {
+            return None;
+        }
+        let url = url.to_string();
+        (url.len() <= 65_536).then_some(url)
+    }
+
+    /// True when `record` holds an unexpired grant minted for exactly this
+    /// creating Document. An expired grant is removed here.
+    fn initial_navigation_grant_matches(
+        record: &mut PageRecord,
+        creator_page: PageId,
+        creator: &Creator,
+    ) -> bool {
+        let Some(grant) = record.initial_navigation_grant.as_ref() else {
+            return false;
+        };
+        if grant.minted.elapsed() >= grant.lifetime {
+            record.initial_navigation_grant = None;
+            return false;
+        }
+        record.is_live() && grant.creator_page == creator_page && &grant.creator == creator
+    }
+
+    /// Mint. `OpenPage` calls this once, for the page it has just created
+    /// with effective `noopener` from a document source, before it queues or
+    /// defers that page's navigation. `url` is the creator's requested
+    /// destination, or `None` when the creator will name it in its second
+    /// request. Refusing to mint leaves today's behaviour.
+    pub(crate) fn mint_initial_navigation_grant(
+        &self,
+        creator_page: PageId,
+        source: &oryn_dom::DocumentProvenance,
+        destination: PageId,
+        url: Option<&str>,
+    ) {
+        let Ok(snapshot) = self.open_document_source(creator_page, source) else {
+            return;
+        };
+        // An inert source has no source navigable and needs no grant. The
+        // provenance must name the page whose socket made the request.
+        if snapshot.inert
+            || snapshot.source.source != creator_page
+            || creator_page == destination
+            || !matches!(snapshot.source.creator, Creator::Window { .. })
+        {
+            return;
+        }
+        let url = match url {
+            Some(url) => match self.initial_navigation_grant_url(destination, url) {
+                Some(url) => Some(url),
+                None => return,
+            },
+            None => None,
+        };
+        let lifetime = self.inner.config.navigation_timeout;
+        let Ok(mut pages) = self.inner.group.pages.lock() else {
+            return;
+        };
+        let Some(record) = pages.get_mut(&destination) else {
+            return;
+        };
+        // Only a live page the parent created for web content with no opener:
+        // that is the new browsing context group this grant exists for.
+        if !record.is_live()
+            || record.hidden_prerender
+            || !record.created_by_web_content
+            || record.descriptor.page.opener_page_id.is_some()
+        {
+            return;
+        }
+        record.initial_navigation_grant = Some(InitialNavigationGrant {
+            creator_page,
+            creator: snapshot.source.creator,
+            url,
+            minted: Instant::now(),
+            lifetime,
+        });
+    }
+
+    /// Every exit other than use: first commit, another navigation, timeout.
+    pub(crate) fn clear_initial_navigation_grant(&self, page: PageId) {
+        if let Ok(mut pages) = self.inner.group.pages.lock()
+            && let Some(record) = pages.get_mut(&page)
+        {
+            record.initial_navigation_grant = None;
+        }
+    }
+
+    /// A document navigation is being queued for `page`. It keeps the grant
+    /// only if it is the granted navigation itself (same creating Document,
+    /// same resolved URL); any other one ends it.
+    pub(crate) fn retain_initial_navigation_grant_for(
+        &self,
+        page: PageId,
+        source: &oryn_dom::DocumentProvenance,
+        url: &str,
+    ) {
+        let snapshot = self.open_document_source(page, source).ok();
+        let Ok(mut pages) = self.inner.group.pages.lock() else {
+            return;
+        };
+        let Some(record) = pages.get_mut(&page) else {
+            return;
+        };
+        let granted = match &snapshot {
+            Some(snapshot) if !snapshot.inert => {
+                Self::initial_navigation_grant_matches(
+                    record,
+                    snapshot.source.source,
+                    &snapshot.source.creator,
+                ) && record
+                    .initial_navigation_grant
+                    .as_ref()
+                    .and_then(|grant| grant.url.as_deref())
+                    == Some(url)
+            }
+            _ => false,
+        };
+        if !granted {
+            record.initial_navigation_grant = None;
+        }
+    }
+
+    /// The steps of the navigation check that still apply to a granted
+    /// navigation: both Documents live, the destination root still the
+    /// parent's initial Document (no root Document ever published for the
+    /// page), and the full sandbox/ancestry check of the live creator.
+    fn initial_navigation_grant_checks(
+        &self,
+        creator_page: PageId,
+        creator: &Creator,
+        destination: PageId,
+        target: &Creator,
+    ) -> Result<bool, RuntimeError> {
+        if !matches!(
+            target,
+            Creator::Window {
+                target: oryn_js::message_wire::WindowTarget::Root,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let initial = self
+            .inner
+            .worker_policies
+            .lock()
+            .map_err(|_| {
+                RuntimeError::ContextService("initial navigation lifetime poisoned".into())
+            })?
+            .root_lifetimes
+            .get(&destination)
+            .is_none_or(|life| life.epoch == 0);
+        if !initial {
+            return Ok(false);
+        }
+        // A retired creator or destination Document is a refusal, not a fault
+        // of the request that asked.
+        Ok(self
+            .native_target_navigation_allowed_by_initial_grant(
+                creator_page,
+                creator,
+                destination,
+                target,
+            )
+            .unwrap_or(false))
+    }
+
+    /// `OpenPage`, existing-target branch: the creator's second request for a
+    /// page it selected with deferred navigation. Binds the still-unbound
+    /// grant to this request's URL. A form is navigated by the parent right
+    /// away, so its grant is spent here; a link keeps the bound grant for the
+    /// one authority request its navigation makes (`consume_…`).
+    pub(crate) fn admit_initial_navigation_request(
+        &self,
+        creator_page: PageId,
+        source: &oryn_dom::DocumentProvenance,
+        destination: PageId,
+        target: &Creator,
+        url: &str,
+        link_navigation: bool,
+    ) -> Result<bool, RuntimeError> {
+        let snapshot = self.open_document_source(creator_page, source)?;
+        if snapshot.inert || snapshot.source.source != creator_page {
+            return Ok(false);
+        }
+        let Some(url) = self.initial_navigation_grant_url(destination, url) else {
+            return Ok(false);
+        };
+        {
+            let mut pages = self.inner.group.pages.lock().map_err(|_| {
+                RuntimeError::ContextService("initial navigation registry poisoned".into())
+            })?;
+            let Some(record) = pages.get_mut(&destination) else {
+                return Ok(false);
+            };
+            if !Self::initial_navigation_grant_matches(
+                record,
+                creator_page,
+                &snapshot.source.creator,
+            ) {
+                return Ok(false);
+            }
+            // Bound once: a second request cannot rebind or reuse it.
+            if record
+                .initial_navigation_grant
+                .as_ref()
+                .is_none_or(|grant| grant.url.is_some())
+            {
+                return Ok(false);
+            }
+            if link_navigation {
+                if let Some(grant) = record.initial_navigation_grant.as_mut() {
+                    grant.url = Some(url);
+                }
+            } else {
+                record.initial_navigation_grant = None;
+            }
+        }
+        if self.initial_navigation_grant_checks(
+            creator_page,
+            &snapshot.source.creator,
+            destination,
+            target,
+        )? {
+            return Ok(true);
+        }
+        self.clear_initial_navigation_grant(destination);
+        Ok(false)
+    }
+
+    /// `IssueDocumentScriptNavigationAuthority`: the destination's worker
+    /// relays the link navigation the parent queued. The request is admitted
+    /// only if it repeats, exactly, what the parent already recorded from the
+    /// creator: creating page and Document (from the parent-sealed
+    /// provenance) and URL. The grant is removed in the same critical section
+    /// that matches it, before any further check can fail or succeed.
+    fn consume_initial_navigation_grant(
+        &self,
+        destination: PageId,
+        document: &DocumentSnapshot,
+        target: &Creator,
+        destination_url: &str,
+    ) -> Result<bool, RuntimeError> {
+        if document.inert || destination_url.starts_with("javascript:") {
+            return Ok(false);
+        }
+        {
+            let mut pages = self.inner.group.pages.lock().map_err(|_| {
+                RuntimeError::ContextService("initial navigation registry poisoned".into())
+            })?;
+            let Some(record) = pages.get_mut(&destination) else {
+                return Ok(false);
+            };
+            if !Self::initial_navigation_grant_matches(
+                record,
+                document.source.source,
+                &document.source.creator,
+            ) || record
+                .initial_navigation_grant
+                .as_ref()
+                .and_then(|grant| grant.url.as_deref())
+                != Some(destination_url)
+            {
+                return Ok(false);
+            }
+            record.initial_navigation_grant = None;
+        }
+        self.initial_navigation_grant_checks(
+            document.source.source,
+            &document.source.creator,
+            destination,
+            target,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initial_navigation_grant_pending(&self, page: PageId) -> bool {
+        self.inner
+            .group
+            .pages
+            .lock()
+            .unwrap()
+            .get(&page)
+            .is_some_and(|record| record.initial_navigation_grant.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_initial_navigation_grant(&self, page: PageId) {
+        if let Some(grant) = self
+            .inner
+            .group
+            .pages
+            .lock()
+            .unwrap()
+            .get_mut(&page)
+            .and_then(|record| record.initial_navigation_grant.as_mut())
+        {
+            grant.lifetime = Duration::ZERO;
+        }
     }
 }
 
@@ -2475,5 +2854,433 @@ mod document_provenance_tests {
                 .allowed,
             "earlier immutable snapshots are not mutated"
         );
+    }
+}
+
+#[cfg(test)]
+mod initial_navigation_grant_tests {
+    use super::*;
+    use oryn_js::message_wire::{MessageRequest, WindowTarget};
+    const DESTINATION: &str = "https://target.test/next";
+    fn root() -> Creator {
+        Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        }
+    }
+    /// A page with one committed, registered root Document and its sealed
+    /// provenance.
+    fn document(context: &BrowserContext, url: &str) -> (PageId, oryn_dom::DocumentProvenance) {
+        let page = context.new_page().page_id();
+        context
+            .install_document_security(page, url.into(), &[])
+            .unwrap();
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let source = context
+            .capture_document_source(page, root(), url, "origin")
+            .unwrap();
+        (page, source)
+    }
+    /// What `OpenPage` creates for an effective-noopener request: a page with
+    /// no opener, in its own browsing context group, at its initial Document.
+    fn noopener_popup(
+        context: &BrowserContext,
+        page: PageId,
+        source: &oryn_dom::DocumentProvenance,
+    ) -> (PageHandle, PageId, Creator) {
+        let handle = context
+            .new_named_popup_from_document(page, source, true, "_blank".into())
+            .unwrap();
+        let popup = handle.page_id();
+        let target = context.native_initial_document_creator(popup).unwrap();
+        assert!(
+            !context
+                .inner
+                .group
+                .browsing_groups
+                .lock()
+                .unwrap()
+                .related(page, popup, None)
+        );
+        (handle, popup, target)
+    }
+    fn issue(
+        context: &BrowserContext,
+        popup: PageId,
+        source: &oryn_dom::DocumentProvenance,
+        target: &Creator,
+        url: &str,
+    ) -> Result<oryn_js::navigation::ScriptNavigationAuthority, RuntimeError> {
+        context.issue_document_script_navigation_authority(popup, source, target.clone(), url, None)
+    }
+
+    #[test]
+    fn link_grant_admits_the_creating_document_once_for_the_recorded_url() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        assert!(
+            issue(&context, popup, &source, &target, DESTINATION).is_err(),
+            "without a grant the creator is refused, as before"
+        );
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            !context
+                .document_target_navigation_allowed(popup, &source, &target)
+                .unwrap(),
+            "the general navigation check does not read the grant"
+        );
+        // The parent queues exactly this navigation; queueing it keeps the grant.
+        context.retain_initial_navigation_grant_for(popup, &source, DESTINATION);
+        assert!(context.initial_navigation_grant_pending(popup));
+        let authority = issue(&context, popup, &source, &target, DESTINATION).unwrap();
+        assert_eq!(
+            context
+                .script_navigation_source(&authority, popup, &target, DESTINATION)
+                .unwrap()
+                .url,
+            "https://source.test/path"
+        );
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(
+            issue(&context, popup, &source, &target, DESTINATION).is_err(),
+            "the grant is single use"
+        );
+        assert!(
+            !context
+                .inner
+                .group
+                .browsing_groups
+                .lock()
+                .unwrap()
+                .related(page, popup, None),
+            "using the grant relates nothing"
+        );
+    }
+
+    #[test]
+    fn deferred_form_grant_is_bound_and_spent_by_the_creators_second_request() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        assert!(
+            !context
+                .admit_initial_navigation_request(page, &source, popup, &target, DESTINATION, false)
+                .unwrap(),
+            "no grant, no admission"
+        );
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            issue(&context, popup, &source, &target, DESTINATION).is_err(),
+            "the destination worker cannot supply the URL of an unbound grant"
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            context
+                .admit_initial_navigation_request(page, &source, popup, &target, DESTINATION, false)
+                .unwrap()
+        );
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(
+            !context
+                .admit_initial_navigation_request(page, &source, popup, &target, DESTINATION, false)
+                .unwrap(),
+            "replay of the form request is refused"
+        );
+    }
+
+    #[test]
+    fn deferred_link_grant_is_bound_once_then_spent_by_the_matching_authority_request() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        assert!(
+            context
+                .admit_initial_navigation_request(page, &source, popup, &target, DESTINATION, true)
+                .unwrap()
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        for url in [DESTINATION, "https://target.test/other"] {
+            assert!(
+                !context
+                    .admit_initial_navigation_request(page, &source, popup, &target, url, true)
+                    .unwrap(),
+                "a bound grant is neither rebound nor admitted a second time"
+            );
+        }
+        context.retain_initial_navigation_grant_for(popup, &source, DESTINATION);
+        assert!(
+            issue(
+                &context,
+                popup,
+                &source,
+                &target,
+                "https://target.test/other"
+            )
+            .is_err(),
+            "a different URL is refused"
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        issue(&context, popup, &source, &target, DESTINATION).unwrap();
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+    }
+
+    #[test]
+    fn grant_is_refused_for_another_page_window_generation_or_epoch() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (stranger_page, stranger) = document(&context, "https://source.test/other");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        assert!(
+            issue(&context, popup, &stranger, &target, DESTINATION).is_err(),
+            "a Document of another page is refused"
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        // Deferred form of the same refusal, including a request that names
+        // the creator's provenance from another page's socket.
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        assert!(
+            !context
+                .admit_initial_navigation_request(
+                    stranger_page,
+                    &stranger,
+                    popup,
+                    &target,
+                    DESTINATION,
+                    false
+                )
+                .unwrap()
+        );
+        assert!(
+            !context
+                .admit_initial_navigation_request(
+                    stranger_page,
+                    &source,
+                    popup,
+                    &target,
+                    DESTINATION,
+                    false
+                )
+                .unwrap()
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        // The same page, but a grant recorded for another Window, document
+        // generation or stream epoch of it, does not admit this Document.
+        for creator in [
+            Creator::Window {
+                target: WindowTarget::Root,
+                document_generation: 2,
+                stream_epoch: 0,
+            },
+            Creator::Window {
+                target: WindowTarget::Root,
+                document_generation: 1,
+                stream_epoch: 1,
+            },
+            Creator::Window {
+                target: WindowTarget::Frame("f".repeat(64)),
+                document_generation: 1,
+                stream_epoch: 0,
+            },
+        ] {
+            context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+            context
+                .inner
+                .group
+                .pages
+                .lock()
+                .unwrap()
+                .get_mut(&popup)
+                .unwrap()
+                .initial_navigation_grant
+                .as_mut()
+                .unwrap()
+                .creator = creator;
+            assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+            assert!(context.initial_navigation_grant_pending(popup));
+        }
+        // A mint is refused when the request's socket page is not the page of
+        // the provenance, and for a page that kept its opener.
+        context.clear_initial_navigation_grant(popup);
+        context.mint_initial_navigation_grant(stranger_page, &source, popup, Some(DESTINATION));
+        assert!(!context.initial_navigation_grant_pending(popup));
+        let related = context
+            .new_named_popup_from_document(page, &source, false, "kept".into())
+            .unwrap();
+        context.mint_initial_navigation_grant(page, &source, related.page_id(), None);
+        assert!(!context.initial_navigation_grant_pending(related.page_id()));
+    }
+
+    #[test]
+    fn javascript_urls_are_never_granted() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some("javascript:alert(1)"));
+        assert!(!context.initial_navigation_grant_pending(popup));
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        for link in [true, false] {
+            assert!(
+                !context
+                    .admit_initial_navigation_request(
+                        page,
+                        &source,
+                        popup,
+                        &target,
+                        "JavaScript:alert(1)",
+                        link
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(issue(&context, popup, &source, &target, "javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn grant_ends_at_first_commit_other_navigation_and_deadline() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_, stranger) = document(&context, "https://source.test/other");
+
+        // First root commit of the new page.
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        context
+            .install_document_security(popup, "https://elsewhere.test/".into(), &[])
+            .unwrap();
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+
+        // Another document navigation queued for the page: another URL, or
+        // another Document. Then the entry used by every other navigation.
+        for other in [
+            (&source, "https://target.test/other"),
+            (&stranger, DESTINATION),
+        ] {
+            let (_handle, popup, target) = noopener_popup(&context, page, &source);
+            context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+            context.retain_initial_navigation_grant_for(popup, other.0, other.1);
+            assert!(!context.initial_navigation_grant_pending(popup));
+            assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+        }
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        context.retain_initial_navigation_grant_for(popup, &source, DESTINATION);
+        assert!(
+            !context.initial_navigation_grant_pending(popup),
+            "an unbound grant does not survive a queued document navigation"
+        );
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        context.clear_initial_navigation_grant(popup);
+        assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+
+        // Deadline.
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        context.expire_initial_navigation_grant(popup);
+        assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+        assert!(
+            !context.initial_navigation_grant_pending(popup),
+            "an expired grant is removed when it is next looked at"
+        );
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        context.expire_initial_navigation_grant(popup);
+        assert!(
+            !context
+                .admit_initial_navigation_request(page, &source, popup, &target, DESTINATION, false)
+                .unwrap()
+        );
+        assert!(!context.initial_navigation_grant_pending(popup));
+    }
+
+    #[test]
+    fn grant_ends_when_the_creator_or_the_new_page_retires() {
+        let context = Browser::new().new_context();
+
+        // The creating Document retires while its page lives. The grant code
+        // refuses and removes the grant. (The general check has its own,
+        // older rule for a retired source; that rule is not the grant's.)
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RetireRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let snapshot = context.open_document_source(page, &source).unwrap();
+        assert!(
+            !context
+                .consume_initial_navigation_grant(popup, &snapshot, &target, DESTINATION)
+                .unwrap()
+        );
+        assert!(!context.initial_navigation_grant_pending(popup));
+
+        // The creator's page publishes a new root Document.
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, _) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        context
+            .install_document_security(page, "https://source.test/later".into(), &[])
+            .unwrap();
+        assert!(!context.initial_navigation_grant_pending(popup));
+
+        // The creator's page closes.
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, _) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        assert!(context.inner.group.close(page));
+        assert!(!context.initial_navigation_grant_pending(popup));
+
+        // The new page closes.
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        assert!(context.inner.group.close(popup));
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(issue(&context, popup, &source, &target, DESTINATION).is_err());
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        assert!(
+            !context.initial_navigation_grant_pending(popup),
+            "a closed page is never granted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_grant_does_not_make_the_new_page_findable_by_name() {
+        let context = Browser::new().new_context();
+        let (page, source) = document(&context, "https://source.test/path");
+        let (_handle, popup, target) = noopener_popup(&context, page, &source);
+        context
+            .native_root_target_name(popup, &target, Some("held".into()))
+            .unwrap();
+        context.mint_initial_navigation_grant(page, &source, popup, Some(DESTINATION));
+        let local = BTreeMap::from([(page, Vec::new()), (popup, Vec::new())]);
+        assert_eq!(
+            context
+                .named_familiar_document_navigation_target(page, &source, "held", &local)
+                .unwrap(),
+            None
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
     }
 }

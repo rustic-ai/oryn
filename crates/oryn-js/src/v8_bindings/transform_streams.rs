@@ -6,17 +6,20 @@ pub(super) fn construct<'s>(
     state: &Rc<V8BindingState>,
     args: &v8::FunctionCallbackArguments<'s>,
 ) -> Result<(), V8BindingError> {
-    let readable_hwm = high_water_mark(scope, args.get(2), 0.0)?;
-    let writable_hwm = high_water_mark(scope, args.get(1), 1.0)?;
+    // The strategies are converted in argument order, writable first.
+    let (writable_hwm, writable_sizing) = queue_sizing::strategy(scope, args.get(1), 1.0)?;
+    let (readable_hwm, readable_sizing) = queue_sizing::strategy(scope, args.get(2), 0.0)?;
     let transformer = args.get(0);
-    let (transform_id, _, writable_id) =
+    let (transform_id, readable_id, writable_id) =
         create(scope, state, transformer, writable_hwm, readable_hwm)?;
     bind_platform_object(scope, state, transform_id, args.this());
-    // Only the readable strategy's size() can re-enter this transform stream
-    // from inside an enqueue; the chunk count remains the queue total.
-    if let Some(size) = option_function(scope, args.get(2), "size") {
-        set_readable_size(state, writable_id, size.into())?;
-    }
+    queue_sizing::install(
+        state,
+        readable_id,
+        readable_sizing,
+        writable_id,
+        writable_sizing,
+    )?;
     let start = option_function(scope, transformer, "start").map(Into::into);
     writable_streams::start(scope, state, writable_id, start)?;
     Ok(())
@@ -57,6 +60,7 @@ pub(super) fn create<'s>(
             reader_id: None,
             transform_writable_id: Some(writable_id),
             high_water_mark: readable_hwm,
+            sizing: None,
             started: true,
             pulling: false,
             pull_again: false,
@@ -96,6 +100,7 @@ pub(super) fn create<'s>(
             abort_completion: None,
             writer_id: None,
             high_water_mark: writable_hwm,
+            sizing: None,
             locked: false,
             closed: false,
             kind: WritableKind::Transform {
@@ -122,135 +127,9 @@ pub(super) fn create<'s>(
             readable_id,
             readable_controller_id,
             writable_id,
-            readable_size: None,
         },
     );
     Ok((transform_id, readable_id, writable_id))
-}
-
-fn transform_controller(
-    state: &V8BindingState,
-    writable: u64,
-) -> Result<Option<u64>, V8BindingError> {
-    Ok(match &*platform_object(state, writable)? {
-        PlatformObjectRecord::WritableStream(WritableStreamRecord {
-            kind: WritableKind::Transform { controller_id, .. },
-            ..
-        }) => Some(*controller_id),
-        _ => None,
-    })
-}
-
-fn set_readable_size(
-    state: &V8BindingState,
-    writable: u64,
-    size: stream_graph::Owned<v8::Function>,
-) -> Result<(), V8BindingError> {
-    let controller = transform_controller(state, writable)?
-        .ok_or(V8BindingError::Allocation("TransformStream controller"))?;
-    match &mut *platform_object_mut(state, controller)? {
-        PlatformObjectRecord::TransformController { readable_size, .. } => {
-            *readable_size = Some(size);
-            Ok(())
-        }
-        _ => Err(V8BindingError::Allocation("TransformStream controller")),
-    }
-}
-
-/// What ReadableStreamDefaultControllerEnqueue does with a chunk after the
-/// readable strategy's size algorithm has run.
-pub(super) enum SizedEnqueue {
-    /// No author size algorithm applies to this enqueue.
-    Unsized,
-    /// size() returned; the chunk is appended to the queue whatever size()
-    /// did to the stream's read requests or close request in the meantime.
-    Queue,
-    /// size() closed or errored the stream; the chunk can never be read.
-    Discard,
-}
-
-/// Runs the readable strategy's size() for a chunk which is about to be
-/// queued (no read request is waiting). size() is author code and may
-/// re-enter the stream: enqueue, terminate, error, read, cancel, pipe. No
-/// record borrow is held across the call and the stream state is read again
-/// afterwards. The returned size is validated but not accumulated.
-pub(super) fn readable_size(
-    scope: &mut v8::PinScope,
-    state: &Rc<V8BindingState>,
-    readable: u64,
-    chunk: &stream_graph::Owned<v8::Value>,
-) -> Result<SizedEnqueue, V8BindingError> {
-    let writable = match &*platform_object(state, readable)? {
-        PlatformObjectRecord::ReadableStream(stream)
-            if !stream.closed && stream.error.is_none() && stream.waiting.is_empty() =>
-        {
-            stream.transform_writable_id
-        }
-        _ => None,
-    };
-    let Some(writable) = writable else {
-        return Ok(SizedEnqueue::Unsized);
-    };
-    let Some(controller) = transform_controller(state, writable)? else {
-        return Ok(SizedEnqueue::Unsized);
-    };
-    let size = match &*platform_object(state, controller)? {
-        PlatformObjectRecord::TransformController {
-            readable_size: Some(size),
-            ..
-        } => size.clone(),
-        _ => return Ok(SizedEnqueue::Unsized),
-    };
-    if chunk.is_serialized() {
-        return Ok(SizedEnqueue::Unsized);
-    }
-    let size = stream_graph::local(scope, size);
-    let value = stream_graph::local(scope, chunk);
-    let receiver = v8::undefined(scope).into();
-    {
-        v8::tc_scope!(let scope, scope);
-        let number = size
-            .call(scope, receiver, &[value])
-            .and_then(|result| result.number_value(scope));
-        let reason = match number {
-            Some(number) if number >= 0.0 && number.is_finite() => None,
-            Some(_) => {
-                let message = v8::String::new(
-                    scope,
-                    "Queuing strategy size must be a finite, non-negative number",
-                )
-                .ok_or(V8BindingError::Allocation("queue error"))?;
-                Some(v8::Exception::range_error(scope, message))
-            }
-            None => {
-                if scope.has_terminated() || !scope.has_caught() {
-                    scope.rethrow();
-                    return Err(V8BindingError::JavaScriptException);
-                }
-                let exception = scope.exception();
-                scope.reset();
-                exception
-            }
-        };
-        if let Some(reason) = reason {
-            // The enqueue fails: both sides are errored with the reason and
-            // the caller of enqueue() observes the same exception.
-            readable_streams::error(scope, state, readable, reason)?;
-            writable_streams::error(scope, state, writable, reason)?;
-            scope.throw_exception(reason);
-            scope.rethrow();
-            return Err(V8BindingError::JavaScriptException);
-        }
-    }
-    let record = platform_object(state, readable)?;
-    let PlatformObjectRecord::ReadableStream(stream) = &*record else {
-        return Err(V8BindingError::Allocation("ReadableStream record"));
-    };
-    if stream.error.is_some() || (stream.closed && stream.queue.is_empty()) {
-        Ok(SizedEnqueue::Discard)
-    } else {
-        Ok(SizedEnqueue::Queue)
-    }
 }
 
 pub(super) fn high_water_mark<'s>(
@@ -313,7 +192,7 @@ pub(super) fn backpressured(state: &V8BindingState, readable: u64) -> Result<boo
         return Err(V8BindingError::Allocation("ReadableStream record"));
     };
     // pipeTo holds an ordinary reader, so its pending read is in waiting too.
-    Ok(stream.waiting.is_empty() && stream.queue.len() as f64 >= stream.high_water_mark)
+    Ok(stream.waiting.is_empty() && queue_sizing::readable_total(stream) >= stream.high_water_mark)
 }
 
 pub(super) fn desired_size<'s>(
@@ -335,7 +214,7 @@ pub(super) fn desired_size<'s>(
     let size = if stream.closed && stream.queue.is_empty() {
         0.0
     } else {
-        stream.high_water_mark - stream.queue.len() as f64
+        stream.high_water_mark - queue_sizing::readable_total(stream)
     };
     Ok(v8::Number::new(scope, size).into())
 }

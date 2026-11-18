@@ -379,6 +379,45 @@ pub(super) fn retire(state: &V8BindingState) {
         }
     }
 }
+/// Most rounds of `poll` (one task per worker client each) taken by one host
+/// poll, and the time after which no further round starts.
+const POLL_BURST_TASKS: usize = 16;
+const POLL_BURST_TIME: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// `poll` delivers one task per worker client. A worker that posted a run of
+/// messages would otherwise deliver one of them per host turn, however long
+/// the host idles between turns. Keep taking rounds while each delivers a
+/// task, inside a count and time bound; every task still ends with its own
+/// microtask checkpoint in `poll`.
+pub(super) fn poll_burst(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<usize, V8BindingError> {
+    poll_burst_within(scope, state, POLL_BURST_TASKS, POLL_BURST_TIME)
+}
+
+fn poll_burst_within(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    rounds: usize,
+    time: std::time::Duration,
+) -> Result<usize, V8BindingError> {
+    let started = std::time::Instant::now();
+    let mut count = 0;
+    for _ in 0..rounds {
+        let delivered = poll(scope, state)?;
+        count += delivered;
+        if delivered == 0
+            || started.elapsed() >= time
+            || state.execution_tasks_stopped()
+            || scope.is_execution_terminating()
+        {
+            break;
+        }
+    }
+    Ok(count)
+}
+
 pub(super) fn poll(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
@@ -934,6 +973,73 @@ mod delivery_tests {
         assert!(eval(scope, "seen.join(',')==='first,second'").is_true());
         assert_eq!(transport.polls.load(Ordering::SeqCst), 1);
     }
+    #[test]
+    fn worker_poll_burst_delivers_queued_messages_within_its_bounds() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        install_fixture_source(&state);
+        let transport = transport();
+        state.set_message_transport(Arc::new(Messages));
+        state.set_worker_transport(
+            transport.clone(),
+            None,
+            Some("https://example.test/".into()),
+        );
+        eval(
+            scope,
+            "globalThis.worker=new Worker('https://example.test/worker.js');globalThis.seen=[];worker.addEventListener('message',e=>{seen.push(e.data.n)})",
+        );
+        fn queue(scope: &mut v8::PinScope, transport: &Transport, numbers: std::ops::Range<u32>) {
+            for n in numbers {
+                let data = eval(scope, &format!("({{n:{n}}})"));
+                let wire = structured_clone::serialize_wire(scope, data, &[]).unwrap();
+                transport
+                    .events
+                    .lock()
+                    .unwrap()
+                    .push_back(AgentEvent::Message {
+                        client: None,
+                        value: wire,
+                    });
+            }
+        }
+        // Three queued messages: three rounds deliver, a fourth finds none.
+        queue(scope, &transport, 0..3);
+        assert_eq!(
+            poll_burst_within(scope, &state, 16, std::time::Duration::MAX).unwrap(),
+            3
+        );
+        assert_eq!(transport.polls.load(Ordering::SeqCst), 4);
+        assert!(eval(scope, "seen.join(',')==='0,1,2'").is_true());
+        // The round bound ends a burst with messages still queued.
+        queue(scope, &transport, 3..6);
+        assert_eq!(
+            poll_burst_within(scope, &state, 2, std::time::Duration::MAX).unwrap(),
+            2
+        );
+        assert_eq!(transport.polls.load(Ordering::SeqCst), 6);
+        // The time bound is checked after each round: an elapsed budget
+        // still delivers one task per call, as a single `poll` does.
+        assert_eq!(
+            poll_burst_within(scope, &state, 16, std::time::Duration::ZERO).unwrap(),
+            1
+        );
+        assert_eq!(transport.polls.load(Ordering::SeqCst), 7);
+        assert!(eval(scope, "seen.join(',')==='0,1,2,3,4,5'").is_true());
+        assert_eq!(
+            poll_burst_within(scope, &state, 16, std::time::Duration::MAX).unwrap(),
+            0
+        );
+        assert_eq!(transport.polls.load(Ordering::SeqCst), 8);
+    }
+
     #[test]
     fn terminating_worker_discards_suspended_client_dispatch() {
         super::super::tests::initialize_v8();

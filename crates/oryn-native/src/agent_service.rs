@@ -554,7 +554,8 @@ pub(crate) fn window_request_scoped(
         .map(AgentServiceResponse::Service),
         request @ (AgentServiceRequest::BlobRegister { .. }
         | AgentServiceRequest::BlobResolve { .. }
-        | AgentServiceRequest::BlobRevoke { .. }) => blob_request(
+        | AgentServiceRequest::BlobRevoke { .. }
+        | AgentServiceRequest::BlobCapture { .. }) => blob_request(
             context,
             AgentOwner::Window {
                 page,
@@ -707,7 +708,8 @@ fn blob_request(
     let creator = match &request {
         AgentServiceRequest::BlobRegister { creator, .. }
         | AgentServiceRequest::BlobResolve { creator, .. }
-        | AgentServiceRequest::BlobRevoke { creator, .. } => creator,
+        | AgentServiceRequest::BlobRevoke { creator, .. }
+        | AgentServiceRequest::BlobCapture { creator, .. } => creator,
         _ => return Err(error("invalid blob operation")),
     };
     let owner = match (&source, creator) {
@@ -748,6 +750,13 @@ fn blob_request(
             }),
         AgentServiceRequest::BlobRevoke { url, .. } => {
             context.revoke_native_blob(&owner, &url)?;
+            Ok(AgentServiceResponse::Done)
+        }
+        AgentServiceRequest::BlobCapture { url, script, .. } => {
+            // Best effort by design: a refused capture (unresolvable for this
+            // document, count or byte bound) leaves the later load on the
+            // live lookup, and the answer tells the worker nothing.
+            let _ = context.capture_native_blob_load(&owner, &url, script);
             Ok(AgentServiceResponse::Done)
         }
         _ => Err(error("invalid blob request")),

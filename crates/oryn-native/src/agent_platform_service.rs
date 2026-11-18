@@ -21,6 +21,10 @@ pub trait AgentOperationExecutor: Send + Sync + 'static {
     fn retains_keepalive(&self) -> bool {
         false
     }
+    /// The agent this executor is bound to, for diagnostic records only.
+    fn diagnostic_agent(&self) -> Option<u64> {
+        None
+    }
     fn execute(
         &self,
         id: HostOperationId,
@@ -204,6 +208,8 @@ impl AgentPlatformService {
                 // Canceled work still takes/releases its turn, so no successor
                 // can overtake an earlier request or strand a retired queue.
                 let _turn = IdbTurn::enter(&shared, id, indexed_db);
+                let label = crate::agent_timing::platform_request_label(&request);
+                let started = Instant::now();
                 let mut result = if cancel.load(Ordering::Acquire) {
                     Err("AbortError: agent operation cancelled".into())
                 } else {
@@ -212,6 +218,14 @@ impl AgentPlatformService {
                     }))
                     .unwrap_or_else(|_| Err("agent operation panicked".into()))
                 };
+                crate::agent_timing::parent_operation_finished(
+                    driver.diagnostic_agent(),
+                    id.0,
+                    label,
+                    started.elapsed(),
+                    cancel.load(Ordering::Acquire),
+                    result.as_ref().err().map(String::as_str),
+                );
                 if cancel.load(Ordering::Acquire) {
                     if let Ok(value) = result {
                         driver.dispose_canceled(value);

@@ -33,7 +33,22 @@ impl WorkerTransport for AgentRoute {
         {
             return Err(WorkerError::new("AbortError", "agent route retired"));
         }
-        self.inner.request(request)
+        if !crate::agent_timing::enabled() {
+            return self.inner.request(request);
+        }
+        let (label, detail, polling) = crate::agent_timing::service_request_label(&request);
+        let started = crate::agent_timing::request_sent(label, detail);
+        let result = self.inner.request(request);
+        if let Some(started) = started {
+            crate::agent_timing::request_returned(
+                started,
+                label,
+                detail,
+                polling,
+                result.as_ref().err(),
+            );
+        }
+        result
     }
 }
 impl oryn_js::message_wire::MessageTransport for AgentMessages {
@@ -141,6 +156,8 @@ impl NativeAgentRuntime {
         transport: Arc<dyn WorkerTransport>,
     ) -> Result<Self, WorkerError> {
         let closing = Arc::new(AtomicBool::new(false));
+        crate::agent_timing::bind_thread(bootstrap.id.0, bootstrap.kind);
+        crate::agent_timing::lifecycle("runtime_create", serde_json::json!({}));
         let transport: Arc<dyn WorkerTransport> = Arc::new(AgentRoute {
             inner: transport,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -803,6 +820,9 @@ impl AgentRuntime for NativeAgentRuntime {
                 endpoint.emit(event).map_err(|error| error.to_string())
             }));
         }
+        crate::agent_timing::bind_thread(self.bootstrap.id.0, self.bootstrap.kind);
+        let run_started = Instant::now();
+        let mut pump = crate::agent_timing::Pump::new();
         let result = (|| {
             let Some(elapsed) = endpoint.suspension_checkpoint_with_elapsed()? else {
                 return Ok(());
@@ -810,7 +830,15 @@ impl AgentRuntime for NativeAgentRuntime {
             self.host
                 .exclude_suspended_timer_time(elapsed)
                 .map_err(agent_error)?;
-            if let Err(error) = self.start() {
+            crate::agent_timing::lifecycle("run_start", serde_json::json!({}));
+            let started = self.start();
+            crate::agent_timing::lifecycle(
+                "script_started",
+                serde_json::json!({"ok":started.is_ok(),
+                    "startup_pending":self.startup.is_some(),
+                    "elapsed_ms":run_started.elapsed().as_millis() as u64}),
+            );
+            if let Err(error) = started {
                 if self.bootstrap.kind != AgentKind::AudioWorklet {
                     return Err(error);
                 }
@@ -977,14 +1005,25 @@ impl AgentRuntime for NativeAgentRuntime {
                             endpoint.emit(AgentEvent::Ready)?;
                         }
                         ready = true;
+                        crate::agent_timing::lifecycle(
+                            "ready",
+                            serde_json::json!({
+                                "elapsed_ms":run_started.elapsed().as_millis() as u64}),
+                        );
                     }
                 }
+                // Whether this iteration ran any task; diagnostic only.
+                let mut progress = 0usize;
                 if ready {
                     if let Some(command) = endpoint.receive(Duration::from_millis(1))? {
                         if matches!(command, AgentCommand::Stop) {
                             break;
                         }
-                        self.dispatch(command)?;
+                        progress += 1;
+                        let trace = crate::agent_timing::command_begin(&command);
+                        let dispatched = self.dispatch(command);
+                        crate::agent_timing::command_end(trace, dispatched.as_ref().err());
+                        dispatched?;
                         if self.worklet_load.is_some() {
                             ready = false;
                         }
@@ -995,13 +1034,14 @@ impl AgentRuntime for NativeAgentRuntime {
                 if self.tasks_stopped(&endpoint) {
                     break;
                 }
-                self.host
+                progress += self
+                    .host
                     .drain_scheduled_timers(false)
                     .map_err(agent_error)?;
                 if self.tasks_stopped(&endpoint) {
                     break;
                 }
-                self.host.drain_async_fetches(false).map_err(agent_error)?;
+                progress += self.host.drain_async_fetches(false).map_err(agent_error)?;
                 if self.tasks_stopped(&endpoint) {
                     break;
                 }
@@ -1016,6 +1056,7 @@ impl AgentRuntime for NativeAgentRuntime {
                         .get_slot::<V8BindingState>()
                         .ok_or_else(|| agent_error("retired worker"))?;
                     let delivered = state.poll_external_ports(scope).map_err(agent_error)?;
+                    progress += delivered;
                     if delivered > 0 {
                         // Native event callbacks can settle promises without any
                         // subsequent fetch or timer task. Finish this task even
@@ -1029,6 +1070,7 @@ impl AgentRuntime for NativeAgentRuntime {
                             oryn_js::v8_bindings::service_worker_events::poll(scope, &state)
                                 .map_err(agent_error)?
                         {
+                            progress += 1;
                             endpoint.emit(event)?;
                         }
                     }
@@ -1039,6 +1081,22 @@ impl AgentRuntime for NativeAgentRuntime {
                         ));
                     }
                 }
+                pump.observe(progress != 0, || {
+                    let state = self.host.binding_states.get(&self.host.active_realm);
+                    serde_json::json!({
+                        "ready":ready,
+                        "startup_pending":self.startup.is_some(),
+                        "evaluation_pending":self.evaluation.is_some(),
+                        "pending_platform_work":
+                            state.map(|state| state.has_pending_platform_work()),
+                        "ready_platform_work":
+                            state.map(|state| state.has_ready_platform_work()),
+                        "pending_background_clients":
+                            state.map(|state| state.has_pending_background_clients()),
+                        "queued_platform_tasks":
+                            state.map(|state| state.queued_platform_task_count()),
+                    })
+                });
             }
             Ok(())
         })();

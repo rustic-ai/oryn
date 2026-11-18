@@ -52,6 +52,8 @@ pub(super) mod prerender_blank_activation;
 pub(super) mod prerender_policy;
 #[path = "window_target_names.rs"]
 mod window_target_names;
+#[path = "blob_capture.rs"]
+pub(crate) mod blob_capture;
 use crate::agent_registry::{AgentOwner, AgentRegistry};
 use oryn_js::{
     message_wire::MessageHub,
@@ -1448,6 +1450,7 @@ pub(super) struct WorkerPolicyRegistry {
     #[cfg(unix)]
     service: Option<std::sync::Arc<crate::service_registry::ServiceRegistry>>,
     pub(super) blobs: BTreeMap<String, NativeBlobResource>,
+    blob_captures: blob_capture::Captures,
     activations: BTreeMap<AgentOwner, (Instant, String, String)>,
     pub(super) activation_parents: BTreeMap<AgentOwner, AgentOwner>,
     frame_openers: BTreeMap<(PageId, String), (PageId, oryn_js::message_wire::WindowTarget)>,
@@ -3141,6 +3144,7 @@ impl BrowserContext {
         policies.blobs.retain(
             |_, blob| !matches!(&blob.owner,AgentOwner::Window{page:owner,..} if *owner==page),
         );
+        policies.blob_captures.release_page(page);
         policies.local_documents.retain(
             |_, grant| !matches!(&grant.owner,AgentOwner::Window{page:owner,..}if *owner==page),
         );
@@ -4070,12 +4074,13 @@ impl BrowserContext {
             .ok_or_else(|| WorkerError::new("InvalidStateError", "resource owner document retired"))
     }
     pub(crate) fn clear_owner_blob_urls(&self, owner: &AgentOwner) {
-        self.inner
+        let mut policies = self
+            .inner
             .worker_policies
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .blobs
-            .retain(|_, blob| &blob.owner != owner);
+            .unwrap_or_else(|error| error.into_inner());
+        policies.blobs.retain(|_, blob| &blob.owner != owner);
+        policies.blob_captures.release_owner(owner);
     }
     pub(crate) fn register_native_blob(
         &self,
@@ -4097,10 +4102,14 @@ impl BrowserContext {
             .worker_policies
             .lock()
             .map_err(|_| worker_lock_error("blob resources"))?;
+        // Entries captured for a started load are clones held outside this
+        // map; they are charged to the same byte total.
+        policies.blob_captures.prune(Instant::now());
         let retained = policies
             .blobs
             .values()
-            .fold(0usize, |total, blob| total.saturating_add(blob.bytes.len()));
+            .fold(0usize, |total, blob| total.saturating_add(blob.bytes.len()))
+            .saturating_add(policies.blob_captures.bytes());
         // Bound both metadata and payload; tiny independent URLs should not
         // exhaust the registry long before the byte budget is reached.
         if policies.blobs.len() >= 64 * 1024
@@ -4188,6 +4197,307 @@ impl BrowserContext {
             policies.blobs.remove(url);
         }
         Ok(())
+    }
+}
+
+/// Blob URL entries captured at initiation; see `blob_capture`.
+impl BrowserContext {
+    /// HTML "get noopener": is the entry's origin same site with the
+    /// opener's top-level origin `top`?
+    pub(crate) fn blob_same_site(&self, blob: &NativeBlobResource, top: &SecurityOrigin) -> bool {
+        if blob.origin.authority == top.security_token_key() {
+            true
+        } else if top.is_opaque() || blob.origin.serialized == "null" {
+            false
+        } else {
+            url::Url::parse(&blob.origin.serialized)
+                .ok()
+                .and_then(|url| crate::cookies::SchemefulSite::from_url(&url))
+                .zip(
+                    url::Url::parse(&top.serialize())
+                        .ok()
+                        .and_then(|url| crate::cookies::SchemefulSite::from_url(&url)),
+                )
+                .is_some_and(|(blob, top)| blob == top)
+        }
+    }
+    /// The forced-noopener rule for opening `url` from the document `opener`
+    /// of `page`. A blob URL is recognised from the parsed URL, and its entry
+    /// is the one `resolve_native_blob` gives the opener (partition, origin
+    /// authority, creator retention, fragment excluded). An entry the opener
+    /// cannot resolve never leaves the relationship unchanged: it forces
+    /// noopener.
+    pub(crate) fn blob_open_forces_noopener(
+        &self,
+        page: PageId,
+        opener: Option<&AgentOwner>,
+        top: &SecurityOrigin,
+        url: &str,
+    ) -> bool {
+        let Ok(parsed) = self.resolve_page_url(page, url) else {
+            // Not a destination; the page URL check refuses it.
+            return false;
+        };
+        if parsed.scheme() != "blob" {
+            return false;
+        }
+        match opener.map(|opener| self.resolve_native_blob(opener, parsed.as_str())) {
+            Some(Ok(blob)) => !self.blob_same_site(&blob, top),
+            _ => true,
+        }
+    }
+    /// Page-open admission of a blob destination: only an entry the opening
+    /// document can read now (the rule `fetch(blobURL)` from it passes). The
+    /// returned resource is the one later given to the new page.
+    pub(crate) fn resolve_blob_page_open(
+        &self,
+        opener: PageId,
+        creator: &oryn_js::worker_wire::Creator,
+        url: &str,
+    ) -> Option<blob_capture::BlobPageOpen> {
+        let oryn_js::worker_wire::Creator::Window {
+            target,
+            document_generation,
+            stream_epoch,
+        } = creator
+        else {
+            return None;
+        };
+        let parsed = self.resolve_page_url(opener, url).ok()?;
+        if parsed.scheme() != "blob" {
+            return None;
+        }
+        let (initiator, _, _) = self
+            .window_worker_creator(opener, target, *document_generation, *stream_epoch)
+            .ok()?;
+        let resource = self.resolve_native_blob(&initiator, parsed.as_str()).ok()?;
+        Some(blob_capture::BlobPageOpen {
+            initiator,
+            url: parsed.into(),
+            resource,
+        })
+    }
+    /// Does the admitted entry force noopener for an open from `page`?
+    pub(crate) fn blob_page_open_forces_noopener(
+        &self,
+        page: PageId,
+        open: &blob_capture::BlobPageOpen,
+    ) -> Result<bool, RuntimeError> {
+        Ok(!self.blob_same_site(&open.resource, &self.security_origin(page)?))
+    }
+    fn retain_blob_capture(
+        &self,
+        initiator: AgentOwner,
+        url: &str,
+        consumer: blob_capture::Consumer,
+        resource: NativeBlobResource,
+    ) -> Result<(), WorkerError> {
+        let now = Instant::now();
+        // The navigation timeout, never longer than its 30 s default.
+        let deadline = now
+            .checked_add(
+                self.inner
+                    .config
+                    .navigation_timeout
+                    .min(std::time::Duration::from_secs(30)),
+            )
+            .ok_or_else(|| WorkerError::new("QuotaExceededError", "blob capture deadline"))?;
+        let mut policies = self
+            .inner
+            .worker_policies
+            .lock()
+            .map_err(|_| worker_lock_error("blob resources"))?;
+        let store = policies
+            .blobs
+            .values()
+            .fold(0usize, |total, blob| total.saturating_add(blob.bytes.len()));
+        policies
+            .blob_captures
+            .insert(
+                blob_capture::Capture::new(initiator, url, consumer, resource, deadline),
+                store,
+                now,
+            )
+            .map_err(|message| WorkerError::new("QuotaExceededError", message))
+    }
+    /// A script element (`script`) or an iframe/frame element of the document
+    /// `initiator` starts loading `url`. The initiator is checked by the
+    /// unchanged `resolve_native_blob` rule; these loads are not exempt from
+    /// the partition check.
+    pub(crate) fn capture_native_blob_load(
+        &self,
+        initiator: &AgentOwner,
+        url: &str,
+        script: bool,
+    ) -> Result<(), WorkerError> {
+        let resource = self.resolve_native_blob(initiator, url)?;
+        self.retain_blob_capture(
+            initiator.clone(),
+            url,
+            if script {
+                blob_capture::Consumer::Script
+            } else {
+                blob_capture::Consumer::FrameElement
+            },
+            resource,
+        )
+    }
+    /// The document `initiator` starts a script navigation of the navigable
+    /// whose current document is `target`. A blob destination is captured for
+    /// that navigable; any other destination ends an earlier capture for it.
+    pub(crate) fn capture_blob_script_navigation(
+        &self,
+        initiator: &AgentOwner,
+        target: AgentOwner,
+        url: &url::Url,
+    ) {
+        if url.scheme() == "blob"
+            && let Ok(resource) = self.resolve_native_blob(initiator, url.as_str())
+        {
+            let _ = self.retain_blob_capture(
+                initiator.clone(),
+                url.as_str(),
+                blob_capture::Consumer::Target(target),
+                resource,
+            );
+            return;
+        }
+        let AgentOwner::Window { page, target, .. } = &target else {
+            return;
+        };
+        if let Ok(mut policies) = self.inner.worker_policies.lock() {
+            policies.blob_captures.release_navigable(
+                *page,
+                match target {
+                    oryn_js::message_wire::WindowTarget::Root => None,
+                    oryn_js::message_wire::WindowTarget::Frame(token) => Some(token.as_str()),
+                },
+            );
+        }
+    }
+    /// Keep the entry admitted by `resolve_blob_page_open` for the first
+    /// navigation of the page `destination` created by the same open request.
+    /// `queued`: the parent queued that navigation and the capture lives only
+    /// while it is the page's latest unfinished one. Otherwise the opener's
+    /// worker starts it in the new related root, and the capture lives until
+    /// a root document is published for the page.
+    #[cfg(unix)]
+    pub(crate) fn attach_blob_open_capture(
+        &self,
+        open: blob_capture::BlobPageOpen,
+        destination: PageId,
+        queued: bool,
+    ) {
+        let consumer = if queued {
+            let Some(custody) = self.inner.group.pages.lock().ok().and_then(|pages| {
+                pages
+                    .get(&destination)
+                    .filter(|record| record.is_live())
+                    .map(|record| record.queued_navigations.clone())
+            }) else {
+                return;
+            };
+            let Some(id) = custody.latest(&None) else {
+                return;
+            };
+            blob_capture::Consumer::Queued {
+                page: destination,
+                pending: std::sync::Arc::new(move || custody.latest(&None) == Some(id)),
+            }
+        } else {
+            let Ok(policies) = self.inner.worker_policies.lock() else {
+                return;
+            };
+            let epoch = policies
+                .root_lifetimes
+                .get(&destination)
+                .map_or(0, |life| life.epoch);
+            drop(policies);
+            blob_capture::Consumer::Initial {
+                page: destination,
+                epoch,
+            }
+        };
+        let _ = self.retain_blob_capture(open.initiator, &open.url, consumer, open.resource);
+    }
+    fn take_blob_capture(
+        &self,
+        claim: blob_capture::Claim<'_>,
+        page: PageId,
+        url: &str,
+    ) -> Option<NativeBlobResource> {
+        let (initiator, resource) = {
+            let mut policies = self.inner.worker_policies.lock().ok()?;
+            let root_epoch = policies
+                .root_lifetimes
+                .get(&page)
+                .map_or(0, |life| life.epoch);
+            let claim = match claim {
+                blob_capture::Claim::Navigation { target, .. } => {
+                    blob_capture::Claim::Navigation { target, root_epoch }
+                }
+                other => other,
+            };
+            let taken = policies.blob_captures.take(claim, url, Instant::now())?;
+            drop(policies);
+            taken
+        };
+        // The capture is already consumed. It is honoured only while the
+        // document that started the load is still the active one and the
+        // entry's creator is retained, as for a live lookup.
+        self.native_worker_authority(&initiator).ok()?;
+        self.retained_worker_authority(&resource.owner).ok()?;
+        Some(resource)
+    }
+    /// A navigation whose target document is `target` asks for the blob.
+    pub(crate) fn take_blob_navigation_capture(
+        &self,
+        target: &AgentOwner,
+        url: &str,
+    ) -> Option<NativeBlobResource> {
+        let AgentOwner::Window { page, .. } = target else {
+            return None;
+        };
+        self.take_blob_capture(
+            blob_capture::Claim::Navigation {
+                target,
+                root_epoch: 0,
+            },
+            *page,
+            url,
+        )
+    }
+    /// A frame load requested by the embedding document `embedder`: a script
+    /// navigation of the frame document `target`, or the frame element's own
+    /// load. A subframe is not exempt from the partition check, so a
+    /// navigation capture started by another document is honoured only for an
+    /// entry of the embedder's partition.
+    pub(crate) fn take_blob_frame_capture(
+        &self,
+        embedder: &AgentOwner,
+        target: Option<&AgentOwner>,
+        url: &str,
+    ) -> Option<NativeBlobResource> {
+        let AgentOwner::Window { page, .. } = embedder else {
+            return None;
+        };
+        let Some(target) = target else {
+            return self.take_blob_capture(blob_capture::Claim::FrameElement(embedder), *page, url);
+        };
+        let resource = self.take_blob_navigation_capture(target, url)?;
+        let (partition, _, _) = self.native_worker_authority(embedder).ok()?;
+        (resource.partition == partition).then_some(resource)
+    }
+    /// A classic or module script load requested by the document `owner`.
+    pub(crate) fn take_blob_script_capture(
+        &self,
+        owner: &AgentOwner,
+        url: &str,
+    ) -> Option<NativeBlobResource> {
+        let AgentOwner::Window { page, .. } = owner else {
+            return None;
+        };
+        self.take_blob_capture(blob_capture::Claim::Script(owner), *page, url)
     }
 }
 
@@ -4315,6 +4625,374 @@ mod blob_authority_tests {
         assert!(context.resolve_native_blob(&owner, &url).is_ok());
         context.revoke_native_blob(&owner, &url).unwrap();
         assert!(context.resolve_native_blob(&owner, &fragment).is_err());
+    }
+
+    fn captures(context: &BrowserContext) -> usize {
+        context
+            .inner
+            .worker_policies
+            .lock()
+            .unwrap()
+            .blob_captures
+            .len()
+    }
+    fn retire_root(context: &BrowserContext, page: &PageHandle) {
+        context
+            .handle_message_wire(
+                page.page_id(),
+                MessageRequest::RetireRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    // url-in-tags-revoke: classic and module <script src>, and <iframe src>.
+    #[test]
+    fn element_load_started_before_revocation_keeps_its_blob_entry_once() {
+        let context = Browser::new().new_context();
+        let (handle, owner) = page(&context, "https://a.test/owner");
+        let (_second, peer) = page(&context, "https://a.test/second");
+        let (_other, foreign) = page(&context, "https://b.test/foreign");
+        let register = |bytes: &[u8]| {
+            context
+                .register_native_blob(owner.clone(), bytes.to_vec(), "text/javascript".into())
+                .unwrap()
+        };
+        // Revoked before the load starts: nothing is captured, the load fails.
+        let early = register(b"early");
+        context.revoke_native_blob(&owner, &early).unwrap();
+        assert!(
+            context
+                .capture_native_blob_load(&owner, &early, true)
+                .is_err()
+        );
+        assert!(context.take_blob_script_capture(&owner, &early).is_none());
+        assert!(context.resolve_native_blob(&owner, &early).is_err());
+        for script in [true, false] {
+            let url = register(b"started");
+            // A document of another origin cannot capture the entry.
+            assert!(
+                context
+                    .capture_native_blob_load(&foreign, &url, script)
+                    .is_err()
+            );
+            context
+                .capture_native_blob_load(&owner, &format!("{url}#part"), script)
+                .unwrap();
+            context.revoke_native_blob(&owner, &url).unwrap();
+            assert!(context.resolve_native_blob(&owner, &url).is_err());
+            let take = |owner: &AgentOwner, script: bool| {
+                if script {
+                    context.take_blob_script_capture(owner, &url)
+                } else {
+                    context.take_blob_frame_capture(owner, None, &url)
+                }
+            };
+            // Not another page of the same origin, not the other kind of
+            // load, not a navigation of the document.
+            assert!(take(&peer, script).is_none());
+            assert!(take(&owner, !script).is_none());
+            assert!(context.take_blob_navigation_capture(&owner, &url).is_none());
+            assert_eq!(take(&owner, script).unwrap().bytes, b"started");
+            assert!(take(&owner, script).is_none(), "single use");
+            assert_eq!(captures(&context), 0);
+        }
+        // Retirement of the initiating document releases its captures.
+        let url = register(b"retired");
+        context
+            .capture_native_blob_load(&owner, &url, true)
+            .unwrap();
+        assert_eq!(captures(&context), 1);
+        retire_root(&context, &handle);
+        assert_eq!(captures(&context), 0);
+        assert!(context.take_blob_script_capture(&owner, &url).is_none());
+    }
+
+    // url-in-tags-revoke: `location =` on a frame and on an opener-nulled
+    // window. Both start with a script navigation authority.
+    #[test]
+    fn script_navigation_started_before_revocation_keeps_its_blob_entry_once() {
+        let context = Browser::new().new_context();
+        let (_handle, opener) = page(&context, "https://a.test/opener");
+        let (target_page, target) = page(&context, "https://a.test/target");
+        let (_other, foreign) = page(&context, "https://b.test/foreign");
+        let register = || {
+            context
+                .register_native_blob(opener.clone(), b"<p>doc".to_vec(), "text/html".into())
+                .unwrap()
+        };
+        let start = |initiator: &AgentOwner, url: &str| {
+            context.capture_blob_script_navigation(
+                initiator,
+                target.clone(),
+                &url::Url::parse(url).unwrap(),
+            )
+        };
+        let url = register();
+        start(&opener, &url);
+        context.revoke_native_blob(&opener, &url).unwrap();
+        // Only a navigation of the target document may use it.
+        assert!(
+            context
+                .take_blob_navigation_capture(&opener, &url)
+                .is_none()
+        );
+        assert!(context.take_blob_script_capture(&target, &url).is_none());
+        assert!(
+            context
+                .take_blob_frame_capture(&target, None, &url)
+                .is_none()
+        );
+        assert_eq!(
+            context
+                .take_blob_navigation_capture(&target, &format!("{url}#top"))
+                .unwrap()
+                .bytes,
+            b"<p>doc"
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&target, &url)
+                .is_none(),
+            "single use"
+        );
+        // Revoked before the navigation starts.
+        start(&opener, &url);
+        assert_eq!(captures(&context), 0);
+        // A document that cannot read the entry cannot capture it.
+        let url = register();
+        start(&foreign, &url);
+        assert_eq!(captures(&context), 0);
+        // Another navigation of the same navigable ends the capture.
+        start(&opener, &url);
+        assert_eq!(captures(&context), 1);
+        start(&opener, "https://a.test/next");
+        assert_eq!(captures(&context), 0);
+        assert!(
+            context
+                .take_blob_navigation_capture(&target, &url)
+                .is_none()
+        );
+        // Retirement of the target document ends the capture.
+        start(&opener, &url);
+        assert_eq!(captures(&context), 1);
+        retire_root(&context, &target_page);
+        assert_eq!(captures(&context), 0);
+    }
+
+    // url-in-tags-revoke: window.open(url) and <a target=_blank>.click().
+    #[cfg(unix)]
+    #[test]
+    fn blob_page_open_is_admitted_for_the_opener_and_captured_for_the_new_page() {
+        use oryn_js::worker_wire::Creator;
+        let context = Browser::new().new_context();
+        let (opener_page, opener) = page(&context, "https://a.test/opener");
+        let (foreign_page, _foreign) = page(&context, "https://b.test/foreign");
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let root = |page: &PageHandle| AgentOwner::Window {
+            page: page.page_id(),
+            target: WindowTarget::Root,
+            generation: 1,
+            epoch: 0,
+        };
+        let register = || {
+            context
+                .register_native_blob(opener.clone(), b"<p>popup".to_vec(), "text/html".into())
+                .unwrap()
+        };
+        let admit = |url: &str| {
+            context
+                .resolve_blob_page_open(opener_page.page_id(), &creator, url)
+                .unwrap()
+        };
+        let url = register();
+        // Only a blob URL the opening document can read is admitted.
+        assert!(
+            context
+                .resolve_blob_page_open(foreign_page.page_id(), &creator, &url)
+                .is_none()
+        );
+        for refused in [
+            "data:text/html,x",
+            "https://a.test/",
+            "blob:https://a.test/unknown",
+        ] {
+            assert!(
+                context
+                    .resolve_blob_page_open(opener_page.page_id(), &creator, refused)
+                    .is_none()
+            );
+        }
+        let open = admit(&format!("{url}#fragment"));
+        assert!(
+            !context
+                .blob_page_open_forces_noopener(opener_page.page_id(), &open)
+                .unwrap()
+        );
+        assert!(
+            context
+                .blob_page_open_forces_noopener(foreign_page.page_id(), &open)
+                .unwrap(),
+            "an entry of another site than the top-level origin forces noopener"
+        );
+        // The opener's worker starts the navigation in the new related root.
+        let popup = context.new_page();
+        context.attach_blob_open_capture(open, popup.page_id(), false);
+        context.revoke_native_blob(&opener, &url).unwrap();
+        assert!(
+            context
+                .resolve_blob_page_open(opener_page.page_id(), &creator, &url)
+                .is_none(),
+            "an open after revocation is refused"
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&opener_page), &url)
+                .is_none()
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&foreign_page), &url)
+                .is_none()
+        );
+        assert_eq!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .unwrap()
+                .bytes,
+            b"<p>popup"
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_none(),
+            "single use"
+        );
+        // A root document published for the new page ends the capture.
+        let url = register();
+        let popup = context.new_page();
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), false);
+        context
+            .install_document_security(popup.page_id(), "https://a.test/other".into(), &[])
+            .unwrap();
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_none()
+        );
+        assert_eq!(captures(&context), 0);
+
+        // The parent queued the navigation: the capture follows it.
+        let custody = |page: &PageHandle| {
+            context
+                .inner
+                .group
+                .pages
+                .lock()
+                .unwrap()
+                .get(&page.page_id())
+                .unwrap()
+                .queued_navigations
+                .clone()
+        };
+        let popup = context.new_page();
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), true);
+        assert_eq!(captures(&context), 0, "no queued navigation, no capture");
+        let ticket = custody(&popup).admit_target(None).unwrap();
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), true);
+        context.revoke_native_blob(&opener, &url).unwrap();
+        assert_eq!(captures(&context), 1);
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&opener_page), &url)
+                .is_none()
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_some()
+        );
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_none(),
+            "single use"
+        );
+        // Superseded by another queued navigation of the page.
+        let url = register();
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), true);
+        let later = custody(&popup).admit_target(None).unwrap();
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_none()
+        );
+        assert_eq!(captures(&context), 0);
+        // Finished (committed or failed).
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), true);
+        assert_eq!(captures(&context), 1);
+        later.finish(Ok(2));
+        assert!(
+            context
+                .take_blob_navigation_capture(&root(&popup), &url)
+                .is_none()
+        );
+        drop(ticket);
+        // Retirement of the opening document.
+        let ticket = custody(&popup).admit_target(None).unwrap();
+        context.attach_blob_open_capture(admit(&url), popup.page_id(), true);
+        assert_eq!(captures(&context), 1);
+        retire_root(&context, &opener_page);
+        assert_eq!(captures(&context), 0);
+        drop(ticket);
+    }
+
+    #[test]
+    fn captured_blob_bytes_are_charged_to_the_blob_store_budget() {
+        let context = Browser::new().new_context();
+        let (_handle, owner) = page(&context, "https://a.test/owner");
+        let four = 4 * 1024 * 1024;
+        let register = |bytes: usize| {
+            context.register_native_blob(owner.clone(), vec![0; bytes], "text/plain".into())
+        };
+        // 60 MiB of live entries.
+        let urls = (0..15).map(|_| register(four).unwrap()).collect::<Vec<_>>();
+        context
+            .capture_native_blob_load(&owner, &urls[0], true)
+            .unwrap();
+        // 60 MiB + the 4 MiB clone: the store is full for entries and
+        // for further captures alike.
+        assert!(register(1).is_err());
+        assert!(
+            context
+                .capture_native_blob_load(&owner, &urls[1], true)
+                .is_err()
+        );
+        // Revocation frees the entry, not the clone held for the load.
+        context.revoke_native_blob(&owner, &urls[0]).unwrap();
+        register(four).unwrap();
+        assert!(register(1).is_err());
+        // Consumption releases the clone.
+        assert!(context.take_blob_script_capture(&owner, &urls[0]).is_some());
+        register(1).unwrap();
+        // The per-document cap is independent of the byte budget.
+        let small = register(1).unwrap();
+        for _ in 0..blob_capture::MAX_PER_OWNER {
+            context
+                .capture_native_blob_load(&owner, &small, false)
+                .unwrap();
+        }
+        assert!(
+            context
+                .capture_native_blob_load(&owner, &small, false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -6482,7 +7160,36 @@ impl BrowserContext {
         target_page: PageId,
         target: &oryn_js::worker_wire::Creator,
     ) -> Result<bool, RuntimeError> {
-        self.native_target_navigation_allowed_for(source_page, source, target_page, target, false)
+        self.native_target_navigation_allowed_for(
+            source_page,
+            source,
+            target_page,
+            target,
+            false,
+            true,
+        )
+    }
+    /// Every step of the navigation check except browsing-context-group
+    /// relatedness. The only caller is the creator's one-shot first navigation
+    /// of a noopener auxiliary (`initial_navigation_grant_checks`), after the
+    /// parent-owned grant on the target's page record has matched. Name
+    /// lookup, close, focus, messaging and the `Check*TargetNavigation`
+    /// requests never reach this entry.
+    pub(super) fn native_target_navigation_allowed_by_initial_grant(
+        &self,
+        source_page: PageId,
+        source: &oryn_js::worker_wire::Creator,
+        target_page: PageId,
+        target: &oryn_js::worker_wire::Creator,
+    ) -> Result<bool, RuntimeError> {
+        self.native_target_navigation_allowed_for(
+            source_page,
+            source,
+            target_page,
+            target,
+            false,
+            false,
+        )
     }
     /// The same sandbox check for a history traversal initiated by `source`
     /// that would change the document of `target` (HTML apply the traverse
@@ -6496,7 +7203,14 @@ impl BrowserContext {
         target_page: PageId,
         target: &oryn_js::worker_wire::Creator,
     ) -> Result<bool, RuntimeError> {
-        self.native_target_navigation_allowed_for(source_page, source, target_page, target, true)
+        self.native_target_navigation_allowed_for(
+            source_page,
+            source,
+            target_page,
+            target,
+            true,
+            true,
+        )
     }
     fn native_target_navigation_allowed_for(
         &self,
@@ -6505,6 +7219,7 @@ impl BrowserContext {
         target_page: PageId,
         target: &oryn_js::worker_wire::Creator,
         traversal: bool,
+        require_related_group: bool,
     ) -> Result<bool, RuntimeError> {
         use oryn_js::{message_wire::WindowTarget, worker_wire::Creator};
         let Creator::Window {
@@ -6535,7 +7250,7 @@ impl BrowserContext {
             let groups = self.inner.group.browsing_groups.lock().map_err(|_| {
                 RuntimeError::ContextService("navigation group registry poisoned".into())
             })?;
-            if !groups.related(source_page, target_page, None) {
+            if require_related_group && !groups.related(source_page, target_page, None) {
                 return Ok(false);
             }
         }
@@ -6980,6 +7695,8 @@ mod native_navigation_permission_tests {
                 .unwrap(),
             (true, false)
         );
+        // An entry the opener cannot resolve (unknown, revoked, foreign)
+        // forces noopener; it never leaves the relationship unchanged.
         assert_eq!(
             context
                 .native_popup_relationship_policy(
@@ -6989,8 +7706,40 @@ mod native_navigation_permission_tests {
                     false
                 )
                 .unwrap(),
-            (false, false)
+            (true, false)
         );
+        let policy = |creator: &Creator, url: &str| {
+            context
+                .native_popup_relationship_policy(page, creator, Some(url), false)
+                .unwrap()
+        };
+        // The child frame's own entry is cross-site with the top-level
+        // origin: noopener is forced, and a fragment or an unusual spelling
+        // of the scheme cannot skip the rule.
+        assert_eq!(policy(&child, &blob), (true, false));
+        assert_eq!(policy(&child, &format!("{blob}#fragment")), (true, false));
+        assert_eq!(
+            policy(&child, &format!(" BLOB:{}", &blob["blob:".len()..])),
+            (true, false)
+        );
+        // The root's own entry is same site: unchanged, with or without a
+        // fragment, until it is revoked.
+        let root_owner = context
+            .window_worker_creator(page, &WindowTarget::Root, 1, 0)
+            .unwrap()
+            .0;
+        let own = context
+            .register_native_blob(
+                root_owner.clone(),
+                b"<body>own".to_vec(),
+                "text/html".into(),
+            )
+            .unwrap();
+        assert_eq!(policy(&root, &own), (false, false));
+        assert_eq!(policy(&root, &format!("{own}#fragment")), (false, false));
+        context.revoke_native_blob(&root_owner, &own).unwrap();
+        assert_eq!(policy(&root, &own), (true, false));
+        assert_eq!(policy(&root, "https://other.test/"), (false, false));
         context
             .install_document_security(
                 page,
@@ -7199,6 +7948,140 @@ mod native_navigation_permission_tests {
             context
                 .native_target_navigation_allowed(page, &source, page, &root)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn initial_navigation_grant_covers_coop_forced_noopener_for_the_creating_frame_only() {
+        let context = Browser::new().new_context();
+        let page = context.new_page().page_id();
+        context
+            .install_document_security(
+                page,
+                "https://top.test/".into(),
+                &[("cross-origin-opener-policy".into(), "same-origin".into())],
+            )
+            .unwrap();
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let root = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let child = frame(&context, page, "e", &root, "");
+        let source = context
+            .capture_document_source(page, child, "https://child.test/", "origin")
+            .unwrap();
+        let top = context
+            .capture_document_source(page, root, "https://top.test/", "origin")
+            .unwrap();
+        assert_eq!(
+            context
+                .document_popup_relationship_policy(page, &source, None, false)
+                .unwrap(),
+            (true, true),
+            "COOP same-origin forces noopener for the cross-origin frame"
+        );
+        let popup = context
+            .new_named_popup_from_document(page, &source, true, String::new())
+            .unwrap();
+        let popup = popup.page_id();
+        let target = context.native_initial_document_creator(popup).unwrap();
+        let url = "https://child.test/popup";
+        // Deferred selection: the parent mints an unbound grant.
+        context.mint_initial_navigation_grant(page, &source, popup, None);
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            !context
+                .document_target_navigation_allowed(popup, &source, &target)
+                .unwrap(),
+            "the general check still refuses the other browsing context group"
+        );
+        assert!(
+            !context
+                .admit_initial_navigation_request(page, &top, popup, &target, url, false)
+                .unwrap(),
+            "another Document of the creator's page is not the creator"
+        );
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            context
+                .admit_initial_navigation_request(page, &source, popup, &target, url, false)
+                .unwrap()
+        );
+        assert!(!context.initial_navigation_grant_pending(popup));
+        assert!(
+            !context
+                .admit_initial_navigation_request(page, &source, popup, &target, url, false)
+                .unwrap()
+        );
+        assert!(
+            !context
+                .inner
+                .group
+                .browsing_groups
+                .lock()
+                .unwrap()
+                .related(page, popup, None)
+        );
+    }
+
+    #[test]
+    fn initial_navigation_grant_keeps_the_sandbox_refusal() {
+        let context = Browser::new().new_context();
+        let page = context.new_page().page_id();
+        context
+            .install_document_security(page, "https://top.test/".into(), &[])
+            .unwrap();
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let root = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let sandboxed = frame(
+            &context,
+            page,
+            "a",
+            &root,
+            "sandbox allow-scripts allow-same-origin allow-forms allow-popups",
+        );
+        let source = context
+            .capture_document_source(page, sandboxed, "https://child.test/", "origin")
+            .unwrap();
+        let popup = context
+            .new_named_popup_from_document(page, &source, true, String::new())
+            .unwrap();
+        let popup = popup.page_id();
+        let target = context.native_initial_document_creator(popup).unwrap();
+        let url = "https://child.test/popup";
+        context.mint_initial_navigation_grant(page, &source, popup, Some(url));
+        assert!(context.initial_navigation_grant_pending(popup));
+        assert!(
+            context
+                .issue_document_script_navigation_authority(popup, &source, target, url, None)
+                .is_err(),
+            "a noopener auxiliary has no permitted sandboxed navigator"
+        );
+        assert!(
+            !context.initial_navigation_grant_pending(popup),
+            "the matching request spent the grant although it was refused"
         );
     }
 }
@@ -7474,37 +8357,11 @@ impl BrowserContext {
             && self.page_isolation_policy(page)?.same_origin_opener
             && origin.authority != top.security_token_key();
         let mut noopener = requested_noopener || force_blank;
-        if let Some(url) = url.filter(|url| url.starts_with("blob:")) {
-            let blob = self
-                .inner
-                .worker_policies
-                .lock()
-                .map_err(|_| {
-                    RuntimeError::ContextService("blob relationship registry poisoned".into())
-                })?
-                .blobs
-                .get(url)
-                .cloned();
-            if let Some(blob) = blob {
-                self.retained_worker_authority(&blob.owner)
-                    .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
-                let same_site = if blob.origin.authority == top.security_token_key() {
-                    true
-                } else if top.is_opaque() || blob.origin.serialized == "null" {
-                    false
-                } else {
-                    url::Url::parse(&blob.origin.serialized)
-                        .ok()
-                        .and_then(|url| crate::cookies::SchemefulSite::from_url(&url))
-                        .zip(
-                            url::Url::parse(&top.serialize())
-                                .ok()
-                                .and_then(|url| crate::cookies::SchemefulSite::from_url(&url)),
-                        )
-                        .is_some_and(|(blob, top)| blob == top)
-                };
-                noopener |= !same_site;
-            }
+        if let Some(url) = url {
+            let opener = self
+                .window_worker_creator(page, target, *document_generation, *stream_epoch)?
+                .0;
+            noopener |= self.blob_open_forces_noopener(page, Some(&opener), &top, url);
         }
         self.window_worker_creator(page, target, *document_generation, *stream_epoch)?;
         Ok((noopener, force_blank))

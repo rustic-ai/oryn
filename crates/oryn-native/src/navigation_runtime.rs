@@ -465,6 +465,9 @@ impl PageHandle {
         job: Arc<crate::navigation_control::NavigationJob>,
     ) -> Result<(), RuntimeError> {
         use crate::navigation_control::{NavigationCommand, NavigationEmitter};
+        if let Some(context) = self.context.upgrade() {
+            BrowserContext { inner: context }.clear_initial_navigation_grant(self.page_id());
+        }
         let control = self.navigation_control()?;
         let admitted = control
             .active(job.id)

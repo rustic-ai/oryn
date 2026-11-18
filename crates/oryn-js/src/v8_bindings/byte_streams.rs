@@ -1022,7 +1022,7 @@ pub(super) fn queue_total(
     record: &ReadableStreamRecord,
 ) -> Result<f64, V8BindingError> {
     if record.bytes.is_none() {
-        return Ok(record.queue.len() as f64);
+        return Ok(queue_sizing::readable_total(record));
     }
     let mut total = 0.0;
     for value in &record.queue {

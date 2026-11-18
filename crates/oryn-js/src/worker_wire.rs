@@ -384,6 +384,15 @@ pub enum AgentServiceRequest {
         creator: Creator,
         url: String,
     },
+    /// The Window document `creator` is starting an element load of the
+    /// blob URL `url` now: a classic or module script (`script`), otherwise
+    /// an iframe/frame navigation. The parent keeps the entry it resolves for
+    /// that document for the one load; nothing is returned to present later.
+    BlobCapture {
+        creator: Creator,
+        url: String,
+        script: bool,
+    },
     Create(AgentCreation),
     Post {
         connection: AgentConnection,

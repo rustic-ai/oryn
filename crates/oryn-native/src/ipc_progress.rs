@@ -633,8 +633,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        // Write-only: the diagnostic capability refuses a readable description.
         let file = OpenOptions::new()
-            .read(true)
             .append(true)
             .create_new(true)
             .mode(0o600)

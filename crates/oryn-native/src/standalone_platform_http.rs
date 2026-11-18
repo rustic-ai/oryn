@@ -732,14 +732,15 @@ impl Engine {
                 Some(self.ticket(id, request_id, &frozen)?)
             };
             let mut operation = if target.scheme() == "data" {
-                if method != "GET" {
-                    return Err("data Fetch requires GET".into());
-                }
+                // Fetch scheme fetch: the data: branch has no method
+                // condition (only blob: requires GET). The request body is
+                // not used; a HEAD response has a null body.
                 let (mime, bytes) =
                     crate::network::decode_data_url(&target).map_err(|error| error.to_string())?;
                 if bytes.len() > 16 * 1024 * 1024 {
                     return Err("data Fetch body limit".into());
                 }
+                let bytes = if method == "HEAD" { Vec::new() } else { bytes };
                 crate::network::buffered_response_operation(
                     request_id,
                     200,
@@ -1753,6 +1754,58 @@ mod tests {
         );
         assert!(probe.requests.lock().unwrap().is_empty());
         engine.abort(stream_id);
+    }
+    #[test]
+    fn data_answers_every_method_without_a_network_request_and_blob_requires_get() {
+        let probe = Probe::default();
+        let engine = engine(&probe);
+        for method in ["POST", "PUT"] {
+            let mut req = request("data:text/plain,response%27s%20body");
+            req.method = method.into();
+            if method == "POST" {
+                req.body = b"request".to_vec();
+            }
+            let PlatformHostResult::HttpStarted {
+                status,
+                stream_id,
+                response_type,
+                cors_filtered,
+                headers,
+                ..
+            } = start(&engine, req, frozen("connect-src data: blob:")).unwrap()
+            else {
+                panic!("started")
+            };
+            assert_eq!(status, 200, "{method}");
+            assert!(response_type.is_none() && !cors_filtered, "{method}");
+            assert!(headers.contains(&("content-type".into(), "text/plain".into())));
+            assert!(
+                matches!(engine.read(stream_id,1024,&AtomicBool::new(false)).unwrap(),PlatformHostResult::HttpChunk{bytes,..}if bytes==b"response's body")
+            );
+            engine.abort(stream_id);
+        }
+        let mut req = request("data:text/plain,response%27s%20body");
+        req.method = "HEAD".into();
+        let stream = id(start(&engine, req, frozen("connect-src data: blob:")).unwrap());
+        assert!(
+            matches!(engine.read(stream,1024,&AtomicBool::new(false)).unwrap(),PlatformHostResult::HttpChunk{bytes,..}if bytes.is_empty())
+        );
+        engine.abort(stream);
+        let mut req = request("data:text/plain,blocked");
+        req.method = "POST".into();
+        assert!(start(&engine, req, frozen("connect-src 'none'")).is_err());
+        for method in ["POST", "HEAD"] {
+            let mut authority = frozen("connect-src blob:");
+            authority.blob = Some((vec![0, 1, 2, 3], "application/octet-stream".into()));
+            let mut req = request("blob:https://example.test/native");
+            req.method = method.into();
+            assert_eq!(
+                start(&engine, req, authority).err().as_deref(),
+                Some("blob Fetch requires GET"),
+                "{method}"
+            );
+        }
+        assert!(probe.requests.lock().unwrap().is_empty());
     }
     #[test]
     fn keepalive_and_deferred_share_quota_until_terminal_response_ack() {

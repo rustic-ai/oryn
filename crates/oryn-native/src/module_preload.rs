@@ -10,7 +10,6 @@ struct ModulePreloadKey {
     base: String,
     media: String,
     nonce: Option<String>,
-    parser_inserted: bool,
 }
 impl ModulePreloadKey {
     fn retained_bytes(&self) -> usize {
@@ -186,7 +185,6 @@ fn capture_module_preloads_inner(
             base: base.clone(),
             media: attributes.5,
             nonce: attributes.6,
-            parser_inserted,
         };
         if queue.borrow().seen.get(&(environment.id, node)) == Some(&key) {
             continue;
@@ -264,7 +262,10 @@ fn admit_module_preload(
         .map(|kind| {
             ModuleGraphLoad::external_root(crate::executable::module_graph_load::ExternalModuleRootInput { requested: &key.url, parent: &key.base, kind, include: key.include, policy: &key.policy, integrity: key.integrity.clone(), budget: bytes, slots, registry: fetches })
             .and_then(|graph| {
-                graph.with_root_request_metadata(key.nonce.clone(), key.parser_inserted)
+                // HTML: a modulepreload request is "not-parser-inserted" even
+                // for a parser-created link. The preload only fills the module
+                // map; each consuming script element is checked on its own.
+                graph.with_preload_request_metadata(key.nonce.clone())
             })
         })
         .transpose()?;
@@ -758,7 +759,6 @@ fn module_preload_header_keys(
                 base: base.into(),
                 media: params.get("media").cloned().unwrap_or_default(),
                 nonce: None,
-                parser_inserted: true,
             });
         }
     }

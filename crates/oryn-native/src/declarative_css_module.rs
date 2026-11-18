@@ -54,7 +54,7 @@ fn prepare_declarative_css_module<'s>(scope:&mut v8::PinScope<'s,'_>,state:&Rc<V
     let queue=module_preloads(scope);
     let pending=queue.borrow().jobs.iter().any(|job|job.environment.id==environment.id&&job.key.url==url&&job.key.kind==Some(crate::ModuleType::Css));
     if !pending{
-        admit_module_preload(scope,state,None,ModulePreloadKey{url:url.clone(),kind:Some(crate::ModuleType::Css),include:false,policy,integrity,base,media:String::new(),nonce:None,parser_inserted:true})
+        admit_module_preload(scope,state,None,ModulePreloadKey{url:url.clone(),kind:Some(crate::ModuleType::Css),include:false,policy,integrity,base,media:String::new(),nonce:None})
             .map_err(|error|V8BindingError::EventCallback(error.to_string()))?;
     }
     Ok(Outcome::Pending{url})

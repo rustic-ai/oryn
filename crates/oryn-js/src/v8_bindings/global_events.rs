@@ -149,7 +149,154 @@ pub(super) fn install(
             .global(scope)
             .define_property(scope, name.into(), &descriptor);
     }
+    if state.binding_global == BindingGlobal::Window {
+        // DOM: `[Replaceable] readonly attribute (Event or undefined) event`,
+        // an accessor on the Window itself like its other attributes.
+        let getter = v8::Function::builder(window_event_get)
+            .build(scope)
+            .ok_or(V8BindingError::Allocation("Window.event getter"))?;
+        let setter = v8::Function::builder(window_event_set)
+            .build(scope)
+            .ok_or(V8BindingError::Allocation("Window.event setter"))?;
+        let mut descriptor = v8::PropertyDescriptor::new_from_get_set(getter.into(), setter.into());
+        descriptor.set_configurable(true);
+        descriptor.set_enumerable(true);
+        let name = v8::String::new(scope, "event")
+            .ok_or(V8BindingError::Allocation("Window.event name"))?;
+        context
+            .global(scope)
+            .define_property(scope, name.into(), &descriptor);
+    }
     Ok(())
+}
+
+/// DOM "current event" of one Window: the event whose listener that Window
+/// is running, read by the legacy `window.event`. It is held on the Window's
+/// context and only while such a listener runs.
+#[derive(Default)]
+struct CurrentEvent(RefCell<Option<v8::Global<v8::Object>>>);
+
+/// DOM "inner invoke" steps 8-10 and 14 around one listener call: the
+/// callback's Window remembers its current event, takes this event unless the
+/// invocation target is in a shadow tree, and gets the remembered one back
+/// when the listener returns, however it returns.
+struct CurrentEventScope {
+    slot: Rc<CurrentEvent>,
+    previous: Option<v8::Global<v8::Object>>,
+}
+
+impl CurrentEventScope {
+    /// `context` is the realm of the listener callback. None when that realm
+    /// is not a Window or the single argument is not an Event (callbacks of
+    /// observers, animation frames and five-argument onerror share `invoke`).
+    fn enter(
+        scope: &mut v8::PinScope,
+        context: v8::Local<v8::Context>,
+        invocation_target: v8::Local<v8::Value>,
+        arguments: &[v8::Local<v8::Value>],
+    ) -> Option<Self> {
+        let [argument] = arguments else {
+            return None;
+        };
+        let event = v8::Local::<v8::Object>::try_from(*argument).ok()?;
+        let window = context.get_slot::<V8BindingState>()?;
+        if window.binding_global != BindingGlobal::Window {
+            return None;
+        }
+        let id = event_id(scope, event).ok()?;
+        let owner = binding_state_for_receiver(scope, event)?;
+        let target = owner.events.try_borrow().ok()?.get(&id)?.current_target;
+        // A node invocation target records its id on the event; the node
+        // itself belongs to the document of its wrapper.
+        let in_shadow_tree = target.is_some_and(|node| {
+            v8::Local::<v8::Object>::try_from(invocation_target)
+                .ok()
+                .and_then(|wrapper| binding_state_for_receiver(scope, wrapper))
+                .is_some_and(|target_state| {
+                    target_state.dom.try_borrow().is_ok_and(|dom| {
+                        tree_root(&dom, node).is_ok_and(|root| {
+                            dom.arena().get(root).is_ok_and(|record| {
+                                matches!(record.kind, NodeKind::ShadowRoot { .. })
+                            })
+                        })
+                    })
+                })
+        });
+        let slot = match context.get_slot::<CurrentEvent>() {
+            Some(slot) => slot,
+            None => {
+                let slot = Rc::new(CurrentEvent::default());
+                context.set_slot(slot.clone());
+                slot
+            }
+        };
+        let previous = slot.0.borrow().clone();
+        if !in_shadow_tree {
+            *slot.0.borrow_mut() = Some(v8::Global::new(scope, event));
+        }
+        Some(Self { slot, previous })
+    }
+}
+
+impl Drop for CurrentEventScope {
+    fn drop(&mut self) {
+        *self.slot.0.borrow_mut() = self.previous.take();
+    }
+}
+
+fn window_event_get(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(state) = binding_state_for_receiver(scope, args.this()) else {
+        return;
+    };
+    if !is_global(scope, &state, args.this()) {
+        throw_type_error(scope, "Window.event receiver is invalid");
+        return;
+    }
+    if !check_window_access(scope, &state, args.this()) {
+        return;
+    }
+    let Some(context) = state.realm_context.to_local(scope) else {
+        return;
+    };
+    let current = context
+        .get_slot::<CurrentEvent>()
+        .and_then(|slot| slot.0.borrow().clone());
+    if let Some(event) = current {
+        rv.set(v8::Local::new(scope, event).into());
+    }
+}
+
+fn window_event_set(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(state) = binding_state_for_receiver(scope, args.this()) else {
+        return;
+    };
+    if !is_global(scope, &state, args.this()) {
+        throw_type_error(scope, "Window.event receiver is invalid");
+        return;
+    }
+    if !check_window_access(scope, &state, args.this()) {
+        return;
+    }
+    // Web IDL [Replaceable]: CreateDataPropertyOrThrow(this, "event", V).
+    let Some(name) = v8::String::new(scope, "event") else {
+        return;
+    };
+    if args
+        .this()
+        .create_data_property(scope, name.into(), args.get(0))
+        != Some(true)
+        && !scope.is_execution_terminating()
+    {
+        throw_type_error(scope, "Window.event could not be replaced");
+    }
 }
 fn global_handler_get(
     scope: &mut v8::PinScope,
@@ -923,6 +1070,9 @@ pub(super) fn invoke<'s>(
     if let Some(state) = context.get_slot::<V8BindingState>() {
         state.commit_parser_author_effect();
     }
+    // The invocation target (currentTarget); `receiver` below becomes the
+    // listener object for a callback interface.
+    let invocation_target = receiver;
     let (result, exception, message) = {
         v8::tc_scope!(let tc, scope);
         let (function, receiver) =
@@ -950,7 +1100,11 @@ pub(super) fn invoke<'s>(
         let result = if tc.has_terminated() || tc.is_execution_terminating() {
             None
         } else {
-            function.and_then(|function| function.call(tc, receiver, arguments))
+            function.and_then(|function| {
+                let _current_event =
+                    CurrentEventScope::enter(tc, context, invocation_target, arguments);
+                function.call(tc, receiver, arguments)
+            })
         };
         if !tc.has_caught() {
             let _ = crate::v8_termination::checkpoint(tc);
@@ -1226,6 +1380,63 @@ mod listener_termination_tests {
         let carried = state.capture_initial_window_state(scope);
         assert_eq!(carried.listener_count(), 1);
         assert_eq!(carried.property_count(), 0);
+    }
+
+    #[test]
+    fn window_event_is_the_current_event_only_while_a_listener_runs() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let failures = super::super::test_eval::eval(
+            scope,
+            r#"(()=>{
+                const failed=[];
+                const check=(ok,name)=>{if(!ok)failed.push(name)};
+                const descriptor=Object.getOwnPropertyDescriptor(globalThis,'event');
+                check(descriptor&&typeof descriptor.get==='function'&&descriptor.configurable&&descriptor.enumerable,'own accessor');
+                check(event===undefined,'undefined before dispatch');
+                const body=document.body,outer=new Event('outer'),inner=new Event('inner');
+                let nested=0,object=0;
+                body.addEventListener('inner',e=>{nested++;check(e===inner&&event===inner,'nested current event')});
+                body.addEventListener('outer',e=>{
+                    check(e===outer&&event===outer,'node listener');
+                    body.dispatchEvent(inner);
+                    check(event===outer,'restored after nested dispatch');
+                });
+                body.addEventListener('outer',{handleEvent(e){object++;check(event===e,'callback interface listener')}});
+                body.dispatchEvent(outer);
+                check(nested===1&&object===1,'listeners ran');
+                check(event===undefined,'undefined after dispatch');
+                const host=body.appendChild(document.createElement('div'));
+                const child=host.attachShadow({mode:'open'}).appendChild(document.createElement('span'));
+                let shadowed='not run';
+                body.addEventListener('around',()=>{
+                    child.addEventListener('shadowed',()=>{shadowed=event});
+                    child.dispatchEvent(new Event('shadowed'));
+                });
+                const around=new Event('around');
+                body.dispatchEvent(around);
+                check(shadowed===around,'shadow tree target keeps the previous current event');
+                let alone='not run';
+                child.addEventListener('alone',()=>{alone=event});
+                child.dispatchEvent(new Event('alone'));
+                check(alone===undefined,'shadow tree target does not become current');
+                globalThis.event=7;
+                check(event===7,'replaceable');
+                body.addEventListener('late',()=>{check(event===7,'replaced value is a data property')});
+                body.dispatchEvent(new Event('late'));
+                return failed.join(',');
+            })()"#,
+        );
+        assert_eq!(failures.to_rust_string_lossy(scope), "");
     }
 
     #[test]

@@ -1806,6 +1806,9 @@ mod custody_tests {
 }
 
 impl AgentOperationExecutor for AgentIo {
+    fn diagnostic_agent(&self) -> Option<u64> {
+        Some(self.bootstrap.id.0)
+    }
     fn retains_keepalive(&self) -> bool {
         true
     }

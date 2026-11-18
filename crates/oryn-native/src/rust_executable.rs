@@ -5572,33 +5572,8 @@ impl ParserResourceScheduler {
         {
             return Err(HostError::Execution("duplicate parser script order".into()));
         }
-        if module
-            && let Ok(requested) = &requested_url
-            && let Some(cached) = host.cached_module_script_response(requested)
-        {
-            let result = retain_parser_script_source(
-                cached.map_err(|error| ParserScriptFailure::Fetch {
-                    message: error.to_string(),
-                    source_bytes: self.source_bytes.clone(),
-                }),
-                &self.source_bytes,
-            );
-            if asynchronous {
-                self.async_sources.insert(order, record.clone());
-            }
-            self.pending = self.pending.saturating_add(1);
-            self.receive_completion(ParserResourceCompletion::Script {
-                realm: fetch.realm,
-                stream_epoch: fetch.stream_epoch,
-                document_generation: fetch.document_generation,
-                document: fetch.document,
-                order,
-                record,
-                asynchronous,
-                result,
-            });
-            return Ok(());
-        }
+        // A module map hit is not taken here: the source graph below finds it
+        // without a request and first runs this element's own request check.
         if module && let Ok(requested) = &requested_url {
             let graph = module_graph_load::ModuleGraphLoad::external_source(
                 crate::executable::module_graph_load::ExternalModuleSourceInput {
@@ -7090,9 +7065,9 @@ fn adopt_parser_module_result(
         Err(failure) => failure,
     };
     // Admission, worker and local byte-cap failures are not web fetch results.
-    let ParserScriptFailure::Fetch { source_bytes, .. } = &failure else {
+    if !matches!(failure, ParserScriptFailure::Fetch { .. }) {
         return Err(failure);
-    };
+    }
     let Some(requested) = &record.1 else {
         return Err(failure);
     };
@@ -7111,11 +7086,11 @@ fn adopt_parser_module_result(
         .resolve_url(&base, requested)
         .map(|url| url.to_string())
         .map_err(|error| error.to_string())?;
-    if let Some(cached) = host.cached_module_script_response(&requested) {
-        return match cached {
-            Ok(cached) => retain_parser_script_source(Ok(cached), source_bytes),
-            Err(_) => Err(failure),
-        };
+    if host.cached_module_script_response(&requested).is_some() {
+        // The module map keeps its first result, but this element's request
+        // was refused (for example by its own CSP check): a module that
+        // another request or a modulepreload published must not run for it.
+        return Err(failure);
     }
     host.retain_failed_module_fetch(&requested)
         .map_err(|error| error.to_string())?;
@@ -13909,6 +13884,17 @@ impl RustExecutableDocument {
         failure.map_or(Ok(()), Err)
     }
 
+    /// The root Window or the Window of any live frame document of this page
+    /// has an unload listener. Such a page is not kept for history traversal:
+    /// its unload must run, and the entry is fetched again when revisited.
+    pub fn has_unload_handlers(&self) -> bool {
+        self.agent.host.realm_has_unload_handlers(self.top_realm)
+            || self.frame_realms.keys().any(|realm| {
+                self.agent.host.realm_execution_live(*realm)
+                    && self.agent.host.realm_has_unload_handlers(*realm)
+            })
+    }
+
     pub fn has_runnable_page_work(&mut self) -> bool {
         self.has_runnable_work(false)
     }
@@ -16267,17 +16253,8 @@ impl RustExecutableDocument {
                 }
                 self.agent.host.activate_realm(realm)?;
                 let module = prepared.module;
-                if module
-                    && let Some(src) = &prepared.src
-                    && let Ok(requested) = prepared.resolve_source(src)
-                    && let Some(cached) = self
-                        .agent
-                        .host
-                        .cached_module_script_response(requested.as_str())
-                {
-                    self.accept_dynamic_script_completion(scheduler, index, cached)?;
-                    continue;
-                }
+                // A module map hit is taken by the source graph below, after
+                // this element's own request check; never directly from here.
                 if module && let Some(src) = prepared.src.as_deref().filter(|src| !src.is_empty()) {
                     let source = (|| {
                         let backend = self
@@ -25548,16 +25525,92 @@ mod tests {
         assert!(unexpected.is_empty(), "{unexpected:?}");
     }
 
+    /// Parent stand-in for script elements that take a module from the
+    /// module map: answers each element's own request check, records every
+    /// request it receives and refuses anything else.
+    #[cfg(unix)]
+    struct ModuleConsumerParent {
+        allowed: bool,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[cfg(unix)]
+    impl crate::context_service::ContextTransport for ModuleConsumerParent {
+        fn request(
+            &self,
+            request: crate::context_service::ContextServiceRequest,
+        ) -> Result<crate::context_service::ContextServiceResponse, crate::RuntimeError> {
+            use crate::context_service::{ContextServiceRequest as Q, ContextServiceResponse as R};
+            match request {
+                Q::AuthorizeModuleScriptConsumer {
+                    request,
+                    response_url,
+                    ..
+                } => {
+                    self.seen.lock().unwrap().push(format!(
+                        "consumer {} parser_inserted={} response={}",
+                        request.url,
+                        request.parser_inserted,
+                        response_url.unwrap_or_default()
+                    ));
+                    Ok(R::PreloadConsumptionAuthorized {
+                        allowed: self.allowed,
+                    })
+                }
+                unexpected => {
+                    let message =
+                        format!("unexpected module consumer fixture request: {unexpected:?}");
+                    self.seen.lock().unwrap().push(message.clone());
+                    Err(crate::RuntimeError::ContextService(message))
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    struct ModuleConsumerFixture {
+        client: crate::context_service::SharedContextClient,
+        parent: std::os::unix::net::UnixStream,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        server: std::thread::JoinHandle<Result<(), crate::RuntimeError>>,
+    }
+    #[cfg(unix)]
+    impl ModuleConsumerFixture {
+        fn new(allowed: bool) -> Self {
+            let (worker, parent) = std::os::unix::net::UnixStream::pair().unwrap();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let service = std::sync::Arc::new(ModuleConsumerParent {
+                allowed,
+                seen: seen.clone(),
+            });
+            let stream = parent.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                crate::context_service::serve_context_transport(stream, service)
+            });
+            Self {
+                client: crate::context_service::SharedContextClient::new(
+                    crate::context_service::IpcContextClient::new(worker),
+                ),
+                parent,
+                seen,
+                server,
+            }
+        }
+        /// Every request the parent received, after the transport closed.
+        fn finish(self) -> Vec<String> {
+            let _ = self.parent.shutdown(std::net::Shutdown::Both);
+            let _ = self.server.join().unwrap();
+            let seen = self.seen.lock().unwrap().clone();
+            seen
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn parser_module_roots_keep_independent_records_and_adopt_shared_response() {
         let mut page=RustExecutableDocument::load("<script id=a type=application/json>{}</script><script id=b type=application/json>{}</script>").unwrap();
         let dom = page.agent.dom.clone();
         let url = "https://example.test/shared.js";
-        let (worker, parent) = std::os::unix::net::UnixStream::pair().unwrap();
-        let client = crate::context_service::SharedContextClient::new(
-            crate::context_service::IpcContextClient::new(worker),
-        );
+        let fixture = ModuleConsumerFixture::new(true);
+        let client = fixture.client.clone();
         let mut scheduler = ParserResourceScheduler::new();
         for (order, id) in [(0, "a"), (1, "b")] {
             let node = page.node_by_id(id).unwrap();
@@ -25580,7 +25633,8 @@ mod tests {
         assert_eq!(scheduler.module_sources.len(), 2);
         assert!(scheduler.script_leases.is_empty());
         // A graph/import consumer publishes the shared first response before
-        // these parser sources get their next task; neither sends a new fetch.
+        // these parser sources get their next task; neither sends a new fetch,
+        // and each element asks the parent for its own request check.
         page.agent
             .host
             .retain_verified_module_fetch(url, url, "export const value=42")
@@ -25601,13 +25655,10 @@ mod tests {
         }
         assert_eq!(scheduler.pending, 0);
         assert!(scheduler.module_sources.is_empty());
-        parent.set_nonblocking(true).unwrap();
-        assert_eq!(
-            std::io::Read::read(&mut &parent, &mut [0])
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        drop(scheduler);
+        drop(page);
+        let check = format!("consumer {url} parser_inserted=true response={url}");
+        assert_eq!(fixture.finish(), [check.clone(), check]);
     }
 
     #[test]
@@ -25817,10 +25868,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn parser_module_roots_reuse_cached_success_and_failure_without_broker_admission() {
-        let (worker, parent) = std::os::unix::net::UnixStream::pair().unwrap();
-        let client = crate::context_service::SharedContextClient::new(
-            crate::context_service::IpcContextClient::new(worker),
-        );
+        let fixture = ModuleConsumerFixture::new(true);
+        let client = fixture.client.clone();
         let mut page =
             RustExecutableDocument::load("<script id=pending type=application/json>{}</script>")
                 .unwrap();
@@ -25860,10 +25909,16 @@ mod tests {
                 })
                 .unwrap();
             assert!(scheduler.script_leases.is_empty());
-            let ParserResourceCompletion::Script { result, .. } = scheduler.try_next().unwrap()
+            // The module map entry is taken by the element's source graph,
+            // which sends no script load but first asks for this element's
+            // own request check.
+            assert_eq!(scheduler.module_sources.len(), 1);
+            let ParserResourceCompletion::Script { result, .. } =
+                scheduler.try_next_with_host(&mut page.agent.host).unwrap()
             else {
                 panic!("wrong completion kind");
             };
+            assert!(scheduler.module_sources.is_empty());
             if order == 0 {
                 let loaded = result.unwrap();
                 assert_eq!(loaded.url, "https://example.test/redirect/root.js");
@@ -25880,12 +25935,16 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             0
         );
-        parent.set_nonblocking(true).unwrap();
+        drop(scheduler);
+        drop(page);
+        // One request check for the retained success. The retained failure
+        // fails without asking, and neither root reaches broker admission.
         assert_eq!(
-            std::io::Read::read(&mut &parent, &mut [0])
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::WouldBlock
+            fixture.finish(),
+            [format!(
+                "consumer {requested} parser_inserted=true \
+                 response=https://example.test/redirect/root.js"
+            )]
         );
     }
 
@@ -26307,7 +26366,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn parser_late_fetch_failure_adopts_first_success_with_original_source_budget() {
+    fn parser_late_fetch_failure_keeps_first_success_but_fails_its_own_element() {
         let mut page =
             RustExecutableDocument::load("<script id=a type=application/json>{}</script>").unwrap();
         let dom = page.agent.dom.clone();
@@ -26318,40 +26377,29 @@ mod tests {
         let source = "export const first=1;";
         record.1 = Some(requested.into());
         record.2 = Some("module".into());
+        // Another request (for example a modulepreload) published the module.
         page.agent
             .host
             .retain_verified_module_fetch(requested, response, source)
             .unwrap();
-        page.agent
-            .host
-            .set_module_referrer_policy(response, "no-referrer", false);
         let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let failure = || ParserScriptFailure::Fetch {
-            message: "late fetch failed".into(),
-            source_bytes: budget.clone(),
-        };
-        let loaded =
-            adopt_parser_module_result(&mut page.agent.host, &record, Err(failure())).unwrap();
-        assert_eq!(
-            (&*loaded.url, &*loaded.source, &*loaded.referrer_policy),
-            (response, source, "no-referrer")
-        );
-        assert_eq!(
-            budget.load(std::sync::atomic::Ordering::Acquire),
-            response.len() + source.len() + "no-referrer".len()
-        );
-        drop(loaded);
-        let held =
-            ScriptSourceReservation::reserve(&budget, MAX_QUEUED_SCRIPT_SOURCE_BYTES).unwrap();
+        // This element's own request was refused. It must not run the module
+        // that the other request published, and the map keeps that module.
         assert!(matches!(
-            adopt_parser_module_result(&mut page.agent.host, &record, Err(failure())),
-            Err(ParserScriptFailure::Capacity)
+            adopt_parser_module_result(
+                &mut page.agent.host,
+                &record,
+                Err(ParserScriptFailure::Fetch {
+                    message: "module blocked by Content-Security-Policy".into(),
+                    source_bytes: budget.clone(),
+                }),
+            ),
+            Err(ParserScriptFailure::Fetch { .. })
         ));
         assert_eq!(
             page.agent.host.retained_module_fetch(requested),
             Some(Some((response.into(), source.into())))
         );
-        drop(held);
         assert_eq!(budget.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 

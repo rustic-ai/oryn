@@ -1599,6 +1599,77 @@ mod tests {
         );
     }
     #[test]
+    fn frame_navigation_upgrades_insecure_requests_before_mixed_content_only_with_directive() {
+        // Upgrade Insecure Requests "upgrade a request" applies to nested-navigable
+        // navigation requests on every hop, before CSP and mixed-content admission.
+        // Without the directive an http: frame (or an https: frame redirecting to
+        // http:) in an https: document stays blocked and the insecure hop is never sent.
+        struct Downgrades(Arc<std::sync::Mutex<Vec<String>>>);
+        impl NetworkBroker for Downgrades {
+            fn send(&self, request: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+                self.0.lock().unwrap().push(request.url.clone());
+                let redirect = request.url.ends_with("/redirect");
+                Ok(NetworkResponse {
+                    response_policy: None,
+                    timing: None,
+                    request_id: request.request_id,
+                    status: if redirect { 302 } else { 200 },
+                    headers: if redirect {
+                        vec![("location".into(), "http://b.example.test/child".into())]
+                    } else {
+                        vec![("content-type".into(), "text/html".into())]
+                    },
+                    body: b"<body>child".to_vec(),
+                })
+            }
+        }
+        let run = |upgrade: bool, requested: &str| {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut page = RustExecutableDocument::load_with_environment(
+                "<body><iframe id=owner></iframe>",
+                &BTreeMap::new(),
+                Some(SharedNetworkBroker::new(Downgrades(seen.clone()))),
+                Some(Url::parse("https://a.example.test/").unwrap()),
+            )
+            .unwrap();
+            let realm = page.top_realm;
+            let frame = page.node_by_id("owner").unwrap();
+            let mut loader = Loader::capture(&mut page, realm, frame).unwrap();
+            if upgrade {
+                let mut policy = crate::csp::CspPolicySet::new("https://a.example.test/");
+                policy.install(
+                    "upgrade-insecure-requests",
+                    crate::csp::CspDisposition::Enforce,
+                    "header",
+                );
+                loader.policy = Some(policy);
+            }
+            let error = loader.load(requested.into(), None, None).err();
+            let seen = seen.lock().unwrap().clone();
+            (error, seen)
+        };
+
+        let (_, seen) = run(true, "http://b.example.test/child");
+        assert_eq!(seen, ["https://b.example.test/child"]);
+        let (_, seen) = run(true, "http://b.example.test:80/child");
+        assert_eq!(seen, ["https://b.example.test/child"]);
+        let (_, seen) = run(true, "https://b.example.test/redirect");
+        assert_eq!(
+            seen,
+            [
+                "https://b.example.test/redirect",
+                "https://b.example.test/child"
+            ]
+        );
+
+        let (error, seen) = run(false, "http://b.example.test/child");
+        assert!(error.unwrap().contains("active mixed content blocked"));
+        assert!(seen.is_empty());
+        let (error, seen) = run(false, "https://b.example.test/redirect");
+        assert!(error.unwrap().contains("active mixed content blocked"));
+        assert_eq!(seen, ["https://b.example.test/redirect"]);
+    }
+    #[test]
     fn live_container_policy_mutation_is_visible_without_reloading_child() {
         let mut page = RustExecutableDocument::load_with_environment(
             "<iframe id=owner srcdoc='<p>child</p>'></iframe>",

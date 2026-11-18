@@ -1,5 +1,9 @@
 //! Optional, payload-free native diagnostics. Never authority or protocol success.
-//! The caller supplies one private append-only regular-file capability. Writes
+//! The caller supplies one private write-only, append-only regular-file
+//! capability. Every process which holds it (the driver, page workers and
+//! agent children) shares that one open file description, so none of them can
+//! read back what another wrote; whoever created the file keeps its own
+//! separate read handle. Writes
 //! are bounded single syscalls, with non-waiting local and cross-process locks.
 //! CPU values are process-lifetime counters, not per-thread or pure-JS time.
 use serde_json::{Value, json};
@@ -39,16 +43,21 @@ mod unix {
         }
         let stat = unsafe { stat.assume_init() };
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // The access mode belongs to the open file description, which every
+        // duplicate and every inheriting child shares. Requiring write-only
+        // here, in the driver as well as in each child, is what keeps a
+        // sandboxed holder from reading other processes' records: a
+        // read-write description is refused before it can be passed on.
         if flags < 0
             || stat.st_mode & libc::S_IFMT != libc::S_IFREG
             || stat.st_mode & 0o777 != 0o600
             || stat.st_uid != unsafe { libc::geteuid() }
             || stat.st_nlink != 1
             || flags & libc::O_APPEND == 0
-            || flags & libc::O_ACCMODE == libc::O_RDONLY
+            || flags & libc::O_ACCMODE != libc::O_WRONLY
         {
             return Err(std::io::Error::other(
-                "diagnostic descriptor must be private owned regular append file",
+                "diagnostic descriptor must be private owned regular write-only append file",
             ));
         }
         Ok(())
@@ -134,8 +143,8 @@ mod unix {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
+            // Write-only and append-only, as the harness creates it.
             let file = OpenOptions::new()
-                .read(true)
                 .append(true)
                 .create_new(true)
                 .mode(0o600)
@@ -145,8 +154,87 @@ mod unix {
         }
 
         #[test]
+        fn readable_or_non_append_descriptions_are_refused_for_every_holder() {
+            let (path, file) = temporary();
+            assert!(validate(file.as_raw_fd()).is_ok());
+            assert_eq!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE,
+                libc::O_WRONLY
+            );
+            // The former harness shape: read-write append.
+            let read_write = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            assert!(validate(read_write.as_raw_fd()).is_err());
+            // A duplicate shares the description, so it is refused as well.
+            let duplicate =
+                unsafe { libc::fcntl(read_write.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+            assert!(duplicate >= 64);
+            let duplicate = unsafe { File::from_raw_fd(duplicate) };
+            assert!(validate(duplicate.as_raw_fd()).is_err());
+            let read_only = File::open(&path).unwrap();
+            assert!(validate(read_only.as_raw_fd()).is_err());
+            // Write-only without O_APPEND could overwrite earlier records.
+            let positioned = OpenOptions::new().write(true).open(&path).unwrap();
+            assert!(validate(positioned.as_raw_fd()).is_err());
+            // Clearing O_APPEND on the shared description is seen by validate.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_APPEND) },
+                0
+            );
+            assert!(validate(file.as_raw_fd()).is_err());
+            assert_eq!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags) },
+                0
+            );
+            assert!(validate(file.as_raw_fd()).is_ok());
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn accepted_capability_and_its_transfer_duplicate_cannot_read_records_back() {
+            let (path, file) = temporary();
+            assert!(locked_write(&file, b"record\n", 64));
+            // The descriptor a page worker or agent child inherits is a
+            // duplicate of the accepted one.
+            let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+            assert!(duplicate >= 64);
+            let duplicate = unsafe { File::from_raw_fd(duplicate) };
+            assert!(validate(duplicate.as_raw_fd()).is_ok());
+            for fd in [file.as_raw_fd(), duplicate.as_raw_fd()] {
+                let mut byte = [0_u8; 1];
+                assert_eq!(
+                    unsafe { libc::pread(fd, byte.as_mut_ptr().cast(), 1, 0) },
+                    -1
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EBADF)
+                );
+            }
+            // The creator's own read handle is a separate description.
+            let mut content = String::new();
+            File::open(&path)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "record\n");
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
         fn only_private_append_regular_capabilities_are_accepted() {
             let (path, file) = temporary();
+            assert!(validate(file.as_raw_fd()).is_ok());
+            // A second link would let the records be reached by another name.
+            let link = path.with_extension("link");
+            std::fs::hard_link(&path, &link).unwrap();
+            assert!(validate(file.as_raw_fd()).is_err());
+            std::fs::remove_file(&link).unwrap();
             assert!(validate(file.as_raw_fd()).is_ok());
             file.set_permissions(std::fs::Permissions::from_mode(0o644))
                 .unwrap();

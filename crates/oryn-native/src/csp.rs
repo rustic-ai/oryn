@@ -420,7 +420,13 @@ impl CspPolicySet {
     }
 
     pub fn contains_meta(&self, serialized: &str) -> bool {
-        let mut candidate = parse_policy(serialized, CspDisposition::Enforce, "meta");
+        // A comparison, not an installation: nothing is reported for it.
+        let mut candidate = parse_policy_collecting(
+            serialized,
+            CspDisposition::Enforce,
+            "meta",
+            &mut DroppedDirectives::default(),
+        );
         candidate.self_url = Some(self.meta_self_url().into());
         for ignored in ["report-uri", "frame-ancestors", "sandbox"] {
             candidate.directives.remove(ignored);
@@ -478,6 +484,40 @@ impl CspPolicySet {
                 violation.blocked_uri = blocked.clone();
                 violation.worker_event_blocked_uri = worker_event_url(original_url);
             }
+        }
+        decision
+    }
+    /// Request check for a script element whose module script comes from the
+    /// document's module map, or from another element's request, instead of
+    /// a request of its own. The element's request URL is matched with its
+    /// own nonce and parser metadata, then the entry's response URL as a
+    /// redirect hop of that request. Nothing is fetched.
+    pub(crate) fn authorize_module_consumer(
+        &self,
+        request: &CspRequest,
+        response_url: Option<&str>,
+    ) -> CspDecision {
+        let mut request = request.clone();
+        if let Some(upgraded) = Url::parse(&request.url)
+            .ok()
+            .and_then(|url| self.upgraded_url(&url))
+        {
+            request.url = upgraded.to_string();
+        }
+        let original = request.url.clone();
+        let mut decision = self.authorize(&request);
+        if decision.allowed
+            && let Some(response) = response_url.filter(|response| *response != original)
+        {
+            request.url = response.to_owned();
+            let hop = self.authorize_redirect_from(&request, true, &original);
+            decision.allowed = hop.allowed;
+            decision.violations.extend(hop.violations);
+        }
+        if request.destination == CspDestination::Script
+            && self.sandbox().is_some_and(|sandbox| !sandbox.allow_scripts)
+        {
+            decision.allowed = false;
         }
         decision
     }
@@ -1089,11 +1129,119 @@ fn canonical_source_expression(value: &str) -> String {
     value.to_owned()
 }
 
+/// Longest escaped directive name kept for a dropped-directive diagnostic.
+const DROPPED_DIRECTIVE_NAME_BYTES: usize = 64;
+/// Dropped directive names kept per parsed policy; the rest are only counted.
+const DROPPED_DIRECTIVE_NAMES: usize = 4;
+/// Dropped-directive diagnostics one process emits. The same response policy
+/// is parsed at several sites, and a page can add meta policies at will.
+const DROPPED_DIRECTIVE_REPORTS: u32 = 16;
+static DROPPED_DIRECTIVE_REPORTED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Directives which "parse a serialized CSP" skipped because their token was
+/// not an ASCII string.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DroppedDirectives {
+    /// Escaped names of the first `DROPPED_DIRECTIVE_NAMES` of them.
+    names: Vec<String>,
+    count: usize,
+}
+
+/// The name of a dropped directive as printable ASCII of bounded length:
+/// every other code point, the backslash and the double quote are written as
+/// `\u{hex}`, and a name which does not fit ends in `...`.
+fn escaped_directive_name(name: &str) -> String {
+    let mut escaped = String::new();
+    for character in name.chars() {
+        let mut next = String::new();
+        if character.is_ascii_graphic() && !matches!(character, '\\' | '"') {
+            next.push(character);
+        } else {
+            next.push_str(&format!("\\u{{{:x}}}", character as u32));
+        }
+        if escaped.len() + next.len() > DROPPED_DIRECTIVE_NAME_BYTES - 3 {
+            escaped.push_str("...");
+            break;
+        }
+        escaped.push_str(&next);
+    }
+    escaped
+}
+
+/// Make a policy which lost a directive visible. The record carries fixed
+/// labels, counts and the bounded escaped names only; it is written to the
+/// optional native diagnostic sink and is never authority.
+fn report_dropped_directives(
+    source: &str,
+    disposition: CspDisposition,
+    kept: usize,
+    dropped: &DroppedDirectives,
+) {
+    use std::sync::atomic::Ordering;
+    if dropped.count == 0 || !crate::native_timing::enabled() {
+        return;
+    }
+    if DROPPED_DIRECTIVE_REPORTED
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reported| {
+            (reported < DROPPED_DIRECTIVE_REPORTS).then_some(reported + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    crate::native_timing::point(
+        "csp_non_ascii_directive_dropped",
+        serde_json::json!({
+            "delivery": match source {
+                "header" => "header",
+                "meta" => "meta",
+                _ => "other",
+            },
+            "disposition": match disposition {
+                CspDisposition::Enforce => "enforce",
+                CspDisposition::Report => "report",
+            },
+            "directives": dropped.names,
+            "dropped": dropped.count,
+            "kept": kept,
+        }),
+    );
+}
+
 fn parse_policy(serialized: &str, disposition: CspDisposition, source: &str) -> CspPolicy {
+    let mut dropped = DroppedDirectives::default();
+    let policy = parse_policy_collecting(serialized, disposition, source, &mut dropped);
+    report_dropped_directives(source, disposition, policy.directives.len(), &dropped);
+    policy
+}
+
+/// CSP3 "parse a serialized CSP". `dropped` receives the directives skipped
+/// for not being ASCII strings.
+fn parse_policy_collecting(
+    serialized: &str,
+    disposition: CspDisposition,
+    source: &str,
+    dropped: &mut DroppedDirectives,
+) -> CspPolicy {
     let mut directives = BTreeMap::new();
     for directive in serialized.split(';') {
         let mut tokens = directive.split_ascii_whitespace();
         let Some(name) = tokens.next() else { continue };
+        // A token which is not an ASCII string is skipped: that one directive,
+        // its name and all its values, is not part of the policy. The other
+        // directives of the policy are unaffected, and a later directive of
+        // the same name is not a duplicate of the skipped one.
+        // Deliberate deviation for `sandbox` only: dropping it would remove
+        // the sandbox altogether, so it is kept and its non-ASCII tokens are
+        // unknown flags that grant nothing (fail closed).
+        if !directive.is_ascii() && !name.eq_ignore_ascii_case("sandbox") {
+            dropped.count += 1;
+            if dropped.names.len() < DROPPED_DIRECTIVE_NAMES {
+                dropped.names.push(escaped_directive_name(name));
+            }
+            continue;
+        }
         let name = name.to_ascii_lowercase();
         let source_list = matches!(
             name.as_str(),
@@ -1779,6 +1927,8 @@ mod tests {
             && lower.allow_downloads && lower.allow_top_navigation
             && lower.allow_top_navigation_by_user_activation
             && lower.allow_top_navigation_to_custom_protocols);
+        // `sandbox` is kept even with a non-ASCII token (see `parse_policy`):
+        // the unknown tokens grant nothing, so the sandbox is the strictest.
         assert_eq!(flags("allow-ſcripts allow-same-orİgin"), super::SandboxFlags::default());
     }
 
@@ -2469,6 +2619,70 @@ mod tests {
     }
 
     #[test]
+    fn module_consumer_check_uses_the_elements_own_nonce_and_parser_metadata() {
+        let mut policies = CspPolicySet::new("https://app.example/");
+        policies.install(
+            "script-src 'strict-dynamic' 'nonce-good'",
+            CspDisposition::Enforce,
+            "header",
+        );
+        let url = "https://app.example/module.js";
+        // The modulepreload request itself: not parser-inserted, no nonce.
+        let mut preload = request(CspDestination::Script, url);
+        preload.parser_inserted = false;
+        preload.initiated_by_trusted_script = true;
+        assert!(policies.authorize(&preload).allowed);
+        // A nonce-less parser-inserted script element for the same URL.
+        let mut element = request(CspDestination::Script, url);
+        element.parser_inserted = true;
+        element.initiated_by_trusted_script = false;
+        let blocked = policies.authorize_module_consumer(&element, Some(url));
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.violations.len(), 1);
+        assert_eq!(blocked.violations[0].effective_directive, "script-src-elem");
+        assert_eq!(blocked.violations[0].blocked_uri, url);
+        element.nonce = Some("good".into());
+        let allowed = policies.authorize_module_consumer(&element, Some(url));
+        assert!(allowed.allowed);
+        assert!(allowed.violations.is_empty());
+        // A script-inserted element needs no nonce under strict-dynamic.
+        element.nonce = None;
+        element.parser_inserted = false;
+        element.initiated_by_trusted_script = true;
+        assert!(
+            policies
+                .authorize_module_consumer(&element, Some("https://other.example/final.js"))
+                .allowed
+        );
+
+        // Without strict-dynamic the entry's response URL is a redirect hop.
+        let mut hosts = CspPolicySet::new("https://app.example/");
+        hosts.install("script-src 'self'", CspDisposition::Enforce, "header");
+        let mut element = request(CspDestination::Script, url);
+        element.parser_inserted = true;
+        assert!(hosts.authorize_module_consumer(&element, Some(url)).allowed);
+        assert!(hosts.authorize_module_consumer(&element, None).allowed);
+        let redirected =
+            hosts.authorize_module_consumer(&element, Some("https://other.example/final.js"));
+        assert!(!redirected.allowed);
+        assert_eq!(redirected.violations.len(), 1);
+        assert_eq!(redirected.violations[0].blocked_uri, url);
+
+        // Sandboxed scripting never consumes an entry.
+        let mut sandboxed = CspPolicySet::new("https://app.example/");
+        sandboxed.install(
+            "sandbox allow-same-origin",
+            CspDisposition::Enforce,
+            "header",
+        );
+        assert!(
+            !sandboxed
+                .authorize_module_consumer(&element, Some(url))
+                .allowed
+        );
+    }
+
+    #[test]
     fn strict_dynamic_discards_hosts_only_for_script_like_requests() {
         for directive in [
             "script-src 'self' https: 'strict-dynamic' 'nonce-good'",
@@ -2557,13 +2771,7 @@ mod tests {
 
     #[test]
     fn trusted_policy_directive_names_require_tokens_but_wildcard_names_do_not() {
-        for name in [
-            "has?query",
-            "colon:name",
-            "nonascii-é",
-            "contains*star",
-            "$name",
-        ] {
+        for name in ["has?query", "colon:name", "contains*star", "$name"] {
             let policies = CspPolicySet::from_headers(
                 "https://app.test/",
                 &[(
@@ -2590,6 +2798,19 @@ mod tests {
             );
             assert!(policies.authorize_trusted_type_policy(name, false).allowed);
             assert!(policies.trusted_types().allows_policy(name, false));
+        }
+        // A non-ASCII directive is discarded as a whole, so it restricts no name.
+        let discarded = CspPolicySet::from_headers(
+            "https://app.test/",
+            &[(
+                "Content-Security-Policy".into(),
+                "trusted-types nonascii-é".into(),
+            )],
+        );
+        for name in ["nonascii-é", "other"] {
+            let decision = discarded.authorize_trusted_type_policy(name, false);
+            assert!(decision.allowed && decision.violations.is_empty());
+            assert!(discarded.trusted_types().allows_policy(name, true));
         }
         let report = CspPolicySet::from_headers(
             "https://app.test/",
@@ -4010,5 +4231,144 @@ mod javascript_navigation_tests {
         let result = csp.authorize(&request);
         assert!(result.allowed);
         assert_eq!(result.violations.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_directive_tests {
+    use super::*;
+
+    fn script() -> CspRequest {
+        CspRequest {
+            destination: CspDestination::Script,
+            url: "https://other.example/a.js".into(),
+            nonce: None,
+            inline_source: None,
+            parser_inserted: false,
+            initiated_by_trusted_script: false,
+        }
+    }
+
+    fn image() -> CspRequest {
+        CspRequest {
+            destination: CspDestination::Image,
+            ..script()
+        }
+    }
+
+    fn collect(serialized: &str) -> (CspPolicy, DroppedDirectives) {
+        let mut dropped = DroppedDirectives::default();
+        let policy =
+            parse_policy_collecting(serialized, CspDisposition::Enforce, "header", &mut dropped);
+        (policy, dropped)
+    }
+
+    #[test]
+    fn only_the_non_ascii_directive_is_dropped_and_it_is_named() {
+        let (policy, dropped) = collect(
+            "script-src 'none'; trusted-types pol\u{ed}tica 'allow-duplicates'; img-src 'self'",
+        );
+        assert_eq!(
+            policy.directives.keys().collect::<Vec<_>>(),
+            vec!["img-src", "script-src"]
+        );
+        assert_eq!(
+            dropped,
+            DroppedDirectives {
+                names: vec!["trusted-types".into()],
+                count: 1
+            }
+        );
+        // The original text is kept for violation reports.
+        assert!(policy.serialized.contains("pol\u{ed}tica"));
+        // Non-ASCII in the name, and non-ASCII white space, drop the directive too.
+        let (policy, dropped) =
+            collect("scr\u{ed}pt-src 'none';img-src\u{a0}'none';\u{a0};object-src 'none'");
+        assert_eq!(
+            policy.directives.keys().collect::<Vec<_>>(),
+            vec!["object-src"]
+        );
+        assert_eq!(
+            dropped.names,
+            vec!["scr\\u{ed}pt-src", "img-src\\u{a0}'none'", "\\u{a0}"]
+        );
+        assert_eq!(dropped.count, 3);
+        // A dropped directive is not the first of its name.
+        let (policy, dropped) = collect("img-src 'none' \u{e9}; IMG-SRC 'self'; img-src *");
+        assert_eq!(policy.directives["img-src"], vec!["'self'"]);
+        assert_eq!(dropped.count, 1);
+        // Empty tokens and ASCII policies are unchanged.
+        let (policy, dropped) = collect(" ;; script-src 'self' ;\t; img-src *");
+        assert_eq!(policy.directives.len(), 2);
+        assert_eq!(dropped, DroppedDirectives::default());
+    }
+
+    #[test]
+    fn dropped_directive_names_are_ascii_and_bounded() {
+        assert_eq!(escaped_directive_name("trusted-types"), "trusted-types");
+        assert_eq!(escaped_directive_name("a\"b\\c"), "a\\u{22}b\\u{5c}c");
+        assert_eq!(escaped_directive_name("\u{1f600}-src"), "\\u{1f600}-src");
+        for name in [
+            "x".repeat(500),
+            "\u{10ffff}".repeat(500),
+            "\u{7f}\u{0}".repeat(99),
+        ] {
+            let escaped = escaped_directive_name(&name);
+            assert!(escaped.len() <= DROPPED_DIRECTIVE_NAME_BYTES, "{escaped}");
+            assert!(escaped.bytes().all(|byte| byte.is_ascii_graphic()));
+            assert!(escaped.ends_with("..."));
+        }
+        let many = (0..40)
+            .map(|index| format!("d{index}-src \u{e9}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let (policy, dropped) = collect(&many);
+        assert!(policy.directives.is_empty());
+        assert_eq!(dropped.count, 40);
+        assert_eq!(dropped.names, vec!["d0-src", "d1-src", "d2-src", "d3-src"]);
+    }
+
+    #[test]
+    fn header_delivery_keeps_the_other_directives_and_policies() {
+        let set = CspPolicySet::from_headers(
+            "https://app.example/",
+            &[(
+                "content-security-policy".into(),
+                "trusted-types pol\u{ed}tica; script-src 'none', img-src 'none' \u{fc}".into(),
+            )],
+        );
+        // The dropped trusted-types directive no longer restricts policy names.
+        let trusted = set.trusted_types();
+        assert!(trusted.allows_policy("pol\u{ed}tica", false));
+        assert!(trusted.allows_policy("anything", false));
+        // The other directive of the same policy is still enforced.
+        assert!(!set.authorize(&script()).allowed);
+        // The second policy of the list lost its only directive.
+        assert!(set.authorize(&image()).allowed);
+        assert!(set.has_header_policy());
+        // Without the non-ASCII code point both directives are enforced.
+        let set = CspPolicySet::from_headers(
+            "https://app.example/",
+            &[(
+                "content-security-policy".into(),
+                "trusted-types politica; script-src 'none', img-src 'none'".into(),
+            )],
+        );
+        assert!(!set.trusted_types().allows_policy("anything", false));
+        assert!(set.trusted_types().allows_policy("politica", false));
+        assert!(!set.authorize(&image()).allowed);
+    }
+
+    #[test]
+    fn meta_delivery_keeps_the_other_directives() {
+        let serialized = "trusted-types pol\u{ed}tica; script-src 'none'; img-src 'none' \u{fc}";
+        let mut set = CspPolicySet::new("https://app.example/");
+        assert!(!set.contains_meta(serialized));
+        set.install_meta(serialized);
+        assert!(set.contains_meta(serialized));
+        assert!(set.trusted_types().allows_policy("anything", false));
+        assert!(!set.authorize(&script()).allowed);
+        assert!(set.authorize(&image()).allowed);
+        assert!(!set.has_header_policy());
     }
 }

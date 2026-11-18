@@ -41,9 +41,11 @@ impl PageState {
             (self.history.clone(),index)
         }else{self.prepare_navigation_history(url,history,generation)?};
         let mut job=RootDeparture{source_generation:self.document_generation,source_epoch:self.executable.as_ref().and_then(|page|page.native_navigation_load_epoch()),source_identity:self.executable.as_ref().and_then(|page|page.form_history_root_identity()),url:url.into(),cached,generation,history:entries,index,persisted:false,swap:None,hide:None,unload:None,unload_guards:Vec::new(),phase:0,source:None};
+        // Eligibility is decided in one place (runtime.rs); a reload never keeps its source.
+        let eligible=self.root_document_traversal_eligible();
         if let Some(executable)=self.executable.as_mut(){
             Self::check_navigation_operation(executable,&self.script_navigation_operation)?;
-            job.persisted=!matches!(history,HistoryUpdate::Reload)&&executable.document_load_complete()&&self.pending_navigation_response.is_none();
+            job.persisted=!matches!(history,HistoryUpdate::Reload)&&eligible;
             let disclose=!cross_origin_redirect&&executable.can_disclose_navigation_destination(url);
             if disclose{executable.stage_swap_destination(job.history[index].navigation.clone().ok_or(RuntimeError::HistoryBoundary)?).map_err(map_host_error)?;}
             let kind=match history{HistoryUpdate::Push=>"push",HistoryUpdate::Replace=>"replace",HistoryUpdate::Reload=>"reload",HistoryUpdate::Preserve(_)=>"traverse"};
@@ -138,10 +140,33 @@ mod retained_root_departure_tests {
         assert!(page.poll_root_departure(&mut job).unwrap());let interval=job.unload.as_ref().unwrap().unload_interval().unwrap();assert!(interval.0<=interval.1);
         assert!(page.poll_root_departure(&mut job).unwrap());assert_eq!(job.unload.as_ref().unwrap().unload_interval(),Some(interval));assert_eq!(page.executable.as_mut().unwrap().evaluate("departures.join(',')").unwrap(),"swap,hide,unload");
     }
-    #[test]fn persisted_departure_skips_unload_even_with_registered_handlers(){
+    #[test]fn persisted_departure_dispatches_no_unload(){
         let mut page=page();for _ in 0..32{page.executable.as_mut().unwrap().drain_tasks().unwrap();if page.executable.as_ref().unwrap().document_load_complete(){break;}}
-        page.executable.as_mut().unwrap().evaluate("addEventListener('unload',()=>departures.push('unexpected-unload'));'ready'").unwrap();
         let mut job=page.prepare_root_departure("https://departure.test/two",HistoryUpdate::Push,false,false).unwrap();assert!(job.persisted);assert!(page.poll_root_departure(&mut job).unwrap());assert!(job.unload.is_none());assert_eq!(page.executable.as_mut().unwrap().evaluate("departures.join(',')").unwrap(),"swap,hide");
+    }
+    #[test]fn unload_listener_or_no_store_response_makes_departure_nonpersisted(){
+        let mut page=page();for _ in 0..32{page.executable.as_mut().unwrap().drain_tasks().unwrap();if page.executable.as_ref().unwrap().document_load_complete(){break;}}
+        page.no_store_generation=Some(page.document_generation);
+        let job=page.prepare_root_departure("https://departure.test/two",HistoryUpdate::Push,false,false).unwrap();assert!(!job.persisted);
+        let mut page=self::page();for _ in 0..32{page.executable.as_mut().unwrap().drain_tasks().unwrap();if page.executable.as_ref().unwrap().document_load_complete(){break;}}
+        page.executable.as_mut().unwrap().evaluate("onunload=()=>departures.push('unload');'ready'").unwrap();
+        assert!(page.executable.as_ref().unwrap().has_unload_handlers());
+        let mut job=page.prepare_root_departure("https://departure.test/two",HistoryUpdate::Push,false,false).unwrap();assert!(!job.persisted);
+        for _ in 0..64{if page.poll_root_departure(&mut job).unwrap(){break;}}
+        assert_eq!(job.phase,3);assert_eq!(page.executable.as_mut().unwrap().evaluate("departures.join(',')").unwrap(),"swap,hide,unload");
+    }
+    #[test]fn traversal_eligibility_is_one_decision_for_departure_and_suspension(){
+        let mut page=page();for _ in 0..32{page.executable.as_mut().unwrap().drain_tasks().unwrap();if page.executable.as_ref().unwrap().document_load_complete(){break;}}
+        assert!(page.root_document_traversal_eligible());
+        page.no_store_generation=Some(page.document_generation+1);assert!(page.root_document_traversal_eligible());
+        page.no_store_generation=Some(page.document_generation);assert!(!page.root_document_traversal_eligible());
+        page.no_store_generation=None;
+        page.executable.as_mut().unwrap().evaluate("addEventListener('unload',()=>{});'ready'").unwrap();assert!(!page.root_document_traversal_eligible());
+        for (value,forbids) in [("no-store",true),("private, No-Store",true),("max-age=0,no-store ,must-revalidate",true),("no-cache",false),("no-storey",false),("",false)]{
+            assert_eq!(response_forbids_storage(&[("Cache-Control".into(),value.into())]),forbids,"{value}");
+        }
+        assert!(response_forbids_storage(&[("cache-control".into(),"no-cache".into()),("cache-control".into(),"no-store".into())]));
+        assert!(!response_forbids_storage(&[("pragma".into(),"no-store".into())]));
     }
     #[test]fn pagehide_ignores_destructive_writes_for_persisted_and_nonpersisted_departure(){
         for history in [HistoryUpdate::Push,HistoryUpdate::Reload]{

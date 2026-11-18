@@ -49,15 +49,10 @@ type Completion = (
     Result<(String, String, String, bool, String), HostError>,
     Option<ScriptSourceReservation>,
 );
-type FetchKey = (
-    RealmId,
-    u64,
-    u64,
-    String,
-    crate::ModuleType,
-    Option<String>,
-    bool,
-);
+// Parser provenance is not part of the key: a request is shared by URL, type
+// and captured policy, and every script element that takes a shared or
+// retained result is checked on its own (`authorize_consumer`).
+type FetchKey = (RealmId, u64, u64, String, crate::ModuleType, Option<String>);
 pub(crate) type SharedFetchRegistry = Rc<RefCell<BTreeMap<FetchKey, std::rc::Weak<SharedFetch>>>>;
 pub(crate) struct SharedFetch {
     request: Option<Fetch>,
@@ -188,6 +183,13 @@ pub(crate) struct ModuleGraphLoad {
     cache_root: bool,
     pub(crate) error_token: Option<u64>,
     error_leases: Vec<crate::host::ModuleGraphErrorLease>,
+    // The root requested by a script element, if any.
+    consumer: Option<(String, crate::ModuleType)>,
+    // That root's request once it was satisfied by the module map or by
+    // another graph's request instead of a request of its own.
+    consumer_fetch: Option<Fetch>,
+    // The element's own request check for such a result, made once.
+    consumer_decision: Option<bool>,
 }
 impl ModuleGraphLoad {
     #[cfg(test)]
@@ -276,6 +278,9 @@ impl ModuleGraphLoad {
             cache_root: requested.is_some(),
             error_token: None,
             error_leases: Vec::new(),
+            consumer: None,
+            consumer_fetch: None,
+            consumer_decision: None,
         })
     }
     pub(crate) fn external_root(params: ExternalModuleRootInput<'_>) -> Result<Self, HostError> {
@@ -338,6 +343,7 @@ impl ModuleGraphLoad {
         })?;
         graph.source_only = true;
         graph.stable_document_identity = false;
+        graph.consumer = Some((requested.to_owned(), crate::ModuleType::JavaScript));
         if let Some(nonce) = &nonce {
             let reservation = ScriptSourceReservation::reserve(&graph.budget, nonce.len())
                 .ok_or_else(|| Self::limit("module request nonce bytes"))?;
@@ -366,8 +372,45 @@ impl ModuleGraphLoad {
         if let Some(fetch) = self.fetches.front_mut() {
             fetch.nonce = nonce;
             fetch.parser_inserted = parser_inserted;
+            self.consumer = Some((fetch.url.clone(), fetch.kind));
         }
         Ok(self)
+    }
+    /// Root of a `modulepreload` link. HTML gives its request parser metadata
+    /// "not-parser-inserted" even when the parser created the link, and a
+    /// preload is not a script element: it fills the module map and runs
+    /// nothing, so it is never a consumer.
+    pub(crate) fn with_preload_request_metadata(
+        self,
+        nonce: Option<String>,
+    ) -> Result<Self, HostError> {
+        let mut graph = self.with_root_request_metadata(nonce, false)?;
+        graph.consumer = None;
+        Ok(graph)
+    }
+    fn is_consumer_root(&self, url: &str, kind: crate::ModuleType) -> bool {
+        self.consumer
+            .as_ref()
+            .is_some_and(|(consumer, consumer_kind)| consumer == url && *consumer_kind == kind)
+    }
+    /// The script element's own request check for a module script it did not
+    /// request itself (`response` is that script's response URL). Asked once:
+    /// a retried poll must not report a second violation.
+    fn authorize_consumer(
+        &mut self,
+        host: &RawV8Host,
+        backend: &ModuleGraphBackend,
+        response: &str,
+    ) -> Result<bool, HostError> {
+        if let Some(decision) = self.consumer_decision {
+            return Ok(decision);
+        }
+        let Some(fetch) = &self.consumer_fetch else {
+            return Ok(true);
+        };
+        let decision = backend.authorize_module_consumer(host, fetch, response)?;
+        self.consumer_decision = Some(decision);
+        Ok(decision)
     }
     pub(crate) fn parser_inserted_root(mut self) -> Self {
         if let Some(fetch) = self.fetches.front_mut() {
@@ -415,7 +458,6 @@ impl ModuleGraphLoad {
                                     self.owned_backend
                                         .as_ref()
                                         .and_then(ModuleGraphBackend::script_policy),
-                                    fetch.parser_inserted,
                                 ))
                                 .is_some_and(|fetch| fetch.strong_count() != 0)
                         })
@@ -583,7 +625,25 @@ impl ModuleGraphLoad {
             } else {
                 host.retained_typed_module_fetch(url, *kind).is_some()
             };
-            if cached {
+            // A script element whose request was refused must learn that even
+            // when another request has published the module in the meantime.
+            let refused = self
+                .consumer
+                .as_ref()
+                .is_some_and(|(consumer, consumer_kind)| consumer == url && consumer_kind == kind)
+                && fetch
+                    .completion
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, _, result, _)| {
+                        matches!(
+                            result,
+                            Err(HostError::ScriptLoad(
+                                ScriptLoadFailure::Fetch(_) | ScriptLoadFailure::Integrity(_)
+                            ))
+                        )
+                    });
+            if cached && !refused {
                 // The normal completion path adopts the authoritative cache;
                 // do not copy an already published shared response body.
                 self.received.push_back((
@@ -626,8 +686,28 @@ impl ModuleGraphLoad {
                 } else {
                     host.retained_typed_module_fetch(requested, *kind)
                 };
+                let consumer = self.is_consumer_root(requested, *kind);
+                if consumer
+                    && retained.is_some()
+                    && matches!(
+                        result,
+                        Err(HostError::ScriptLoad(
+                            ScriptLoadFailure::Fetch(_) | ScriptLoadFailure::Integrity(_)
+                        ))
+                    )
+                {
+                    // The element's request (its own, or the one it joined)
+                    // was refused. A module that another request published
+                    // must not run for this element; the map keeps its entry.
+                    self.fetch_failed = true;
+                    return Ok(());
+                }
                 if let Some(retained) = retained {
                     if let Some((url, source)) = retained {
+                        if consumer && !self.authorize_consumer(host, backend, &url)? {
+                            self.fetch_failed = true;
+                            return Ok(());
+                        }
                         if *kind == crate::ModuleType::JavaScript {
                             if !self.source_only {
                                 self.retain_source(url, source, None)?;
@@ -660,6 +740,12 @@ impl ModuleGraphLoad {
                     }
                     Err(error) => return Err(infrastructure(error)),
                     Ok((requested, url, source, include, policy)) => {
+                        // A joined request was checked with its owner's nonce
+                        // and parser metadata, not this element's.
+                        if consumer && !self.authorize_consumer(host, backend, url)? {
+                            self.fetch_failed = true;
+                            return Ok(());
+                        }
                         #[cfg(test)]
                         graph_publication_failure(1)?;
                         if *kind != crate::ModuleType::JavaScript {
@@ -915,6 +1001,24 @@ impl ModuleGraphLoad {
             };
             if let Some(retained) = retained {
                 if let Some((url, source)) = retained {
+                    // A module map hit sends no request, so the element's
+                    // request check has not happened yet.
+                    if self.is_consumer_root(&fetch.url, fetch.kind) {
+                        if self.consumer_fetch.is_none() {
+                            self.consumer_fetch = Some(fetch.clone());
+                        }
+                        match self.authorize_consumer(host, backend, &url) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.fetch_failed = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                self.fetches.push_front(fetch);
+                                return Err(error);
+                            }
+                        }
+                    }
                     let retained = if fetch.kind == crate::ModuleType::JavaScript {
                         if self.source_only {
                             Ok(())
@@ -943,7 +1047,6 @@ impl ModuleGraphLoad {
                 fetch.url.clone(),
                 fetch.kind,
                 backend.script_policy(),
-                fetch.parser_inserted,
             );
             let existing = self
                 .registry
@@ -953,6 +1056,12 @@ impl ModuleGraphLoad {
             if let Some(existing) = existing {
                 if fetch.render_blocking {
                     existing.render_status.promote();
+                }
+                // The joined request carries its owner's nonce and parser
+                // metadata. Keep this element's own for the check made when
+                // the shared result arrives.
+                if self.is_consumer_root(&fetch.url, fetch.kind) && self.consumer_fetch.is_none() {
+                    self.consumer_fetch = Some(fetch.clone());
                 }
                 self.active.insert((fetch.url, fetch.kind), existing);
                 continue;
@@ -1646,7 +1755,6 @@ mod tests {
                 url.into(),
                 crate::ModuleType::JavaScript,
                 None,
-                false,
             ),
             Rc::downgrade(&fetch),
         );
@@ -1676,7 +1784,7 @@ mod tests {
         assert_eq!(slots.load(Ordering::Acquire), 8);
     }
     #[test]
-    fn pending_fetch_registry_separates_captured_policy_and_parser_provenance() {
+    fn pending_fetch_registry_separates_captured_policy_but_not_parser_provenance() {
         let host = host();
         let realm = host.active_realm();
         let generation = host.realm_descriptor(realm).unwrap().document_generation;
@@ -1692,7 +1800,6 @@ mod tests {
                 url.into(),
                 crate::ModuleType::JavaScript,
                 Some("native-policy-earlier".into()),
-                true,
             ),
             Rc::downgrade(&fetch),
         );
@@ -1706,7 +1813,6 @@ mod tests {
                     url.into(),
                     crate::ModuleType::JavaScript,
                     Some("native-policy-later".into()),
-                    true
                 ))
                 .is_none()
         );
@@ -1720,9 +1826,9 @@ mod tests {
                     url.into(),
                     crate::ModuleType::JavaScript,
                     Some("native-policy-earlier".into()),
-                    false
                 ))
-                .is_none()
+                .is_some(),
+            "parser provenance is checked per script element, not by the key"
         );
         let graph = ModuleGraphLoad::external_source(ExternalModuleSourceInput {
             requested: url,
@@ -1738,6 +1844,272 @@ mod tests {
         .unwrap()
         .parser_inserted_root();
         assert!(graph.fetches.front().unwrap().parser_inserted);
+        assert!(graph.is_consumer_root(url, crate::ModuleType::JavaScript));
+    }
+
+    fn strict_dynamic_backend(
+        sources: &[(&str, &str)],
+    ) -> (ModuleGraphBackend, Arc<ScriptCspReports>) {
+        let policy = crate::csp::CspPolicySet::from_headers(
+            "https://example.test/",
+            &[(
+                "content-security-policy".into(),
+                "script-src 'strict-dynamic' 'nonce-good'".into(),
+            )],
+        );
+        let snapshot = oryn_js::v8_bindings::ScriptPolicySnapshot::new(
+            serde_json::to_string(&policy).unwrap(),
+            policy,
+        )
+        .unwrap();
+        let reports = Arc::new(ScriptCspReports::default());
+        (
+            ModuleGraphBackend::Sources(
+                Arc::new(
+                    sources
+                        .iter()
+                        .map(|(url, source)| ((*url).to_owned(), (*source).to_owned()))
+                        .collect(),
+                ),
+                Some(snapshot),
+                reports.clone(),
+            ),
+            reports,
+        )
+    }
+    fn script_element_source(
+        url: &str,
+        nonce: Option<&str>,
+        parser_inserted: bool,
+        registry: SharedFetchRegistry,
+    ) -> ModuleGraphLoad {
+        let graph = ModuleGraphLoad::external_source(ExternalModuleSourceInput {
+            requested: url,
+            parent: "https://example.test/",
+            include: false,
+            policy: "",
+            integrity: None,
+            nonce: nonce.map(str::to_owned),
+            budget: Default::default(),
+            slots: Default::default(),
+            registry,
+        })
+        .unwrap();
+        if parser_inserted {
+            graph.parser_inserted_root()
+        } else {
+            graph
+        }
+    }
+    fn drive(
+        graph: &mut ModuleGraphLoad,
+        host: &mut RawV8Host,
+        backend: &ModuleGraphBackend,
+    ) -> Result<bool, HostError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match graph.poll_with_backend(host, backend, &mut BTreeMap::new()) {
+                Ok(false) => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                done => return done,
+            }
+        }
+    }
+    #[test]
+    fn modulepreload_fills_the_map_but_each_script_element_passes_its_own_check() {
+        let mut host = host();
+        let url = "https://example.test/preloaded.js";
+        let (backend, reports) = strict_dynamic_backend(&[(url, "export {};")]);
+        // The preload request is "not-parser-inserted": strict-dynamic allows
+        // it without a nonce, and it only fills the module map.
+        let mut preload = ModuleGraphLoad::external_root(ExternalModuleRootInput {
+            requested: url,
+            parent: "https://example.test/",
+            kind: crate::ModuleType::JavaScript,
+            include: false,
+            policy: "",
+            integrity: None,
+            budget: Default::default(),
+            slots: Default::default(),
+            registry: Default::default(),
+        })
+        .unwrap()
+        .with_preload_request_metadata(None)
+        .unwrap();
+        assert!(preload.consumer.is_none());
+        assert!(!preload.fetches.front().unwrap().parser_inserted);
+        assert!(drive(&mut preload, &mut host, &backend).unwrap());
+        assert!(host.retained_module_fetch(url).flatten().is_some());
+        assert!(reports.take().unwrap().is_empty());
+
+        // A nonce-less parser-inserted script element for the preloaded URL
+        // sends no request, and is still refused, with one violation.
+        let mut blocked = script_element_source(url, None, true, Default::default());
+        assert!(matches!(
+            drive(&mut blocked, &mut host, &backend),
+            Err(HostError::ScriptLoad(ScriptLoadFailure::Fetch(_)))
+        ));
+        assert!(blocked.active.is_empty());
+        let violations = reports.take().unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].effective_directive, "script-src-elem");
+        assert_eq!(violations[0].blocked_uri, url);
+        // A retried poll fails the same way without a second violation.
+        assert!(
+            blocked
+                .poll_with_backend(&mut host, &backend, &mut BTreeMap::new())
+                .is_err()
+        );
+        assert!(reports.take().unwrap().is_empty());
+        // The refusal belongs to the element; the module map keeps its entry.
+        assert!(host.retained_module_fetch(url).flatten().is_some());
+
+        // A nonced parser-inserted element, and a script-inserted element
+        // without a nonce, both take the preloaded module.
+        for (nonce, parser_inserted) in [(Some("good"), true), (None, false)] {
+            let mut allowed =
+                script_element_source(url, nonce, parser_inserted, Default::default());
+            assert!(drive(&mut allowed, &mut host, &backend).unwrap());
+            assert_eq!(allowed.consumer_decision, Some(true));
+            assert!(reports.take().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn script_element_joining_another_request_is_checked_when_the_result_arrives() {
+        for (nonce, published, allowed) in [
+            (None, false, false),
+            (None, true, false),
+            (Some("good"), false, true),
+            (Some("good"), true, true),
+        ] {
+            let mut host = host();
+            let realm = host.active_realm();
+            let generation = host.realm_descriptor(realm).unwrap().document_generation;
+            let stream = host.document_stream_epoch(realm).unwrap();
+            let epoch = host.document_authority_epoch(realm).unwrap_or(stream);
+            let url = "https://example.test/joined.js";
+            let source = "export {};";
+            let (backend, reports) = strict_dynamic_backend(&[]);
+            // Another graph's request for the URL (a modulepreload) is in flight.
+            let (fetch, sender) = shared_fetch();
+            let registry: SharedFetchRegistry = Default::default();
+            registry.borrow_mut().insert(
+                (
+                    realm,
+                    generation,
+                    epoch,
+                    url.into(),
+                    crate::ModuleType::JavaScript,
+                    backend.script_policy(),
+                ),
+                Rc::downgrade(&fetch),
+            );
+            let mut graph = script_element_source(url, nonce, true, registry);
+            assert!(
+                !graph
+                    .poll_with_backend(&mut host, &backend, &mut BTreeMap::new())
+                    .unwrap()
+            );
+            assert!(Rc::ptr_eq(
+                graph
+                    .active
+                    .get(&(url.into(), crate::ModuleType::JavaScript))
+                    .unwrap(),
+                &fetch
+            ));
+            assert!(graph.consumer_fetch.is_some());
+            assert!(reports.take().unwrap().is_empty());
+            if published {
+                // The request's owner published its result first.
+                host.retain_verified_module_fetch(url, url, source).unwrap();
+            }
+            sender
+                .send((
+                    url.into(),
+                    crate::ModuleType::JavaScript,
+                    Ok((url.into(), url.into(), source.into(), false, String::new())),
+                    None,
+                ))
+                .unwrap();
+            let result = drive(&mut graph, &mut host, &backend);
+            let violations = reports.take().unwrap();
+            if allowed {
+                assert!(result.unwrap(), "{nonce:?} {published}");
+                assert!(violations.is_empty());
+                assert!(host.retained_module_fetch(url).flatten().is_some());
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(HostError::ScriptLoad(ScriptLoadFailure::Fetch(_)))
+                    ),
+                    "{nonce:?} {published}"
+                );
+                assert_eq!(violations.len(), 1);
+                assert_eq!(violations[0].effective_directive, "script-src-elem");
+                // The refused element publishes nothing itself.
+                assert_eq!(
+                    host.retained_module_fetch(url).flatten().is_some(),
+                    published
+                );
+            }
+        }
+    }
+    #[test]
+    fn refused_script_element_request_never_adopts_another_requests_module() {
+        let mut host = host();
+        let url = "https://example.test/refused.js";
+        let backend = ModuleGraphBackend::Sources(Default::default(), None, Default::default());
+        let refusal = || {
+            (
+                url.to_owned(),
+                crate::ModuleType::JavaScript,
+                Err(HostError::ScriptLoad(ScriptLoadFailure::Fetch(
+                    "module blocked by Content-Security-Policy".into(),
+                ))),
+                None,
+            )
+        };
+        // A modulepreload published the module while the element's own
+        // request was refused.
+        host.retain_verified_module_fetch(url, url, "export {};")
+            .unwrap();
+        let mut element = script_element_source(url, None, true, Default::default());
+        element.fetches.clear();
+        let (fetch, sender) = shared_fetch();
+        element
+            .active
+            .insert((url.into(), crate::ModuleType::JavaScript), fetch);
+        sender.send(refusal()).unwrap();
+        assert!(matches!(
+            element.poll_with_backend(&mut host, &backend, &mut BTreeMap::new()),
+            Err(HostError::ScriptLoad(ScriptLoadFailure::Fetch(_)))
+        ));
+        assert!(host.retained_module_fetch(url).flatten().is_some());
+
+        // A root that is not a script element (import(), a preload) keeps the
+        // module-map rule: the first published result is the result.
+        let mut import = ModuleGraphLoad::external_root(ExternalModuleRootInput {
+            requested: url,
+            parent: "https://example.test/",
+            kind: crate::ModuleType::JavaScript,
+            include: false,
+            policy: "",
+            integrity: None,
+            budget: Default::default(),
+            slots: Default::default(),
+            registry: Default::default(),
+        })
+        .unwrap();
+        import.fetches.clear();
+        let (fetch, sender) = shared_fetch();
+        import
+            .active
+            .insert((url.into(), crate::ModuleType::JavaScript), fetch);
+        sender.send(refusal()).unwrap();
+        assert!(drive(&mut import, &mut host, &backend).unwrap());
     }
 
     #[test]
@@ -1757,7 +2129,6 @@ mod tests {
                 url.into(),
                 crate::ModuleType::JavaScript,
                 None,
-                false,
             ),
             (
                 realm,
@@ -1766,7 +2137,6 @@ mod tests {
                 url.into(),
                 crate::ModuleType::JavaScript,
                 None,
-                false,
             ),
             (
                 realm,
@@ -1775,7 +2145,6 @@ mod tests {
                 url.into(),
                 crate::ModuleType::Json,
                 None,
-                false,
             ),
         ] {
             registry.borrow_mut().insert(key, Rc::downgrade(&fetch));

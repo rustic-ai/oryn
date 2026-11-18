@@ -840,6 +840,19 @@ impl ServiceRegistry {
                     Vec::new()
                 };
                 drop(state);
+                let messages: Vec<ClientMessage> = messages;
+                match &owner {
+                    AgentOwner::Window { page, .. } => crate::agent_timing::client_messages_taken(
+                        Some(page.0),
+                        None,
+                        messages.len(),
+                    ),
+                    AgentOwner::Agent(agent) => crate::agent_timing::client_messages_taken(
+                        None,
+                        Some(agent.0),
+                        messages.len(),
+                    ),
+                }
                 Ok(ServiceResponse::Snapshot(ContainerSnapshot {
                     controller,
                     registrations,
@@ -1177,6 +1190,7 @@ impl ServiceRegistry {
         self.publish_local_job_result(group, result);
     }
     fn publish_local_job_result(&self, group: u64, result: Result<ServiceResult, WorkerError>) {
+        crate::agent_timing::service_job_published(group, result.as_ref().map(|_| ()));
         if let Ok(mut state) = self.state() {
             if let Some(job) = state.equivalent_jobs.get_mut(&group) {
                 job.settled = true;
@@ -3363,7 +3377,17 @@ impl ServiceRegistry {
                 origin: bootstrap.origin.serialized,
                 value,
             });
+        let queued = state
+            .messages
+            .get(&owner)
+            .map_or(0, |messages| messages.len());
         drop(state);
+        let page = if let AgentOwner::Window { page, .. } = &owner {
+            Some(page.0)
+        } else {
+            None
+        };
+        crate::agent_timing::client_message_queued(agent.0, page, queued, page.is_some());
         if let AgentOwner::Window { page, .. } = owner {
             context.wake_context_events(page);
         }
@@ -3461,7 +3485,17 @@ impl ServiceRegistry {
                 origin: bootstrap.origin.serialized,
                 value,
             });
+        let queued = state
+            .messages
+            .get(&owner)
+            .map_or(0, |messages| messages.len());
         drop(state);
+        let page = if let AgentOwner::Window { page, .. } = &owner {
+            Some(page.0)
+        } else {
+            None
+        };
+        crate::agent_timing::client_message_queued(agent.0, page, queued, page.is_some());
         if let AgentOwner::Window { page, .. } = owner {
             context.wake_context_events(page);
         }
@@ -3616,6 +3650,41 @@ impl ServiceRegistry {
         self.dispatch_reserved_admitted(command, id, source_owner, lease, cancel, false)
     }
     fn dispatch_reserved_admitted(
+        &self,
+        command: AgentCommand,
+        id: u64,
+        source_owner: Option<&AgentOwner>,
+        lease: ServiceEventLease,
+        cancel: Option<&dyn Fn() -> bool>,
+        profile_admitted: bool,
+    ) -> Result<AgentEvent, WorkerError> {
+        // Diagnostic envelope only: the outcome is returned unchanged.
+        let label = crate::agent_timing::service_command_label(&command);
+        let agent = lease.agent.0;
+        let started = Instant::now();
+        let outcome = self.dispatch_reserved_untimed(
+            command,
+            id,
+            source_owner,
+            lease,
+            cancel,
+            profile_admitted,
+        );
+        crate::agent_timing::service_event_finished(
+            agent,
+            id,
+            label,
+            started.elapsed(),
+            match &outcome {
+                Ok(AgentEvent::LifecycleFinished { .. }) => Ok("finished"),
+                Ok(AgentEvent::FetchFallback { .. }) => Ok("fallback"),
+                Ok(_) => Ok("response"),
+                Err(failure) => Err(failure),
+            },
+        );
+        outcome
+    }
+    fn dispatch_reserved_untimed(
         &self,
         command: AgentCommand,
         id: u64,

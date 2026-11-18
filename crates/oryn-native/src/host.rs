@@ -173,6 +173,11 @@ pub enum HostError {
 /// Display text of `oryn_js::v8_bindings::V8BindingError::JavaScriptException`.
 const PENDING_JAVASCRIPT_EXCEPTION_TEXT: &str = "JavaScript argument conversion threw";
 
+/// Display text of a lookup of a platform object id which has no record (the
+/// binding reports it as an allocation failure). Like a pending exception it
+/// reads the same at each of its many lookup sites.
+const MISSING_PLATFORM_OBJECT_TEXT: &str = "V8 failed to allocate platform object record";
+
 /// Stringify a failure from a native (non-callback) entry point.
 ///
 /// A pending JavaScript exception carries no detail of its own: its text is
@@ -183,7 +188,7 @@ const PENDING_JAVASCRIPT_EXCEPTION_TEXT: &str = "JavaScript argument conversion 
 #[track_caller]
 pub(crate) fn host_execution_error(error: &dyn std::fmt::Display) -> HostError {
     let detail = error.to_string();
-    if detail == PENDING_JAVASCRIPT_EXCEPTION_TEXT {
+    if detail == PENDING_JAVASCRIPT_EXCEPTION_TEXT || detail == MISSING_PLATFORM_OBJECT_TEXT {
         let caller = std::panic::Location::caller();
         return HostError::Execution(format!(
             "{detail} (native caller {}:{})",
@@ -217,6 +222,17 @@ mod host_execution_error_tests {
                 if detail.starts_with(PENDING_JAVASCRIPT_EXCEPTION_TEXT)
                     && detail.contains(file!())),
             "{through_closure:?}"
+        );
+        let line = line!() + 1;
+        let missing = host_execution_error(&super::MISSING_PLATFORM_OBJECT_TEXT);
+        let expected = format!(
+            "{} (native caller {}:{line})",
+            super::MISSING_PLATFORM_OBJECT_TEXT,
+            file!()
+        );
+        assert!(
+            matches!(&missing, HostError::Execution(detail) if *detail == expected),
+            "{missing:?}"
         );
         let plain = host_execution_error(&"generated binding X.y is not implemented");
         assert!(
@@ -7151,6 +7167,13 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             self.binding_states
                 .get(&realm)
                 .is_some_and(|state| state.document_load_stopped())
+        }
+
+        /// A registered unload listener or handler on this realm's Window.
+        pub fn realm_has_unload_handlers(&self, realm: RealmId) -> bool {
+            self.binding_states
+                .get(&realm)
+                .is_some_and(|state| state.has_unload_handlers())
         }
 
         pub fn stop_pending_document_load(&self, realm: RealmId) -> Result<(), HostError> {
@@ -18098,7 +18121,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 let manifest=serde_json::json!({"base":"063173bb0ceb6b2eb09a96ffc66ccf905bcad90a","destination":"oryn-roadmap-next","owner":"root/range_performance","state":"started; outer run_owned settlement required","child_modes":["enabled","absent"]});
                 std::fs::write(attempt.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
                 let path=attempt.join("events.jsonl");
-                let file=std::fs::OpenOptions::new().read(true).append(true).create_new(true).mode(0o600).open(&path).unwrap();
+                let file=std::fs::OpenOptions::new().append(true).create_new(true).mode(0o600).open(&path).unwrap();
                 let duplicate=unsafe{libc::fcntl(file.as_raw_fd(),libc::F_DUPFD_CLOEXEC,64)};
                 assert!(duplicate>=64);
                 let source=unsafe{std::fs::File::from_raw_fd(duplicate)};

@@ -1173,6 +1173,20 @@ pub enum ContextServiceRequest {
         source: String,
         nonce: Option<String>,
     },
+    /// A script element is about to take a module script from its document's
+    /// module map, or from another element's request, without a request of
+    /// its own (for example after a modulepreload). The parent runs the
+    /// request check that request would have had. Decision and violation
+    /// reports only: nothing is fetched and no authority is issued.
+    AuthorizeModuleScriptConsumer {
+        page_id: PageId,
+        creator: oryn_js::worker_wire::Creator,
+        #[serde(default)]
+        script_policy: Option<String>,
+        request: crate::csp::CspRequest,
+        #[serde(default)]
+        response_url: Option<String>,
+    },
     WebSocketOpen {
         #[serde(default)]
         request_id: u64,
@@ -1543,6 +1557,7 @@ impl ContextServiceRequest {
             Self::AuthorizeTrustedTypes { .. } => "AuthorizeTrustedTypes",
             Self::AuthorizeInlineStyle { .. } => "AuthorizeInlineStyle",
             Self::AuthorizeInlineScript { .. } => "AuthorizeInlineScript",
+            Self::AuthorizeModuleScriptConsumer { .. } => "AuthorizeModuleScriptConsumer",
             Self::WebSocketOpen { .. } => "WebSocketOpen",
             Self::WebSocketSend { .. } => "WebSocketSend",
             Self::WebSocketPoll { .. } => "WebSocketPoll",
@@ -7420,18 +7435,30 @@ impl ParentContextService {
                     });
                 }
                 // The page scheme list is unchanged. A destination it refuses
-                // (blob:, data:, ...) is the opening script's own result: no
+                // (data:, ...) is the opening script's own result: no
                 // page is created and no navigation is queued, exactly as for
                 // the other popup denials above. It is not a failure of the
                 // opener's realm or of the command that is loading it.
+                // The one addition is a blob: URL of Window.open or a link
+                // whose entry the opening document itself can read now. That
+                // entry, resolved once here, also decides the forced-noopener
+                // rule and is what the new page is given.
+                let mut blob_open = None;
                 if let Some(url) = &url
                     && let Err(error) = self
                         .context_owner()?
                         .validate_page_url(self.source_page_id, url)
                 {
-                    return Ok(ContextServiceResponse::PageDenied {
-                        reason: error.to_string(),
-                    });
+                    blob_open = if post.is_none() && form_authority.is_none() {
+                        context_owner.resolve_blob_page_open(opener_page_id, &creator, url)
+                    } else {
+                        None
+                    };
+                    if blob_open.is_none() {
+                        return Ok(ContextServiceResponse::PageDenied {
+                            reason: error.to_string(),
+                        });
+                    }
                 }
                 if let Some(resource) = &post {
                     if url
@@ -7466,6 +7493,7 @@ impl ParentContextService {
                     }
                 }
                 if let Some((existing, frame)) = existing {
+                    let selected_by_receipt = selected_target.is_some();
                     let selected_target = Some(match selected_target {
                         Some(receipt) => receipt,
                         None => {
@@ -7500,7 +7528,7 @@ impl ParentContextService {
                         },
                         None => context_owner.root_navigation_creator(existing)?,
                     };
-                    let allowed = if let Some(source) = &document_source {
+                    let mut allowed = if let Some(source) = &document_source {
                         context_owner
                             .document_target_navigation_allowed(existing, source, &target)?
                     } else {
@@ -7511,6 +7539,25 @@ impl ParentContextService {
                             &target,
                         )?
                     };
+                    // The creating Document's first navigation of the noopener
+                    // page it selected with deferred navigation. Only the
+                    // parent's own one-shot grant on that page admits it.
+                    if !allowed
+                        && selected_by_receipt
+                        && frame.is_none()
+                        && !defer_navigation
+                        && let Some(source) = &document_source
+                        && let Some(url) = url.as_deref()
+                    {
+                        allowed = context_owner.admit_initial_navigation_request(
+                            opener_page_id,
+                            source,
+                            existing,
+                            &target,
+                            url,
+                            link_navigation,
+                        )?;
+                    }
                     if !allowed {
                         return Ok(ContextServiceResponse::PageDenied {
                             reason: "native sandbox target navigation denied".into(),
@@ -7647,6 +7694,13 @@ impl ParentContextService {
                         noopener,
                     )?
                 };
+                let noopener = noopener
+                    || match &blob_open {
+                        Some(open) => {
+                            context_owner.blob_page_open_forces_noopener(opener_page_id, open)?
+                        }
+                        None => false,
+                    };
                 let target_name = if force_blank || target_name.eq_ignore_ascii_case("_blank") {
                     String::new()
                 } else {
@@ -7671,6 +7725,26 @@ impl ParentContextService {
                 };
                 if defer_navigation {
                     context_owner.native_initial_document_creator(page.page_id())?;
+                }
+                // HTML has the creating Document navigate the noopener page
+                // it cannot reach afterwards. Record that one navigation on
+                // the new page; nothing is handed to either worker.
+                if noopener && let Some(source) = &document_source {
+                    if defer_navigation {
+                        context_owner.mint_initial_navigation_grant(
+                            opener_page_id,
+                            source,
+                            page.page_id(),
+                            None,
+                        );
+                    } else if link_navigation && let Some(url) = initial_url.as_deref() {
+                        context_owner.mint_initial_navigation_grant(
+                            opener_page_id,
+                            source,
+                            page.page_id(),
+                            Some(url),
+                        );
+                    }
                 }
                 let opener_scope = StorageScope {
                     origin: opener_origin.clone(),
@@ -7785,6 +7859,13 @@ impl ParentContextService {
                                 .transpose()?,
                         )?;
                     }
+                    if let Some(open) = blob_open.take() {
+                        context_owner.attach_blob_open_capture(open, page.page_id(), true);
+                    }
+                } else if related_navigation_url.is_some()
+                    && let Some(open) = blob_open.take()
+                {
+                    context_owner.attach_blob_open_capture(open, page.page_id(), false);
                 }
                 Ok(ContextServiceResponse::PageOpened {
                     blank_prerender: None,
@@ -8775,6 +8856,19 @@ impl ParentContextService {
                 script_policy: script_policy.as_deref(),
                 speculation_rules,
             }),
+            ContextServiceRequest::AuthorizeModuleScriptConsumer {
+                page_id,
+                creator,
+                script_policy,
+                request,
+                response_url,
+            } => self.authorize_module_script_consumer(
+                page_id,
+                &creator,
+                script_policy.as_deref(),
+                &request,
+                response_url.as_deref(),
+            ),
             ContextServiceRequest::WebSocketOpen {
                 request_id,
                 page_id,
@@ -9263,7 +9357,11 @@ impl ParentContextService {
                 // behind the same native ownership, CSP, stream quota and
                 // cancellation checks as HTTP without sending them to a socket
                 // broker or requiring a CORS preflight for an opaque origin.
-                if method != "GET" {
+                // Fetch scheme fetch: only the blob: branch requires GET. The
+                // data: branch has no method condition and answers every
+                // method from the URL itself. The request body is neither
+                // consumed nor forwarded here: no broker is contacted.
+                if target.scheme() == "blob" && method != "GET" {
                     return Err(RuntimeError::Network("local resource requires GET".into()));
                 }
                 let (status, local_headers, bytes) = if target.scheme() == "blob" {
@@ -9325,6 +9423,10 @@ impl ParentContextService {
                         resource: "decoded data URL response body".into(),
                     });
                 }
+                // A HEAD response has a null body (Fetch main fetch). Only a
+                // data: URL reaches here with HEAD; its headers still describe
+                // the decoded representation, as an HTTP HEAD response does.
+                let bytes = if method == "HEAD" { Vec::new() } else { bytes };
                 let length = bytes.len();
                 let (sender, events) = tokio::sync::mpsc::channel(2);
                 sender
@@ -10645,6 +10747,66 @@ impl ParentContextService {
             speculation_rules: false,
         })
     }
+    /// The request check of a script element that consumes an existing module
+    /// map entry, made with the element's own nonce and parser metadata
+    /// against the policy its own request would have used (the captured
+    /// policy, else the document's current one).
+    fn authorize_module_script_consumer(
+        &self,
+        page_id: PageId,
+        creator: &oryn_js::worker_wire::Creator,
+        script_policy: Option<&str>,
+        request: &crate::csp::CspRequest,
+        response_url: Option<&str>,
+    ) -> Result<ContextServiceResponse, RuntimeError> {
+        self.validate_socket_owner(page_id)?;
+        if request.url.len() > 65536
+            || response_url.is_some_and(|url| url.len() > 65536)
+            || request
+                .nonce
+                .as_ref()
+                .is_some_and(|nonce| nonce.len() > 65536)
+            || request.inline_source.is_some()
+            || !matches!(
+                request.destination,
+                crate::csp::CspDestination::Script
+                    | crate::csp::CspDestination::Style
+                    | crate::csp::CspDestination::Connect
+            )
+        {
+            return Err(RuntimeError::ProtocolViolation(
+                "invalid module consumer authorization request".into(),
+            ));
+        }
+        let owner = self.script_document_owner(page_id, creator)?;
+        let context = self.context_owner()?;
+        let (_, _, current) = context
+            .native_worker_authority(&owner)
+            .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
+        let captured = script_policy
+            .map(|token| self.script_policies.get(token, &owner))
+            .transpose()?;
+        let policy =
+            crate::csp::CspPolicySet::from_agent_policy(captured.as_deref().unwrap_or(&current));
+        let decision = policy.authorize_module_consumer(request, response_url);
+        if !decision.violations.is_empty() {
+            context.handle_csp_violations_for_creator(
+                page_id,
+                decision.violations,
+                Some(&policy),
+                Some(creator.clone()),
+            )?;
+        }
+        // As for inline script, a captured policy does not lift the committed
+        // document's sandbox.
+        let sandbox_blocks = request.destination == crate::csp::CspDestination::Script
+            && crate::csp::CspPolicySet::from_agent_policy(&current)
+                .sandbox()
+                .is_some_and(|flags| !flags.allow_scripts);
+        Ok(ContextServiceResponse::PreloadConsumptionAuthorized {
+            allowed: decision.allowed && !sandbox_blocks,
+        })
+    }
     fn authorize_inline_script_kind(
         &self,
         params: InlineScriptAuthorization<'_>,
@@ -11177,10 +11339,18 @@ impl ParentContextService {
                         ScriptLoadFailure::Fetch("Blob script requires native creator".into())
                     })?;
                     let owner = self.script_document_owner(page_id, creator)?;
-                    let blob = self
+                    // The entry captured when this document's script element
+                    // started the load, else the live entry.
+                    let blob = match self
                         .context_owner()?
-                        .resolve_native_blob(&owner, url.as_str())
-                        .map_err(|error| ScriptLoadFailure::Fetch(error.to_string()))?;
+                        .take_blob_script_capture(&owner, url.as_str())
+                    {
+                        Some(blob) => blob,
+                        None => self
+                            .context_owner()?
+                            .resolve_native_blob(&owner, url.as_str())
+                            .map_err(|error| ScriptLoadFailure::Fetch(error.to_string()))?,
+                    };
                     (Some(blob.media_type), blob.bytes)
                 } else {
                     crate::network::decode_data_url(&url)
@@ -11978,9 +12148,30 @@ impl ParentContextService {
                 let (media_type, body, local_policy, native_origin) = if url.scheme() == "blob" {
                     let mut lookup = url.clone();
                     lookup.set_fragment(None);
-                    let blob = context
-                        .resolve_native_blob(&owner, lookup.as_str())
-                        .map_err(|error| RuntimeError::Network(error.to_string()))?;
+                    // A frame navigation uses the entry captured when it was
+                    // started (by the frame element, or by the script that
+                    // navigated the frame), else the live entry.
+                    let captured = if destination != "frame" {
+                        None
+                    } else if let Some(admission) = &script_authority {
+                        self.script_document_owner(page_id, &admission.target)
+                            .ok()
+                            .and_then(|target| {
+                                context.take_blob_frame_capture(
+                                    &owner,
+                                    Some(&target),
+                                    lookup.as_str(),
+                                )
+                            })
+                    } else {
+                        context.take_blob_frame_capture(&owner, None, lookup.as_str())
+                    };
+                    let blob = match captured {
+                        Some(blob) => blob,
+                        None => context
+                            .resolve_native_blob(&owner, lookup.as_str())
+                            .map_err(|error| RuntimeError::Network(error.to_string()))?,
+                    };
                     (Some(blob.media_type), blob.bytes, blob.policy, blob.origin)
                 } else {
                     let (media, body) = crate::network::decode_data_url(&url)
@@ -19372,6 +19563,172 @@ mod tests {
     }
 
     #[test]
+    fn data_fetch_answers_every_method_locally_and_blob_keeps_requiring_get() {
+        struct NoSocket;
+        impl NetworkBroker for NoSocket {
+            fn send(&self, _: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+                panic!("a local resource must not reach the socket broker")
+            }
+        }
+        let context = Browser::in_process_probe().new_context();
+        let page = context.new_page();
+        let page_id = page.page_id();
+        context
+            .commit_page_url(page_id, "https://example.test/".into())
+            .unwrap();
+        let service = ParentContextService::new_with_network(
+            context.clone(),
+            page_id,
+            Some(SharedNetworkBroker::new(NoSocket)),
+        );
+        let start = |request_id: u64, method: &str, url: &str, body_base64: &str| {
+            service.handle(ContextServiceRequest::HttpStreamStart {
+                page_id,
+                request: HttpStreamRequest {
+                    upgrade_mixed_image: false,
+                    fetch: None,
+                    client: None,
+                    use_cors_preflight: false,
+                    request_id,
+                    method: method.into(),
+                    url: url.into(),
+                    headers: vec![],
+                    body_base64: body_base64.into(),
+                    credentials: false,
+                    credentials_mode: Some("omit".into()),
+                    initiator_url: None,
+                    referrer_policy: None,
+                },
+            })
+        };
+        let read = |stream_id: u64| {
+            let ContextServiceResponse::HttpStreamChunk {
+                body_base64, done, ..
+            } = service
+                .handle(ContextServiceRequest::HttpStreamRead {
+                    creator: None,
+                    page_id,
+                    stream_id,
+                    max_bytes: 64,
+                })
+                .unwrap()
+            else {
+                panic!("data chunk missing")
+            };
+            (body_base64, done)
+        };
+        let url = "data:text/plain,response%27s%20body";
+        // "request" is the request body; it is never part of the response and
+        // NoSocket proves that it is not sent anywhere.
+        for (request_id, method, body) in [(600, "POST", "cmVxdWVzdA=="), (601, "PUT", "")] {
+            let ContextServiceResponse::HttpStreamStarted {
+                stream_id,
+                status,
+                total_bytes,
+                headers,
+                response_type,
+                cors_filtered,
+                redirected,
+                ..
+            } = start(request_id, method, url, body).unwrap()
+            else {
+                panic!("data response missing")
+            };
+            assert_eq!((status, total_bytes), (200, Some(15)), "{method}");
+            // No filtered type and no CORS filtering: the worker publishes
+            // this as a "basic" response.
+            assert!(response_type.is_none() && !cors_filtered && !redirected);
+            assert!(headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type") && value == "text/plain"
+            }));
+            let (body_base64, _) = read(stream_id);
+            assert_eq!(
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body_base64)
+                    .unwrap(),
+                b"response's body"
+            );
+        }
+        let ContextServiceResponse::HttpStreamStarted {
+            stream_id,
+            status,
+            total_bytes,
+            ..
+        } = start(602, "HEAD", url, "").unwrap()
+        else {
+            panic!("data HEAD response missing")
+        };
+        assert_eq!((status, total_bytes), (200, Some(0)));
+        assert_eq!(read(stream_id), (String::new(), true));
+        // A malformed data: URL is still a network error for every method.
+        assert!(matches!(
+            start(603, "POST", "data:text/plain;base64,%%%", ""),
+            Err(RuntimeError::Network(_))
+        ));
+        // blob: keeps the GET requirement, checked before any Blob lookup.
+        for (request_id, method) in [(604, "POST"), (605, "HEAD")] {
+            assert!(
+                matches!(
+                    start(
+                        request_id,
+                        method,
+                        "blob:https://example.test/5b1c2f5e-7f0e-4b0c-9a55-0d6a0c1d2e3f",
+                        "",
+                    ),
+                    Err(RuntimeError::Network(message))
+                        if message == "local resource requires GET"
+                ),
+                "{method}"
+            );
+        }
+        // The no-cors method safelist is unchanged for data: URLs.
+        assert!(matches!(
+            service.handle(ContextServiceRequest::HttpStreamStart {
+                page_id,
+                request: HttpStreamRequest {
+                    upgrade_mixed_image: false,
+                    fetch: Some(oryn_js::platform::FetchOptions {
+                        keepalive: false,
+                        privileged_range: false,
+                        cache: Default::default(),
+                        mode: "no-cors".into(),
+                        redirect: "follow".into(),
+                        integrity: String::new(),
+                    }),
+                    client: None,
+                    use_cors_preflight: false,
+                    request_id: 606,
+                    method: "PUT".into(),
+                    url: url.into(),
+                    headers: vec![],
+                    body_base64: String::new(),
+                    credentials: false,
+                    credentials_mode: Some("omit".into()),
+                    initiator_url: None,
+                    referrer_policy: None,
+                },
+            }),
+            Err(RuntimeError::ProtocolViolation(message))
+                if message == "no-cors method is not safelisted"
+        ));
+        // Request CSP still applies to every method.
+        context
+            .install_document_security(
+                page_id,
+                "https://example.test/".into(),
+                &[(
+                    "content-security-policy".into(),
+                    "connect-src 'none'".into(),
+                )],
+            )
+            .unwrap();
+        assert!(matches!(
+            start(607, "POST", url, ""),
+            Err(RuntimeError::ContextService(message))
+                if message.contains("Content-Security-Policy")
+        ));
+    }
+
+    #[test]
     fn media_blob_admission_uses_native_owner_csp_and_retains_open_bytes_after_revoke() {
         use oryn_js::{
             message_wire::{MessageRequest, WindowTarget},
@@ -23234,6 +23591,107 @@ mod realm_inline_script_authority_tests {
         assert_eq!(violations[0].1.original_policy, "script-src 'none'");
         assert_eq!(violations[0].1.blocked_uri, "inline");
         assert_eq!(violations[0].1.document_uri, "https://root.test/");
+    }
+    #[test]
+    fn module_script_consumer_is_checked_with_its_own_nonce_and_parser_metadata() {
+        let context = crate::Browser::new().new_context();
+        let page = context.new_page();
+        let id = page.page_id();
+        context
+            .install_document_security(
+                id,
+                "https://root.test/".into(),
+                &[(
+                    "Content-Security-Policy".into(),
+                    "script-src 'strict-dynamic' 'nonce-good'".into(),
+                )],
+            )
+            .unwrap();
+        context
+            .handle_message_wire(
+                id,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let service = ParentContextService::new(context.clone(), id);
+        let ContextServiceResponse::CapturedScriptPolicy { authority } = service
+            .handle(ContextServiceRequest::CaptureScriptPolicy {
+                page_id: id,
+                creator: creator.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("capture")
+        };
+        let url = "https://root.test/preloaded.js";
+        let request = |nonce: Option<&str>, parser_inserted: bool| crate::csp::CspRequest {
+            destination: crate::csp::CspDestination::Script,
+            url: url.into(),
+            nonce: nonce.map(str::to_owned),
+            inline_source: None,
+            parser_inserted,
+            initiated_by_trusted_script: !parser_inserted,
+        };
+        let consume = |request: crate::csp::CspRequest, script_policy: Option<&str>| {
+            service.handle(ContextServiceRequest::AuthorizeModuleScriptConsumer {
+                page_id: id,
+                creator: creator.clone(),
+                script_policy: script_policy.map(str::to_owned),
+                request,
+                response_url: Some(url.into()),
+            })
+        };
+        for script_policy in [None, Some(authority.as_str())] {
+            // A nonce-less parser-inserted element is refused even though a
+            // modulepreload request for the same URL is allowed.
+            assert!(matches!(
+                consume(request(None, true), script_policy),
+                Ok(ContextServiceResponse::PreloadConsumptionAuthorized { allowed: false })
+            ));
+            assert!(matches!(
+                consume(request(Some("good"), true), script_policy),
+                Ok(ContextServiceResponse::PreloadConsumptionAuthorized { allowed: true })
+            ));
+            assert!(matches!(
+                consume(request(None, false), script_policy),
+                Ok(ContextServiceResponse::PreloadConsumptionAuthorized { allowed: true })
+            ));
+        }
+        // One violation for each refused element, delivered to its document.
+        let events = context.poll_context_events(id, &creator, 0, 100).unwrap();
+        let violations = events
+            .iter()
+            .filter_map(|record| match &record.event {
+                ContextEvent::CspViolation {
+                    target_creator,
+                    violation,
+                    ..
+                } => Some((target_creator, violation)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(violations.len(), 2);
+        for (target, violation) in &violations {
+            assert_eq!(target.as_ref(), Some(&creator));
+            assert_eq!(violation.disposition, crate::csp::CspDisposition::Enforce);
+            assert_eq!(violation.effective_directive, "script-src-elem");
+            assert_eq!(violation.blocked_uri, url);
+        }
+        // The request is a module consumer check, not a general policy query.
+        let mut inline = request(Some("good"), true);
+        inline.inline_source = Some("0".into());
+        assert!(consume(inline, None).is_err());
+        let mut image = request(Some("good"), true);
+        image.destination = crate::csp::CspDestination::Image;
+        assert!(consume(image, None).is_err());
     }
     #[test]
     fn captured_external_policy_is_used_at_every_redirect() {

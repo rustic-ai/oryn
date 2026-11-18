@@ -92,6 +92,16 @@ impl Custody {
             stage: OutcomeStage::Execution,
         })
     }
+    /// Identity of the navigation that currently owns `target` (`None` is
+    /// the root). `None` once that navigation reached a terminal result, was
+    /// superseded by a root navigation, or the page retired.
+    pub(crate) fn latest(&self, target: &Option<String>) -> Option<u64> {
+        let state = self.state.lock().ok()?;
+        if state.retired {
+            return None;
+        }
+        state.latest.get(target).copied()
+    }
     pub(crate) fn retire(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.retired = true;
@@ -536,6 +546,30 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_tracks_the_owning_navigation_until_it_ends() {
+        let page = Arc::new(Custody::default());
+        assert_eq!(page.latest(&None), None);
+        let first = page.admit().unwrap();
+        let id = page.latest(&None).unwrap();
+        // A later root navigation supersedes the earlier one.
+        let mut second = page.admit().unwrap();
+        let next = page.latest(&None).unwrap();
+        assert_ne!(id, next);
+        first.finish(Err("superseded".into()));
+        assert_eq!(page.latest(&None), Some(next));
+        // Execution custody keeps the identity until terminal settlement.
+        let receipt = second.execution_receipt().unwrap();
+        assert!(page.claim(&receipt).unwrap());
+        assert_eq!(page.latest(&None), Some(next));
+        page.settle(&receipt, NavigationExecutionOutcome::Completed)
+            .unwrap();
+        assert_eq!(page.latest(&None), None);
+        let _third = page.admit().unwrap();
+        assert!(page.latest(&None).is_some());
+        page.retire();
+        assert_eq!(page.latest(&None), None);
+    }
     #[test]
     fn accepted_execution_requires_claim_is_idempotent_and_does_not_settle() {
         let page = Arc::new(Custody::default());

@@ -138,8 +138,12 @@ fn window_message_poll_deferred(quiet_since:Option<Instant>,polled_at:Option<Ins
         &&polled_at.is_some_and(|at|now.saturating_duration_since(at)<interval)
 }
 impl RawV8Host {
-    fn poll_remote_message_tasks(&mut self)->Result<usize,HostError>{
-        let contexts=self.contexts.iter().filter(|(realm,_)| !self.realm_is_parked(**realm)).map(|(_,context)|context.clone()).collect::<Vec<_>>();let mut delivered=0;
+    #[cfg(test)]
+    fn poll_remote_message_tasks(&mut self)->Result<usize,HostError>{self.poll_remote_message_tasks_for(None)}
+    /// `realms` limits the poll to those realms (a page owner's root and child
+    /// frames); None polls every realm of the host, as a direct host drain does.
+    fn poll_remote_message_tasks_for(&mut self,realms:Option<&[RealmId]>)->Result<usize,HostError>{
+        let contexts=self.contexts.iter().filter(|(realm,_)| !self.realm_is_parked(**realm)).filter(|(realm,_)|realms.is_none_or(|realms|realms.contains(realm))).map(|(_,context)|context.clone()).collect::<Vec<_>>();let mut delivered=0;
         for context in contexts {
             let deadline=ExecutionDeadline::arm(&self.isolate,self.execution_wall_limit);
             v8::scope!(let handles,&mut self.isolate);let context=v8::Local::new(handles,&context);let scope=&mut v8::ContextScope::new(handles,context);

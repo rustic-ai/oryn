@@ -144,6 +144,11 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
     let bootstrap = *bootstrap;
     let digest = bootstrap_digest(&bootstrap).map_err(io::Error::other)?;
     let id = bootstrap.id;
+    crate::agent_timing::lifecycle(
+        "child_bootstrap_received",
+        serde_json::json!({"agent":id.0,
+            "agent_kind":crate::agent_timing::kind_label(bootstrap.kind)}),
+    );
     let service = Arc::new(ChildServices::new(services)?);
     let child_service = service.clone();
     let process = crate::agent_thread::AgentThreadProcess::prepare(bootstrap, move |bootstrap| {
@@ -182,6 +187,7 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
         .name("oryn-agent-events".into())
         .spawn(move || {
             let mut last_suspension = None;
+            let mut watchdog = crate::agent_timing::Watchdog::new();
             while !pump_stopped.load(Ordering::Acquire) {
                 let suspension = pump_process.lock().ok().and_then(|mut process| {
                     process
@@ -198,6 +204,7 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
                     }
                     last_suspension = suspension;
                 }
+                watchdog.tick(suspension.is_none_or(|(_, suspended)| suspended));
                 let result = pump_process
                     .lock()
                     .map_err(|_| failure("agent process poisoned"))
@@ -207,13 +214,26 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
                         let closed = events
                             .iter()
                             .any(|event| matches!(event, AgentEvent::Closed));
-                        if write_frame(&mut writer, &ChildFrame::Events(events)).is_err() || closed
-                        {
+                        let written = write_frame(&mut writer, &ChildFrame::Events(events));
+                        if let Err(error) = &written {
+                            crate::agent_timing::failure_point(
+                                "agent_child_route",
+                                serde_json::json!({"route":"event_write",
+                                    "io_kind":format!("{:?}", error.kind())}),
+                            );
+                        }
+                        if written.is_err() || closed {
                             break;
                         }
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        crate::agent_timing::failure_point(
+                            "agent_child_route",
+                            serde_json::json!({"route":"runtime_failure",
+                                "outcome_class":crate::agent_timing::error_class(&error.name),
+                                "error_bytes":error.message.len()}),
+                        );
                         let _ = write_frame(&mut writer, &ChildFrame::Failure(error));
                         break;
                     }
@@ -263,6 +283,11 @@ pub fn serve_child(mut control: UnixStream, services: UnixStream) -> io::Result<
         Ok(())
     })();
     stopped.store(true, Ordering::Release);
+    crate::agent_timing::lifecycle(
+        "child_control_ended",
+        serde_json::json!({"agent":id.0,"ok":result.is_ok(),
+            "io_kind":result.as_ref().err().map(|error| format!("{:?}", error.kind()))}),
+    );
     service.retire();
     let _ = control.shutdown(Shutdown::Both);
     let termination = process
@@ -362,6 +387,13 @@ impl AgentChildProcess {
         let (services, child_services) = UnixStream::pair().map_err(failure)?;
         let control_fd = child_control.as_raw_fd();
         let service_fd = child_services.as_raw_fd();
+        // The same optional diagnostic capability a page worker receives: the
+        // parent's retained, validated append-only descriptor in slot 5. An
+        // agent child without it writes no native timing record at all.
+        let diagnostic_fd = crate::native_timing::inherited_fd();
+        if diagnostic_fd.is_some() {
+            command.arg("--diagnostic-fd").arg("5");
+        }
         command
             .arg("--agent-control-fd")
             .arg("197")
@@ -379,6 +411,15 @@ impl AgentChildProcess {
                 let second = libc::fcntl(service_fd, libc::F_DUPFD_CLOEXEC, 200);
                 if second < 0 {
                     libc::close(first);
+                    return Err(io::Error::last_os_error());
+                }
+                // Both capability sockets are copied above slot 199 now, so
+                // slot 5 cannot be one of their sources. The retained source
+                // is validated to be >= 64 and is read before slots 197/198
+                // are replaced.
+                if let Some(fd) = diagnostic_fd
+                    && libc::dup2(fd, 5) < 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::dup2(first, 197) < 0 || libc::dup2(second, 198) < 0 {
@@ -444,6 +485,13 @@ impl AgentChildProcess {
         control
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(failure)?;
+        crate::agent_timing::lifecycle(
+            "child_prepared",
+            serde_json::json!({"agent":bootstrap.id.0,
+                "agent_kind":crate::agent_timing::kind_label(bootstrap.kind),
+                "worker_pid":pid,"diagnostic_descriptor":diagnostic_fd.is_some()}),
+        );
+        let agent = bootstrap.id.0;
         let queue = Arc::new(ParentQueue {
             state: Mutex::new(ParentState {
                 commands: Default::default(),
@@ -478,7 +526,7 @@ impl AgentChildProcess {
             queue,
             threads: Vec::new(),
         };
-        if let Err(error) = process.start_io() {
+        if let Err(error) = process.start_io(agent) {
             let _ = process.terminate();
             return Err(error);
         }
@@ -512,7 +560,17 @@ impl AgentChildProcess {
         self.queue.changed.notify_all();
         Ok(())
     }
-    fn start_io(&mut self) -> Result<(), WorkerError> {
+    fn start_io(&mut self, agent: u64) -> Result<(), WorkerError> {
+        // The parent's view of how this child's routes ended. The text of the
+        // failure stays in the returned WorkerError; the record has its class.
+        let route_failed = move |route: &'static str, error: &WorkerError| {
+            crate::agent_timing::failure_point(
+                "agent_child_route",
+                serde_json::json!({"agent":agent,"route":route,
+                    "outcome_class":crate::agent_timing::error_class(&error.name),
+                    "error_bytes":error.message.len()}),
+            );
+        };
         let mut writer = self.control.try_clone().map_err(failure)?;
         let queue = self.queue.clone();
         self.threads.push(
@@ -552,7 +610,9 @@ impl AgentChildProcess {
                             if let Ok(mut state) = queue.state.lock()
                                 && !state.stopping
                             {
-                                state.failure = Some(failure(error));
+                                let error = failure(error);
+                                route_failed("command_write", &error);
+                                state.failure = Some(error);
                             }
                             queue.changed.notify_all();
                             let _ = writer.shutdown(Shutdown::Both);
@@ -590,7 +650,10 @@ impl AgentChildProcess {
                                     Ok(events) => {
                                         state = enqueue_received_events(&queue, state, events);
                                     }
-                                    Err(error) => state.failure = Some(error),
+                                    Err(error) => {
+                                        route_failed("event_decode", &error);
+                                        state.failure = Some(error)
+                                    }
                                 }
                             }
                             Ok(ChildFrame::Suspension { epoch, suspended }) => {
@@ -599,13 +662,18 @@ impl AgentChildProcess {
                                         state.suspend_requested && suspended;
                                 }
                             }
-                            Ok(ChildFrame::Failure(error)) => state.failure = Some(error),
+                            Ok(ChildFrame::Failure(error)) => {
+                                route_failed("child_failure_frame", &error);
+                                state.failure = Some(error)
+                            }
                             Ok(ChildFrame::Prepared { .. }) => {
                                 state.failure = Some(failure("duplicate agent prepared frame"))
                             }
                             Err(error) => {
                                 if !state.closed {
-                                    state.failure = Some(failure(error));
+                                    let error = failure(error);
+                                    route_failed("control_read", &error);
+                                    state.failure = Some(error);
                                 }
                                 break;
                             }
@@ -657,7 +725,9 @@ impl AgentChildProcess {
                             &response,
                         ) {
                             if let Ok(mut state) = queue.state.lock() {
-                                state.failure = Some(failure(error));
+                                let error = failure(error);
+                                route_failed("service_publish", &error);
+                                state.failure = Some(error);
                             }
                             queue.changed.notify_all();
                             let _ = stream.shutdown(Shutdown::Both);

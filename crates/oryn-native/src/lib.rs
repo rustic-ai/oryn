@@ -53,6 +53,7 @@ pub mod agent_script;
 #[cfg(unix)]
 mod agent_service;
 pub mod agent_thread;
+mod agent_timing;
 #[cfg(feature = "v8-host")]
 mod automation_trace;
 pub mod challenge;

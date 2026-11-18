@@ -240,6 +240,9 @@ fn entries(state: &V8BindingState) -> BTreeMap<u64, Entry> {
                 for value in &stream.queue {
                     entry.value(value);
                 }
+                if let Some(sizing) = &stream.sizing {
+                    entry.value(sizing.algorithm());
+                }
                 if let Some(bytes) = &stream.bytes {
                     for descriptor in &bytes.pending {
                         entry.value(&descriptor.buffer);
@@ -274,6 +277,9 @@ fn entries(state: &V8BindingState) -> BTreeMap<u64, Entry> {
                 }
                 if let Some(resolver) = &stream.abort_completion {
                     entry.promise(resolver);
+                }
+                if let Some(sizing) = &stream.sizing {
+                    entry.value(sizing.algorithm());
                 }
                 if let Some(abort) = &stream.pending_abort {
                     entry.value(&abort.reason);
@@ -350,14 +356,10 @@ fn entries(state: &V8BindingState) -> BTreeMap<u64, Entry> {
                 readable_id,
                 readable_controller_id,
                 writable_id,
-                readable_size,
             } => {
                 entry
                     .links
                     .extend([*readable_id, *readable_controller_id, *writable_id]);
-                if let Some(size) = readable_size {
-                    entry.value(size);
-                }
             }
             PlatformObjectRecord::TransformStream {
                 readable_id,

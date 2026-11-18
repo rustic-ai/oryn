@@ -52,9 +52,7 @@ pub(super) fn refresh(
             stream.writer_id,
             stream.error.clone(),
             stream.started && !stream.busy && !stream.abort_in_flight,
-            stream.queue.iter().filter(|r| r.chunk.is_some()).count() as f64
-                >= stream.high_water_mark
-                && !stream.closing,
+            queue_sizing::writable_total(stream) >= stream.high_water_mark && !stream.closing,
             stream.closed,
         )
     };
@@ -147,7 +145,7 @@ pub(super) fn get<'s>(
     let size = if stream.closed {
         0.0
     } else {
-        stream.high_water_mark - stream.queue.iter().filter(|r| r.chunk.is_some()).count() as f64
+        stream.high_water_mark - queue_sizing::writable_total(stream)
     };
     Ok(v8::Number::new(scope, size).into())
 }

@@ -167,6 +167,7 @@ impl AgentEndpoint {
                 .map_err(|error| WorkerError::new("DataCloneError", error))?;
         }
         let bytes = wire_size(&event, self.shared.max_bytes)?;
+        let trace = crate::agent_timing::event_trace(&event);
         let mut state = self
             .shared
             .state
@@ -175,9 +176,14 @@ impl AgentEndpoint {
         if state.stopping || state.finished {
             return Err(invalid("worker has stopped"));
         }
-        enqueue(&mut state.events, event, bytes, &self.shared)?;
-        self.shared.changed.notify_all();
-        Ok(())
+        let queued = enqueue(&mut state.events, event, bytes, &self.shared);
+        let depth = state.events.values.len();
+        if queued.is_ok() {
+            self.shared.changed.notify_all();
+        }
+        drop(state);
+        crate::agent_timing::event_emitted(trace, depth, queued.as_ref().err());
+        queued
     }
 }
 
@@ -259,13 +265,24 @@ impl AgentThreadProcess {
                         shared: owner.clone(),
                     })
                 }));
+                let panicked = result.is_err();
+                let failure = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(_) => Some(invalid("worker runtime panicked")),
+                };
+                crate::agent_timing::run_returned(
+                    failure.as_ref(),
+                    panicked,
+                    owner
+                        .state
+                        .lock()
+                        .map(|state| state.stopping)
+                        .unwrap_or(true),
+                );
                 if let Ok(mut state) = owner.state.lock() {
                     state.finished = true;
-                    state.failure = match result {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(error),
-                        Err(_) => Some(invalid("worker runtime panicked")),
-                    };
+                    state.failure = failure;
                     if state.failure.is_none() && !state.stopping {
                         let closed = AgentEvent::Closed;
                         let queued = wire_size(&closed, owner.max_bytes)

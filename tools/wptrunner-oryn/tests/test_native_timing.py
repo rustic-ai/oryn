@@ -36,7 +36,15 @@ class NativeCollectorTests(unittest.TestCase):
         self.assertEqual(os.stat(c.directory).st_mode & 0o777, 0o700)
         self.assertEqual(os.fstat(c.fd).st_mode & 0o777, 0o600)
         self.assertTrue(fcntl.fcntl(c.fd, fcntl.F_GETFL) & os.O_APPEND)
+        # Native refuses a readable capability: the descriptor which children
+        # inherit is write-only, and the collector reads through its own handle.
+        self.assertEqual(fcntl.fcntl(c.fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_WRONLY)
+        self.assertEqual(fcntl.fcntl(c._read_fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
+        self.assertFalse(os.get_inheritable(c._read_fd))
+        self.assertEqual(os.fstat(c.fd).st_ino, os.fstat(c._read_fd).st_ino)
         self.write(c)
+        with self.assertRaises(OSError):
+            os.pread(c.fd, 1, 0)
         duplicate = os.dup(c.fd)
         self.addCleanup(os.close, duplicate)
         before = os.lseek(duplicate, 0, os.SEEK_CUR)
@@ -44,6 +52,17 @@ class NativeCollectorTests(unittest.TestCase):
         self.assertEqual(os.lseek(duplicate, 0, os.SEEK_CUR), before)
         self.assertEqual(rows[-1]['records'], 1)
         self.assertTrue(c.path.exists())
+        self.assertTrue(c._fd_closed and c._read_closed)
+
+    def test_read_handle_never_enters_the_spawn_window(self):
+        c, _ = self.collector()
+        c.inherit_for_spawn()
+        try:
+            self.assertTrue(os.get_inheritable(c.fd))
+            self.assertFalse(os.get_inheritable(c._read_fd))
+        finally:
+            c.private()
+        self.assertFalse(os.get_inheritable(c._read_fd))
 
     def test_parallel_collectors_keep_identity_and_raw_files_separate(self):
         a, ar = self.collector()
@@ -162,6 +181,8 @@ class NativeCollectorTests(unittest.TestCase):
             # cannot establish this external proof and remains quarantined.
             os.close(c.fd)
             c._fd_closed = True
+            os.close(c._read_fd)
+            c._read_closed = True
             c.closed = True
             c._spawn_window = False
             native._SPAWN_WINDOW.release()

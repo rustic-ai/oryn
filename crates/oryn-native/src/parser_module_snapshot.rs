@@ -733,7 +733,6 @@ mod parser_module_snapshot_tests {
             base: "https://example.test/".into(),
             media: "screen and (min-width: 1px)".repeat(128),
             nonce: Some("nonce".repeat(1024)),
-            parser_inserted: true,
         };
         let expected = key.retained_bytes() + 256;
         {

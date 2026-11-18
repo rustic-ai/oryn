@@ -350,6 +350,7 @@ mod canvas_encoding;
 mod bitmap_renderer;
 mod opaque_ranges;
 mod owning_streams;
+mod queue_sizing;
 mod range_geometry;
 mod readable_streams;
 mod selection_movement;
@@ -1395,7 +1396,6 @@ enum PlatformObjectRecord {
         readable_id: u64,
         readable_controller_id: u64,
         writable_id: u64,
-        readable_size: Option<stream_graph::Owned<v8::Function>>,
     },
     TransformStream {
         readable_id: u64,
@@ -1425,6 +1425,7 @@ struct ReadableStreamRecord {
     reader_id: Option<u64>,
     transform_writable_id: Option<u64>,
     high_water_mark: f64,
+    sizing: Option<Box<queue_sizing::Sizing>>,
     started: bool,
     pulling: bool,
     pull_again: bool,
@@ -1768,6 +1769,7 @@ struct WritableStreamRecord {
     abort_completion: Option<stream_graph::Owned<v8::PromiseResolver>>,
     writer_id: Option<u64>,
     high_water_mark: f64,
+    sizing: Option<Box<queue_sizing::Sizing>>,
     busy: bool,
     closing: bool,
     started: bool,
@@ -3935,7 +3937,7 @@ impl V8BindingState {
             poll_tasks!(message_ports::poll_external);
             poll_tasks!(broadcast_channels::poll);
             poll_tasks!(audio_worklet::poll);
-            poll_tasks!(workers::poll);
+            poll_tasks!(workers::poll_burst);
             poll_tasks!(csp_events::poll_agent);
             poll_tasks!(service_workers::poll);
             poll_tasks!(cache_storage::poll);
@@ -5368,6 +5370,7 @@ impl V8BindingState {
                                 reader_id: None,
                                 transform_writable_id: None,
                                 high_water_mark: 1.0,
+                                sizing: None,
                                 started: true,
                                 pulling: false,
                                 pull_again: false,
@@ -5395,7 +5398,7 @@ impl V8BindingState {
                                 if cors_filtered { "cors" } else { "basic" },
                                 crate::platform::FetchResponseType::as_str,
                             ),
-                            status_text: String::new(),
+                            status_text: fetched_status_text(&url).into(),
                             redirected,
                             status,
                             url,
@@ -7735,6 +7738,28 @@ impl V8BindingState {
             self.frame_referrer_snapshots
                 .borrow_mut()
                 .insert(frame, (identity, policy));
+            let source = {
+                let dom = self.dom.borrow();
+                if dom.is_element(frame, "http://www.w3.org/1999/xhtml", "iframe")
+                    && dom
+                        .attribute_in_null_namespace(frame, "srcdoc")
+                        .is_ok_and(|srcdoc| srcdoc.is_some())
+                {
+                    None
+                } else if dom.is_element(frame, "http://www.w3.org/1999/xhtml", "iframe")
+                    || dom.is_element(frame, "http://www.w3.org/1999/xhtml", "frame")
+                {
+                    dom.attribute_in_null_namespace(frame, "src")
+                        .ok()
+                        .flatten()
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            };
+            if let Some(Ok(url)) = source.map(|src| self.native_document_resource_url(&src)) {
+                capture_blob_element_load(self, &url, false);
+            }
             self.pending_dynamic_frames.borrow_mut().push_back(frame);
         }
     }
@@ -14191,28 +14216,32 @@ fn readable_enqueue_chunk(
         };
         *stream_id
     };
-    let sized = match transform_streams::readable_size(scope, state, stream_id, &chunk)? {
-        transform_streams::SizedEnqueue::Unsized => false,
-        transform_streams::SizedEnqueue::Queue => true,
-        transform_streams::SizedEnqueue::Discard => return Ok(()),
+    let sized = match queue_sizing::readable_chunk_size(scope, state, stream_id, &chunk)? {
+        queue_sizing::SizedEnqueue::Unsized => None,
+        queue_sizing::SizedEnqueue::Queue(size) => Some(size),
+        queue_sizing::SizedEnqueue::Discard => return Ok(()),
     };
     let waiter = {
         let mut record = platform_object_mut(state, stream_id)?;
         let PlatformObjectRecord::ReadableStream(stream) = &mut *record else {
             return Err(V8BindingError::Allocation("ReadableStream record"));
         };
-        if stream.closed && !sized {
+        if stream.closed && sized.is_none() {
             return Err(V8BindingError::Unsupported {
                 interface: "ReadableStreamDefaultController".into(),
                 member: "enqueue after close".into(),
             });
         }
-        let waiter = if sized {
+        let waiter = if sized.is_some() {
             None
         } else {
             stream.waiting.pop_front()
         };
         if waiter.is_none() {
+            let queued = stream.queue.len();
+            if let Some(sizing) = &mut stream.sizing {
+                sizing.push(queued, sized.unwrap_or(1.0));
+            }
             stream.queue.push_back(chunk.clone());
         }
         waiter
@@ -15430,11 +15459,14 @@ fn initialize_platform_constructor<'s>(
                 "RangeError: byte streams cannot use a size algorithm".into(),
             ));
         }
-        let high_water_mark = transform_streams::high_water_mark(
-            scope,
-            args.get(1),
-            if byte_source { 0.0 } else { 1.0 },
-        )?;
+        let (high_water_mark, sizing) = if byte_source {
+            (
+                transform_streams::high_water_mark(scope, args.get(1), 0.0)?,
+                None,
+            )
+        } else {
+            queue_sizing::strategy(scope, args.get(1), 1.0)?
+        };
         let auto_allocate = if byte_source {
             option_value(scope, source, "autoAllocateChunkSize")
                 .filter(|value| !value.is_undefined())
@@ -15499,6 +15531,7 @@ fn initialize_platform_constructor<'s>(
                 reader_id: None,
                 transform_writable_id: None,
                 high_water_mark,
+                sizing,
                 started: false,
                 pulling: false,
                 pull_again: false,
@@ -15522,7 +15555,7 @@ fn initialize_platform_constructor<'s>(
         let stream_id = reserve_platform_object_id(state);
         let controller_id = reserve_platform_object_id(state);
         let sink = args.get(0);
-        let high_water_mark = transform_streams::high_water_mark(scope, args.get(1), 1.0)?;
+        let (high_water_mark, sizing) = queue_sizing::strategy(scope, args.get(1), 1.0)?;
         insert_platform_object(
             state,
             controller_id,
@@ -15545,6 +15578,7 @@ fn initialize_platform_constructor<'s>(
                 abort_completion: None,
                 writer_id: None,
                 high_water_mark,
+                sizing,
                 locked: false,
                 closed: false,
                 kind: WritableKind::Sink {
@@ -15888,6 +15922,30 @@ fn blob_url_revoke_callback(
     state.blob_urls.borrow_mut().remove(&url);
 }
 
+/// This document starts an element load of `url` now. For a blob URL the
+/// parent keeps the entry it resolves for this document for that one load, so
+/// that a later `URL.revokeObjectURL()` does not fail a load already started.
+/// Nothing is returned: the parent finds the entry again from the document
+/// identity it authenticates on the load request.
+fn capture_blob_element_load(state: &V8BindingState, url: &Url, script: bool) {
+    if url.scheme() != "blob" {
+        return;
+    }
+    let Some(transport) = state.worker_transport.borrow().clone() else {
+        return;
+    };
+    let Ok(creator) = workers::native_creator(state) else {
+        return;
+    };
+    let mut key = url.clone();
+    key.set_fragment(None);
+    let _ = transport.request(crate::worker_wire::AgentServiceRequest::BlobCapture {
+        creator,
+        url: key.into(),
+        script,
+    });
+}
+
 fn blob_url_record(state: &V8BindingState, url: &str) -> Option<BlobRecord> {
     let url = url.split_once('#').map_or(url, |(base, _)| base);
     if let Some(transport) = state.worker_transport.borrow().clone() {
@@ -16090,6 +16148,7 @@ fn new_byte_stream_record(
             reader_id: None,
             transform_writable_id: None,
             high_water_mark: 1.0,
+            sizing: None,
             started: true,
             pulling: false,
             pull_again: false,
@@ -16202,6 +16261,20 @@ fn header_byte_string(
 
 fn forbidden_response_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
+}
+
+/// Status message of a response started by the parent. Fetch scheme fetch
+/// gives a data: URL response the status message `OK`; the parent supplies no
+/// status message for a network response, and a filtered response has no URL.
+fn fetched_status_text(url: &str) -> &'static str {
+    if url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+    {
+        "OK"
+    } else {
+        ""
+    }
 }
 
 fn visible_response_headers(mut headers: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -27378,7 +27451,7 @@ fn get_platform_attribute<'s>(
             let size = if stream.closed && stream.queue.is_empty() {
                 0.0
             } else {
-                stream.high_water_mark - stream.queue.len() as f64
+                stream.high_water_mark - queue_sizing::readable_total(stream)
             };
             Ok(v8::Number::new(scope, size).into())
         }
@@ -31340,6 +31413,7 @@ fn call_platform_operation<'s>(
                     reader_id: None,
                     transform_writable_id: None,
                     high_water_mark: 1.0,
+                    sizing: None,
                     started: true,
                     pulling: false,
                     pull_again: false,
@@ -47090,7 +47164,15 @@ fn prepare_inline_script_or_queue(
         // On a native mark failure, dropping prepared releases the token;
         // already-started remains false and the caller can retry preparation.
         state.dom.borrow_mut().mark_script_started(script)?;
+        let source_url = prepared
+            .src
+            .as_deref()
+            .map(|src| prepared.resolve_source(src));
         queue.push_back(prepared);
+        drop(queue);
+        if let Some(Ok(url)) = source_url {
+            capture_blob_element_load(state, &url, true);
+        }
         return Ok(None);
     }
     Ok(Some(source))
@@ -64298,6 +64380,15 @@ target.srcdoc='raw';
             test_eval::run(scope, source).to_rust_string_lossy(scope),
             "ok"
         );
+    }
+
+    #[test]
+    fn only_a_data_url_response_gets_the_ok_status_message_from_fetch() {
+        assert_eq!(fetched_status_text("data:,response%27s%20body"), "OK");
+        assert_eq!(fetched_status_text("DATA:text/plain;base64,QQ=="), "OK");
+        for url in ["", "data", "https://a.test/data:", "blob:https://a.test/id"] {
+            assert_eq!(fetched_status_text(url), "", "{url}");
+        }
     }
 
     #[test]

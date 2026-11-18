@@ -2,8 +2,12 @@
 
 The append descriptor is inherited only over upstream's synchronous spawn
 window. Native closes that inheritance window at entry and explicitly forwards
-one duplicate to its workers. Reading uses pread so it cannot move the offset
-shared with the child. No reader thread or per-command filesystem work exists.
+one duplicate to its workers and agent children. That descriptor is write-only:
+its open file description is shared by the driver and every sandboxed child, so
+none of them can read records back, and native refuses a readable one. Reading
+uses a separate read-only descriptor of the same file, opened here at creation
+and never inheritable, with pread. No reader thread or per-command filesystem
+work exists.
 """
 import errno
 import hashlib
@@ -52,16 +56,26 @@ class Collector:
         self.directory = Path(tempfile.mkdtemp(prefix='oryn-native-timing-'))
         self.path = self.directory / 'events.jsonl'
         try:
-            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_APPEND,
+            # The only descriptor which ever leaves this process. Write-only:
+            # no holder of it, here or in a child, can read the file.
+            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND,
                               0o600)
             os.set_inheritable(self.fd, False)
+            # This process's own read handle: a separate open file description
+            # of the same inode. It is never made inheritable.
+            self._read_fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+            os.set_inheritable(self._read_fd, False)
+            written, read = os.fstat(self.fd), os.fstat(self._read_fd)
+            if (written.st_dev, written.st_ino) != (read.st_dev, read.st_ino):
+                raise ValueError('native diagnostic file identity changed')
         except BaseException:
-            if hasattr(self, "fd"):
-                os.close(self.fd)
+            for name in ("_read_fd", "fd"):
+                if hasattr(self, name):
+                    os.close(getattr(self, name))
             self.path.unlink(missing_ok=True)
             self.directory.rmdir()
             raise
-        self._file_identity = (os.fstat(self.fd).st_dev, os.fstat(self.fd).st_ino)
+        self._read_closed = False
         self._fd_closed = False
         self._quarantine_error = None
         self._spawn_window = False
@@ -104,7 +118,7 @@ class Collector:
             except OSError as error:
                 # Never unlock while an unproven inheritable parent FD exists.
                 # Closing our copy does not close the already inherited child
-                # descriptor. Keep the original file for same-inode pread later.
+                # descriptor. The separate read handle keeps the same inode.
                 try:
                     os.close(self.fd)
                 except OSError as close_error:
@@ -121,20 +135,16 @@ class Collector:
             self._spawn_window = False
             _SPAWN_WINDOW.release()
 
-    def _open_snapshot(self):
-        if not self._fd_closed:
-            return
-        descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+    def _close_descriptors(self):
+        # Both descriptors are released together, each at most once.
         try:
-            observed = os.fstat(descriptor)
-            if (observed.st_dev, observed.st_ino) != self._file_identity:
-                raise ValueError('native diagnostic file identity changed')
-            os.set_inheritable(descriptor, False)
-        except BaseException:
-            os.close(descriptor)
-            raise
-        self.fd = descriptor
-        self._fd_closed = False
+            if not self._read_closed:
+                self._read_closed = True
+                os.close(self._read_fd)
+        finally:
+            if not self._fd_closed:
+                self._fd_closed = True
+                os.close(self.fd)
 
     def published(self, pid):
         self.private()
@@ -151,9 +161,7 @@ class Collector:
                 # preserve the lock and descriptor custody for explicit failure.
                 try:
                     self.private()
-                    if not self._fd_closed:
-                        os.close(self.fd)
-                        self._fd_closed = True
+                    self._close_descriptors()
                     self.closed = True
                 except OSError:
                     pass
@@ -172,18 +180,17 @@ class Collector:
         if not process_stopped:
             self._emit('pending', reason='upstream_process_still_live', raw_path=str(self.path))
             return
-        self._open_snapshot()
         invalid = emitted = oversized = 0
         offset = 0
         pending = b''
         digest = hashlib.sha256()
-        size = os.fstat(self.fd).st_size
+        size = os.fstat(self._read_fd).st_size
         limit = min(size, MAX_BYTES)
         read_error = None
         dropping_line = False
         try:
             while offset < limit:
-                chunk = os.pread(self.fd, min(65536, limit - offset), offset)
+                chunk = os.pread(self._read_fd, min(65536, limit - offset), offset)
                 if not chunk:
                     break
                 offset += len(chunk)
@@ -217,9 +224,10 @@ class Collector:
         except Exception as error:
             read_error = type(error).__name__
         finally:
-            os.close(self.fd)
-            self._fd_closed = True
-            self.closed = True
+            try:
+                self._close_descriptors()
+            finally:
+                self.closed = True
         summary = dict(raw_path=str(self.path), snapshot_bytes=size,
                    read_bytes=offset, read_sha256=digest.hexdigest(), records=emitted,
                    invalid_records=invalid, oversized_records=oversized,

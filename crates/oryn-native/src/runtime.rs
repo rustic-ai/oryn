@@ -1405,6 +1405,41 @@ impl WorkerPool {
     }
 }
 
+/// One-shot permission for the Document that created a `noopener` auxiliary
+/// to start that auxiliary's first navigation (HTML window open steps and
+/// follow-the-hyperlink navigate the new traversable from the opener-side
+/// Document, although it is in another browsing context group). The record
+/// lives only here, in the parent's page record: no worker ever holds, sees
+/// or presents it. See `form_navigation.rs` for every mint/read/clear site.
+#[derive(Debug, Clone)]
+struct InitialNavigationGrant {
+    /// Page and exact Document (Window, generation, stream epoch) that asked
+    /// the parent to create this page.
+    creator_page: PageId,
+    creator: oryn_js::worker_wire::Creator,
+    /// Resolved destination. `None` until the creator's own navigation
+    /// request supplies it (deferred anchor/form selection); bound once.
+    url: Option<String>,
+    minted: Instant,
+    /// `BrowserConfig::navigation_timeout` at mint.
+    lifetime: Duration,
+}
+
+/// Page retirement and replacement of a page's Documents end every grant the
+/// page holds and every grant it was the creator of.
+fn retire_initial_navigation_grants(pages: &mut BTreeMap<PageId, PageRecord>, page_id: PageId) {
+    for (id, record) in pages.iter_mut() {
+        if *id == page_id
+            || record
+                .initial_navigation_grant
+                .as_ref()
+                .is_some_and(|grant| grant.creator_page == page_id)
+        {
+            record.initial_navigation_grant = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PageRecord {
     is_popup: bool,
@@ -1423,6 +1458,7 @@ struct PageRecord {
     queued_navigations: Arc<crate::queued_navigation::Custody>,
     target_name: String,
     sandbox_navigator: Option<(PageId, oryn_js::message_wire::WindowTarget)>,
+    initial_navigation_grant: Option<InitialNavigationGrant>,
     drag_feedback: oryn_js::drag_image::Controller,
     pending_drag_feedback: Vec<oryn_js::drag_image::Feedback>,
     navigation: Arc<crate::navigation_control::NavigationControl>,
@@ -1625,6 +1661,7 @@ impl ContextGroup {
                 queued_navigations: Default::default(),
                 target_name,
                 sandbox_navigator,
+                initial_navigation_grant: None,
                 drag_feedback: Default::default(),
                 pending_drag_feedback: Vec::new(),
                 navigation: Arc::new(crate::navigation_control::NavigationControl::default()),
@@ -1787,6 +1824,7 @@ impl ContextGroup {
         record.descriptor.status = PageStatus::Closed;
         record.descriptor.active = false;
         let hidden = record.hidden_prerender;
+        retire_initial_navigation_grants(&mut pages, page_id);
         let should_replace_active = self
             .active
             .lock()
@@ -1837,6 +1875,7 @@ impl ContextGroup {
         let hidden = record.hidden_prerender;
         record.descriptor.page.document_generation =
             record.descriptor.page.document_generation.saturating_add(1);
+        retire_initial_navigation_grants(&mut pages, page_id);
         let mut active = self.active.lock().expect("active page lock");
         if *active == Some(page_id) {
             *active = pages
@@ -9201,6 +9240,7 @@ impl BrowserContext {
         let (_, initiator_origin, initiator_policy) = self
             .native_worker_authority(&owner)
             .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
+        let service_source = source.is_some();
         let (initiator_origin, initiator_policy) =
             source.unwrap_or((initiator_origin, initiator_policy));
         let parsed = Url::parse(url).map_err(|error| RuntimeError::Network(error.to_string()))?;
@@ -9250,9 +9290,20 @@ impl BrowserContext {
                 }
                 let mut key = parsed.clone();
                 key.set_fragment(None);
-                let resource = self
-                    .resolve_native_blob(&owner, key.as_str())
-                    .map_err(|error| RuntimeError::ContextService(error.to_string()))?;
+                // The entry captured when this navigation was started was
+                // checked against the document that started it. Without one,
+                // the live entry is checked against this page's own document.
+                let captured = if service_source {
+                    None
+                } else {
+                    self.take_blob_navigation_capture(&owner, key.as_str())
+                };
+                let resource = match captured {
+                    Some(resource) => resource,
+                    None => self
+                        .resolve_native_blob(&owner, key.as_str())
+                        .map_err(|error| RuntimeError::ContextService(error.to_string()))?,
+                };
                 let origin = SecurityOrigin::from_broker_authority(
                     &resource.origin.serialized,
                     &resource.origin.authority,
@@ -9707,6 +9758,9 @@ impl BrowserContext {
         {
             record.target_name.clear();
         }
+        // A published root Document is this page's first commit (its grant is
+        // spent) and retires every Document of the page (grants it minted).
+        retire_initial_navigation_grants(&mut pages, page_id);
         workers.root_lifetimes.insert(page_id, lifetime);
         workers.root_isolation.insert(
             page_id,
@@ -10714,6 +10768,7 @@ impl BrowserContext {
 
         let mut hyperlink_audit = hyperlink_audit::Pending::new(self.clone(), hyperlink_audit);
         let url = self.resolve_navigation_url(page_id, &url)?.to_string();
+        self.retain_initial_navigation_grant_for(page_id, &source, &url);
         let page = self
             .inner
             .group
@@ -10813,6 +10868,7 @@ impl BrowserContext {
         form_authority: Option<oryn_js::navigation::FormNavigationAuthority>,
         target: Option<crate::host::webdriver_script::AutomationRealmSnapshot>,
     ) -> Result<(), RuntimeError> {
+        self.clear_initial_navigation_grant(page_id);
         let url = self.resolve_navigation_url(page_id, &url)?.to_string();
         let page = self
             .inner
@@ -12844,6 +12900,7 @@ impl PageHandle {
         let mut granted_context = None;
         if let Some(context) = self.context.upgrade() {
             let context = BrowserContext { inner: context };
+            context.clear_initial_navigation_grant(self.page_id());
             let source_origin = context
                 .page_origin(self.page_id())
                 .unwrap_or_else(|_| "null".into());
@@ -15345,6 +15402,10 @@ struct PageState {
     frame_checkpoint: Option<(u64, u64, u64, ViewportState)>,
     #[cfg(feature = "v8-host")]
     back_forward_cache: BTreeMap<usize, BackForwardCacheEntry>,
+    // Generation of the root document whose response carried
+    // Cache-Control: no-store. That document is never kept for traversal.
+    #[cfg(feature = "v8-host")]
+    no_store_generation: Option<u64>,
     #[cfg(feature = "v8-host")]
     retired_agent_documents: std::collections::VecDeque<RetiredAgentDocument>,
     semantic_deltas: BTreeMap<u64, crate::semantic::SemanticGraphChanges>,
@@ -15386,6 +15447,18 @@ struct PageState {
     script_isolation: crate::agent_isolation::DocumentIsolationPolicy,
     response_policy_headers: Vec<(String, String)>,
     referrer_policy: crate::referrer::ReferrerPolicy,
+}
+
+/// Cache-Control: no-store on a document response. Such a document is not
+/// kept for history traversal; revisiting its entry fetches it again.
+#[cfg(feature = "v8-host")]
+fn response_forbids_storage(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cache-control")
+            && value
+                .split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+    })
 }
 
 #[cfg(feature = "v8-host")]
@@ -16693,6 +16766,8 @@ impl PageState {
             #[cfg(feature = "v8-host")]
             back_forward_cache: BTreeMap::new(),
             #[cfg(feature = "v8-host")]
+            no_store_generation: None,
+            #[cfg(feature = "v8-host")]
             retired_agent_documents: Default::default(),
             semantic_deltas: BTreeMap::new(),
             semantic_v6_deltas: BTreeMap::new(),
@@ -16879,6 +16954,30 @@ impl PageState {
         self.suspend_document(false)
     }
 
+    /// Whether the current root document may be kept for history traversal
+    /// when it is left (back/forward cache eligibility). This is the only
+    /// place which decides it: `prepare_root_departure_at_generation` and
+    /// `suspend_document_with_transition` both ask here, and the value they
+    /// obtain is what pagehide reports as `persisted` and what is passed on
+    /// to the later suspension. A further rule belongs in this function.
+    ///
+    /// Not kept: a document which has not finished loading, one left while
+    /// a navigation response is pending, one whose response carried
+    /// Cache-Control: no-store, and one where the root Window or the Window
+    /// of a live in-process frame has an unload listener or handler. The
+    /// last two are user-agent choices which HTML permits; such an entry is
+    /// fetched again when it is revisited.
+    #[cfg(feature = "v8-host")]
+    fn root_document_traversal_eligible(&self) -> bool {
+        let Some(executable) = self.executable.as_ref() else {
+            return false;
+        };
+        executable.document_load_complete()
+            && self.pending_navigation_response.is_none()
+            && self.no_store_generation != Some(self.document_generation)
+            && !executable.has_unload_handlers()
+    }
+
     #[cfg(feature = "v8-host")]
     #[cfg(test)]
     fn suspend_document(&mut self, retain_for_rollback: bool) -> Result<(), RuntimeError> {
@@ -16895,12 +16994,11 @@ impl PageState {
         let Some(index) = self.history_index else {
             return Ok(());
         };
+        let reusable =
+            delivered_persisted.unwrap_or_else(|| self.root_document_traversal_eligible());
         let Some(executable) = self.executable.as_mut() else {
             return Ok(());
         };
-        let reusable = delivered_persisted.unwrap_or_else(|| {
-            executable.document_load_complete() && self.pending_navigation_response.is_none()
-        });
         Self::check_navigation_operation(executable, &self.script_navigation_operation)?;
         if delivered_persisted.is_none() {
             let mut event = executable
@@ -17775,6 +17873,10 @@ impl PageState {
         } else {
             None
         };
+        #[cfg(feature = "v8-host")]
+        let response_no_store = response_policy
+            .as_deref()
+            .is_some_and(response_forbids_storage);
         let response_grant = navigation_resource
             .as_ref()
             .and_then(|resource| resource.response_policy.clone());
@@ -18016,6 +18118,10 @@ impl PageState {
         }
         self.last_issued_document_generation = generation;
         self.document_generation = generation;
+        #[cfg(feature = "v8-host")]
+        {
+            self.no_store_generation = response_no_store.then_some(generation);
+        }
         #[cfg(feature = "v8-host")]
         self.frame_states.clear();
         self.revision += 1;

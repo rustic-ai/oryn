@@ -24,6 +24,8 @@ struct State {
     stream_operations: BTreeMap<HostOperationId, StreamOperation>,
     sockets: BTreeMap<u64, cleanup::Ticket>,
     socket_closes: BTreeMap<HostOperationId, u64>,
+    /// Diagnostic memory of submitted operations; empty unless enabled.
+    traces: BTreeMap<HostOperationId, crate::agent_timing::PlatformTrace>,
 }
 pub struct AgentPlatformHost {
     transport: Arc<dyn WorkerTransport>,
@@ -48,6 +50,8 @@ impl AgentPlatformHost {
         }
         {
             let mut state = self.state.borrow_mut();
+            crate::agent_timing::platform_endpoint_failed(&message, state.pending.len());
+            state.traces.clear();
             state.receipts.clear();
             state.streams.clear();
             state.stream_operations.clear();
@@ -185,6 +189,12 @@ impl AgentPlatformHost {
                 ticket.accept();
             }
             state.pending.remove(&completion.operation_id);
+            let trace = state.traces.remove(&completion.operation_id);
+            crate::agent_timing::platform_completed(
+                completion.operation_id.0,
+                trace,
+                &completion.result,
+            );
             state.ready.push_back(completion);
         }
         for ticket in reservations {
@@ -289,6 +299,10 @@ impl PlatformHost for AgentPlatformHost {
                 .insert(operation_id, *socket_id);
         }
         self.state.borrow_mut().pending.insert(operation_id);
+        let trace = crate::agent_timing::platform_submitted(operation_id.0, &request);
+        if let Some(trace) = trace {
+            self.state.borrow_mut().traces.insert(operation_id, trace);
+        }
         match self.transport.request(AgentServiceRequest::PlatformSubmit {
             operation_id,
             request,
@@ -296,10 +310,12 @@ impl PlatformHost for AgentPlatformHost {
             Ok(AgentServiceResponse::Done) => Ok(()),
             result => {
                 self.state.borrow_mut().pending.remove(&operation_id);
+                self.state.borrow_mut().traces.remove(&operation_id);
                 let message = match result {
                     Err(error) => error.to_string(),
                     _ => "agent platform submit response mismatch".into(),
                 };
+                crate::agent_timing::platform_refused(operation_id.0, trace, &message);
                 // The parent may have admitted work before a transport failure.
                 // Revoke all ownership rather than leave an untracked resource.
                 self.fail(message.clone());
@@ -328,6 +344,7 @@ impl PlatformHost for AgentPlatformHost {
         }
         {
             let mut state = self.state.borrow_mut();
+            state.traces.clear();
             state.pending.clear();
             state.ready.clear();
             state.receipts.clear();

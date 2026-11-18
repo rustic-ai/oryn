@@ -526,6 +526,7 @@ pub(super) fn create<'s>(
             abort_completion: None,
             writer_id: None,
             high_water_mark: 1.0,
+            sizing: None,
             busy: false,
             closing: false,
             started: true,

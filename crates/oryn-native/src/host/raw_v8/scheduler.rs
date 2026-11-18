@@ -554,7 +554,12 @@ impl RawV8Host {
         #[cfg(unix)]
         let external_delivered = {
             let _stage = crate::native_timing::stage("host.timers.remote_messages");
-            self.poll_remote_message_tasks()?
+            // A page owner polls the parent queues of its own root and child
+            // frames, as it pumps only their timers below. Every sibling root
+            // of a shared host has its own driver; sweeping all of them here
+            // cost each actor turn a parent exchange per realm of the host.
+            let own_realms = terminal.map(|_| self.active_root_realm_ids());
+            self.poll_remote_message_tasks_for(own_realms.as_deref())?
         };
         #[cfg(not(unix))]
         let external_delivered = 0;

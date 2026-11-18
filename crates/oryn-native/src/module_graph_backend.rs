@@ -452,6 +452,68 @@ impl ModuleGraphBackend {
         }
         Ok(())
     }
+    /// A script element whose module script comes from the document's module
+    /// map, or from another element's request, sends no request of its own.
+    /// Give it the check that request would have had: the element's nonce and
+    /// parser metadata against the element's policy. A modulepreload (whose
+    /// own request is "not-parser-inserted") therefore cannot make a script
+    /// element run that could not have fetched the module itself. Unlike the
+    /// fetch methods this runs on the page actor: it is a decision only, and
+    /// in a window it is one synchronous parent request, as for inline script.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn authorize_module_consumer(
+        &self,
+        host: &RawV8Host,
+        fetch: &Fetch,
+        response: &str,
+    ) -> Result<bool, HostError> {
+        let request = crate::csp::CspRequest {
+            destination: fetch.kind.csp_destination(),
+            url: fetch.url.clone(),
+            nonce: fetch.nonce.clone(),
+            inline_source: None,
+            parser_inserted: fetch.parser_inserted,
+            initiated_by_trusted_script: !fetch.parser_inserted,
+        };
+        match self {
+            #[cfg(unix)]
+            Self::Window(client, page_id, creator, script_policy) => {
+                let creator = match creator {
+                    Some((creator, _)) => creator.clone(),
+                    None => host.native_script_creator()?,
+                };
+                match client
+                    .request(
+                        crate::context_service::ContextServiceRequest::AuthorizeModuleScriptConsumer {
+                            page_id: *page_id,
+                            creator,
+                            script_policy: script_policy.clone(),
+                            request,
+                            response_url: Some(response.to_owned()),
+                        },
+                    )
+                    .map_err(infrastructure)?
+                {
+                    crate::context_service::ContextServiceResponse::PreloadConsumptionAuthorized {
+                        allowed,
+                    } => Ok(allowed),
+                    _ => Err(infrastructure(
+                        "parent returned an invalid module consumer response",
+                    )),
+                }
+            }
+            Self::Broker { .. } | Self::Sources(..) => {
+                let Some(policy) = self.local_script_policy() else {
+                    return Ok(true);
+                };
+                let decision = policy.authorize_module_consumer(&request, Some(response));
+                self.report_violations(policy, decision.violations)?;
+                Ok(decision.allowed)
+            }
+            // Worker module graphs have no script element roots.
+            Self::Worker { .. } => Ok(true),
+        }
+    }
     fn resource_job(&self) -> Result<Option<super::script_admission::ResourceJob>, HostError> {
         match self {
             #[cfg(unix)]

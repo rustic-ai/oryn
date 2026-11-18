@@ -188,6 +188,12 @@ pub(super) fn enqueue<'s>(
     id: u64,
     chunk: Option<v8::Local<'s, v8::Value>>,
 ) -> Result<v8::Local<'s, v8::Promise>, V8BindingError> {
+    // WritableStreamDefaultControllerGetChunkSize runs before the state of
+    // the stream is examined; size() is author code and may change it.
+    let size = match chunk {
+        Some(chunk) => queue_sizing::writable_chunk_size(scope, state, id, chunk)?,
+        None => queue_sizing::ChunkSize::Count,
+    };
     let resolver = v8::PromiseResolver::new(scope)
         .ok_or(V8BindingError::Allocation("writable operation promise"))?;
     {
@@ -215,10 +221,22 @@ pub(super) fn enqueue<'s>(
         if chunk.is_none() {
             stream.closing = true;
         }
+        if let queue_sizing::ChunkSize::Size(size) = &size {
+            let queued = stream.queue.iter().filter(|r| r.chunk.is_some()).count();
+            if let Some(sizing) = &mut stream.sizing {
+                sizing.push(queued, *size);
+            }
+        }
         stream.queue.push_back(Request {
             chunk: chunk.map(|value| stream_graph::Owned::new(scope, value)),
             resolver: stream_graph::Owned::new(scope, resolver),
         });
+    }
+    if let queue_sizing::ChunkSize::Invalid(reason) = size {
+        // EnqueueValueWithSize refused the size: the write request stays
+        // queued and is rejected with the RangeError as the stream errors.
+        let reason = stream_graph::local(scope, reason);
+        error(scope, state, id, reason)?;
     }
     writable_writers::refresh(scope, state, id)?;
     pump(scope, state, id)?;
