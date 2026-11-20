@@ -797,6 +797,7 @@ impl PageState {
                 .back_forward_cache
                 .get(&index)
                 .is_some_and(|entry| entry.reusable)
+            && self.cached_document_restorable(index)
         {
             transaction.phase = NavigationTransactionPhase::Departure {
                 input: RootNavigationInput::Cached(index),

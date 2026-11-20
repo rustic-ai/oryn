@@ -46,6 +46,7 @@ pub(super) fn publish(
             .snapshot_inline_styles
             .borrow_mut()
             .retain(|node, _| !nodes.contains_key(node));
+        source.inline_style_reconciled.invalidate();
         source
             .pending_dynamic_stylesheets
             .borrow_mut()

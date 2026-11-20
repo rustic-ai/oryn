@@ -15586,7 +15586,6 @@ impl RustExecutableDocument {
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("checkpoint_embedded_intrinsics");
-                let _stage = crate::native_timing::stage("executable.checkpoint.embedded_intrinsics");
                 self.refresh_embedded_intrinsics()?;
             }
             if Self::page_task_retired(terminal_control) {
@@ -15637,8 +15636,6 @@ impl RustExecutableDocument {
                 {
                     let _close_phase =
                         crate::ipc_progress::close_admission::phase("checkpoint_realm_activation");
-                    let _stage =
-                        crate::native_timing::stage("executable.checkpoint.realm_activation");
                     self.agent.host.activate_realm(realm)?;
                 }
                 if Self::page_task_retired(terminal_control) {
@@ -15740,27 +15737,24 @@ impl RustExecutableDocument {
                 .zip(after.as_ref())
                 .is_some_and(|(before, after)| before == after);
             if !runnable && !pending && unchanged {
-                crate::native_timing::count("executable.checkpoint_idle_break", 1);
                 break;
             }
             if runnable {
                 crate::native_timing::count("executable.checkpoint_runnable", 1);
             }
-            if pending {
-                crate::native_timing::count("executable.checkpoint_pending_local", 1);
-                if crate::native_timing::enabled() {
-                    // Which queue kept this pass from being the last one.
-                    crate::native_timing::count(
-                        if self.pending_frame_form_history.is_some() {
-                            "executable.checkpoint_pending.frame_form_history"
-                        } else {
-                            self.agent
-                                .host
-                                .pending_executable_checkpoint_work_reason(self.top_realm)
-                        },
-                        1,
-                    );
-                }
+            if pending && crate::native_timing::enabled() {
+                // Which queue kept this pass from being the last one. The
+                // counts of this family add up to the passes kept pending.
+                crate::native_timing::count(
+                    if self.pending_frame_form_history.is_some() {
+                        "executable.checkpoint_pending.frame_form_history"
+                    } else {
+                        self.agent
+                            .host
+                            .pending_executable_checkpoint_work_reason(self.top_realm)
+                    },
+                    1,
+                );
             }
             if !unchanged {
                 crate::native_timing::count(

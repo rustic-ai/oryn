@@ -895,7 +895,14 @@ impl RawV8Host {
         Ok(native_script_report_queue(scope))
     }
     fn publish_native_resource_timings(&mut self) {
-        // Called once per realm step from two places and walks every realm.
+        // Called once per realm step from two places. Every producer counts its
+        // finished records in `resource_timing_pending`; with none queued the
+        // walk over every realm below drains only empty queues.
+        if !crate::resource_timing_pending::any() {
+            return;
+        }
+        #[cfg(test)]
+        RESOURCE_TIMING_WALKS.with(|walks| walks.set(walks.get() + 1));
         let _stage = crate::native_timing::stage("host.resource_timings");
         #[cfg(unix)]
         self.publish_external_resource_timings();
@@ -2021,6 +2028,9 @@ impl RawV8Host {
 }
 #[cfg(test)]
 thread_local! {static FAIL_IMPORT_SETTLEMENT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+// Walks of `publish_native_resource_timings` made on this thread.
+#[cfg(test)]
+thread_local! {static RESOURCE_TIMING_WALKS:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 
 #[cfg(test)]
 mod dynamic_import_continuation_tests {
@@ -2304,6 +2314,69 @@ mod dynamic_import_continuation_tests {
         drop(active);
         host.execute("const entries=performance.getEntriesByName('https://example.test/resource.js');if(entries.length!==1||entries[0].initiatorType!=='script'||entries[0].responseEnd<entries[0].startTime)throw Error('native timing not published before execution')").unwrap();
         host.execute("if(performance.getEntriesByType('resource').length!==1)throw Error('duplicate native timing')").unwrap();
+    }
+    #[test]
+    fn resource_timing_walk_runs_only_while_a_finished_record_is_queued() {
+        let walks = || RESOURCE_TIMING_WALKS.with(std::cell::Cell::get);
+        let mut host = host();
+        let producer = host.script_report_queue().unwrap();
+        // An unfinished load is not queued: its guard holds the record.
+        let first = producer.time_resource("https://example.test/first.js", "script");
+        let second = producer.time_resource("https://example.test/second.css", "link");
+        drop(first);
+        // The count is at least this record, whatever other tests do.
+        assert!(crate::resource_timing_pending::any());
+        let before = walks();
+        host.publish_native_resource_timings();
+        assert_eq!(walks(), before + 1, "a queued record must be published");
+        host.execute("const first=performance.getEntriesByType('resource');if(first.length!==1||first[0].name!=='https://example.test/first.js'||first[0].initiatorType!=='script')throw Error('first entry '+first.map(e=>e.name))").unwrap();
+        // The counter is process-wide and other tests of this binary queue
+        // records too, so wait for a call that finds nothing queued anywhere.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let before = walks();
+            host.publish_native_resource_timings();
+            if walks() == before {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "resource timing count never returned to zero"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.execute("if(performance.getEntriesByType('resource').length!==1)throw Error('entry changed by an idle call')").unwrap();
+        drop(second);
+        assert!(crate::resource_timing_pending::any());
+        let before = walks();
+        host.publish_native_resource_timings();
+        assert_eq!(walks(), before + 1);
+        host.execute("const all=performance.getEntriesByType('resource').map(e=>e.name+'|'+e.initiatorType).sort().join(',');if(all!=='https://example.test/first.js|script,https://example.test/second.css|link')throw Error('entries '+all)").unwrap();
+    }
+    #[test]
+    fn dropped_resource_timing_queue_gives_back_its_count() {
+        // A queue that nobody drains must not keep every host walking.
+        let queue = Arc::new(crate::executable::module_graph_load::ScriptCspReports::default());
+        drop(queue.time_resource("https://example.test/undrained.js", "script"));
+        assert!(crate::resource_timing_pending::any());
+        assert_eq!(queue.take_timings().len(), 1);
+        drop(queue.time_resource("https://example.test/undrained.js", "script"));
+        drop(queue);
+        let mut host = host();
+        let walks = || RESOURCE_TIMING_WALKS.with(std::cell::Cell::get);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let before = walks();
+            host.publish_native_resource_timings();
+            if walks() == before {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a dropped queue left its records counted"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     #[test]
     fn standalone_import_defers_graph_evaluation_and_shares_namespace() {

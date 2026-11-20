@@ -249,10 +249,6 @@ impl RawV8Host {
                 .unwrap_or_else(|| dom.borrow_mut().drain_mutations());
             let cursor = dom.borrow().mutation_cursor();
             let realms = self.binding_states.keys().copied().collect::<Vec<_>>();
-            // One sweep visits every realm of the agent, and the checkpoint
-            // calls this once per realm: count both to size the product.
-            crate::native_timing::count("host.observers.sweeps", 1);
-            crate::native_timing::count("host.observers.sweep_realms", realms.len() as u64);
             // The observer checkpoint (`queue_mutation_observer_microtask` and
             // the microtask checkpoint after it) is agent-wide: it reads every
             // realm, whichever context is entered. Only three steps of a visit
@@ -266,7 +262,6 @@ impl RawV8Host {
             // act, or whose lifecycle work or `selectionchange` does act, is
             // visited completely. The first visit of every sweep is complete.
             let mut settled = false;
-            let mut idle_realms = 0_u64;
             for realm in realms {
                 let Some(state) = self.binding_states.get(&realm).cloned() else {
                     continue;
@@ -316,7 +311,6 @@ impl RawV8Host {
                     && !selection_changed
                     && realm_dom.borrow().mutation_cursor() == realm_cursor
                 {
-                    idle_realms += 1;
                     continue;
                 }
                 queue_mutation_observer_microtask(scope);
@@ -339,7 +333,6 @@ impl RawV8Host {
                         .is_some_and(|before| before == agent_journal_stamp(&self.binding_states))
                     && oryn_js::v8_bindings::observer_checkpoint_settled(scope);
             }
-            crate::native_timing::count("host.observers.sweep_idle_realms", idle_realms);
             dom.borrow_mut()
                 .release_mutation_roots(&mutations)
                 .map_err(|error| crate::host::host_execution_error(&error))?;
@@ -615,20 +608,14 @@ impl RawV8Host {
         if self.worker_tasks_stopped() || retired() {
             return Ok(0);
         }
-        let closed = {
-            let _stage = crate::native_timing::stage("host.timers.script_closes");
-            self.poll_standalone_script_closes()?
-        };
+        let closed = self.poll_standalone_script_closes()?;
         if closed != 0 {
             return Ok(closed);
         }
         // WebAssembly compilations observed by the code-generation callback
         // owe their CSP report now that V8 has returned to the host.
         self.report_wasm_code_generation();
-        {
-            let _stage = crate::native_timing::stage("host.timers.background_reports");
-            self.drain_background_script_reports()?
-        };
+        self.drain_background_script_reports()?;
         #[cfg(unix)]
         let external_delivered = {
             let _stage = crate::native_timing::stage("host.timers.remote_messages");
@@ -770,11 +757,8 @@ impl RawV8Host {
                 oryn_js::v8_bindings::poll_native_media_queries(scope, &state)
                     .map_err(|error| crate::host::host_execution_error(&error))?
             };
-            delivered += {
-                let _stage = crate::native_timing::stage("host.timers.visual_viewport");
-                oryn_js::v8_bindings::poll_native_visual_viewport(scope, &state)
-                    .map_err(|error| crate::host::host_execution_error(&error))?
-            };
+            delivered += oryn_js::v8_bindings::poll_native_visual_viewport(scope, &state)
+                .map_err(|error| crate::host::host_execution_error(&error))?;
             delivered += {
                 let _stage = crate::native_timing::stage("host.timers.platform");
                 oryn_js::v8_bindings::poll_native_platform_paced(

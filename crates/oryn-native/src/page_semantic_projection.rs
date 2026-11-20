@@ -311,7 +311,6 @@ impl PageState {
         let executable = self.executable.as_ref().unwrap();
         #[cfg(test)]
         semantic_sync_faults::check(semantic_sync_faults::Stage::Controls)?;
-        let _controls_stage = crate::native_timing::stage("page.semantic_sync.controls");
         executable
             .populate_semantic_control_state(&mut graph)
             .map_err(|error| {

@@ -37,6 +37,47 @@ impl Drop for Check {
         RETAINED_STYLE_SOURCE.fetch_sub(self.charged, std::sync::atomic::Ordering::AcqRel);
     }
 }
+/// What the last completed reconcile walk read, so that a call that would
+/// read the same things again can return without walking the document.
+///
+/// The walk reads node records and per-node stylesheet revisions of one
+/// arena (`DomArena::write_revision` covers both, including writes that are
+/// never journaled: the nonce IDL value, CSSOM ownership of a style
+/// attribute, parser readiness of a style element), the document root and
+/// stream epoch of this binding, and three things owned by this binding: the
+/// policy callback, the snapshot boundary and the retained decisions. Every
+/// writer of those three outside the walk calls `invalidate`. The walk's own
+/// writes to them are not counted: the inputs are read before the walk, so
+/// any record the walk changes makes the next call walk again, and a walk
+/// that changes no record leaves nothing for a second walk to do.
+#[derive(Default)]
+pub(super) struct Reconciled {
+    writes: Cell<u64>,
+    inputs: Cell<Option<(oryn_dom::ArenaId, u64, NodeId, u64, u64)>>,
+}
+impl Reconciled {
+    /// The policy, the snapshot boundary or the retained decisions changed
+    /// outside a reconcile walk.
+    pub(super) fn invalidate(&self) {
+        self.writes.set(self.writes.get().wrapping_add(1));
+        self.inputs.set(None);
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Reconcile calls on this thread that walked the document.
+    static WALKS: Cell<u64> = const { Cell::new(0) };
+    /// Walk on every call, as before the walk was keyed on its inputs.
+    static ALWAYS_WALK: Cell<bool> = const { Cell::new(false) };
+}
+#[cfg(test)]
+fn always_walk() -> bool {
+    ALWAYS_WALK.with(Cell::get)
+}
+#[cfg(not(test))]
+fn always_walk() -> bool {
+    false
+}
 impl Check {
     fn retain(&mut self) -> Result<(), V8BindingError> {
         let bytes = self
@@ -79,6 +120,7 @@ fn stylesheet_text(dom: &DomRuntime, node: NodeId) -> Result<String, V8BindingEr
 impl V8BindingState {
     pub fn set_inline_style_policy(&self, policy: InlineStylePolicy) {
         self.inline_publication_cursor.set(None);
+        self.inline_style_reconciled.invalidate();
         *self.inline_style_policy.borrow_mut() = Some(policy);
     }
     pub fn stage_snapshot_inline_styles(&self, nodes: &[NodeId]) -> Result<(), V8BindingError> {
@@ -89,6 +131,7 @@ impl V8BindingState {
         }
         let mut pending = self.snapshot_inline_styles.borrow_mut();
         self.inline_publication_cursor.set(None);
+        self.inline_style_reconciled.invalidate();
         let mut dom = self.dom.borrow_mut();
         for node in nodes {
             let revision = dom.arena().stylesheet_revision(*node)?;
@@ -106,6 +149,7 @@ impl V8BindingState {
     }
     pub fn release_snapshot_inline_style(&self, node: NodeId) -> Result<(), V8BindingError> {
         self.inline_publication_cursor.set(None);
+        self.inline_style_reconciled.invalidate();
         if self
             .snapshot_inline_styles
             .borrow_mut()
@@ -129,6 +173,19 @@ impl V8BindingState {
         };
         let document = self.document_root();
         let epoch = self.document_stream_epoch();
+        // Read before the walk: see `Reconciled`. A walk that fails leaves
+        // nothing recorded, so the next call walks again.
+        let reading = {
+            let (arena, records) = self.dom.borrow().arena().write_revision();
+            let writes = self.inline_style_reconciled.writes.get();
+            (arena, records, document, epoch, writes)
+        };
+        if self.inline_style_reconciled.inputs.get() == Some(reading) && !always_walk() {
+            return Ok(());
+        }
+        self.inline_style_reconciled.inputs.set(None);
+        #[cfg(test)]
+        WALKS.with(|walks| walks.set(walks.get() + 1));
         self.inline_style_checks
             .borrow_mut()
             .retain(|_, check| check.document == document && check.epoch == epoch);
@@ -292,6 +349,9 @@ impl V8BindingState {
         self.inline_style_checks
             .borrow_mut()
             .retain(|key, _| live.contains(key));
+        // `invalidate` during the walk advanced `writes`, so these inputs can
+        // no longer match.
+        self.inline_style_reconciled.inputs.set(Some(reading));
         Ok(())
     }
 }
@@ -449,6 +509,324 @@ mod tests {
             state.reconcile_inline_style_policy(),
             Err(V8BindingError::Allocation("inline style policy input size"))
         ));
+    }
+
+    fn walks() -> u64 {
+        WALKS.with(Cell::get)
+    }
+    /// Reconcile once; whether that call walked the document.
+    fn walked(state: &V8BindingState) -> bool {
+        let before = walks();
+        state.reconcile_inline_style_policy().unwrap();
+        walks() != before
+    }
+    /// A walk that wrote a decision into a record is followed by one more
+    /// walk, which writes nothing; after that calls return without walking.
+    fn settle(state: &V8BindingState) {
+        let mut extra = 0;
+        while walked(state) {
+            extra += 1;
+            assert!(extra <= 1, "reconcile does not reach a fixed point");
+        }
+        assert!(!walked(state));
+    }
+
+    #[test]
+    fn reconcile_walks_only_after_one_of_its_inputs_changed() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            html::parse(
+                "<head><style id=s>p{color:red}</style></head><body><p id=p style=\"color:blue\"></p></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state =
+            install_generated_bindings(scope, context, dom.clone(), RealmId(943), 1).unwrap();
+        let sheet = dom.borrow().find_by_id("s").unwrap();
+        let styled = dom.borrow().find_by_id("p").unwrap();
+        let body = dom.borrow().arena().get(styled).unwrap().parent.unwrap();
+        let calls = Rc::new(Cell::new(0));
+        state.set_inline_style_policy(Rc::new({
+            let calls = calls.clone();
+            move |_, _, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(false)
+            }
+        }));
+        // First walk: one decision for the sheet, one for the attribute, both
+        // written into their records. The second walk finds them retained
+        // and writes nothing; from then on nothing is walked.
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 2);
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 2);
+        assert!(!walked(&state));
+        assert!(!walked(&state));
+        let allowed = |node: NodeId| {
+            let dom = dom.borrow();
+            let record = dom.arena().get(node).unwrap();
+            (
+                record.stylesheet_policy_allowed,
+                record.style_attribute_policy_allowed,
+            )
+        };
+        assert!(!allowed(sheet).0 && !allowed(styled).1);
+
+        // A journaled attribute write.
+        dom.borrow_mut()
+            .set_attribute(styled, "style", "color:green")
+            .unwrap();
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 3);
+        assert!(!allowed(styled).1);
+        settle(&state);
+
+        // CSSOM ownership of the attribute is a record field with no journal
+        // entry; a CSSOM-owned declaration is not subject to the policy.
+        dom.borrow_mut()
+            .arena_mut()
+            .get_mut(styled)
+            .unwrap()
+            .style_attribute_cssom = true;
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 3);
+        assert!(allowed(styled).1);
+        settle(&state);
+
+        // The nonce IDL value is not journaled either.
+        dom.borrow_mut()
+            .set_element_nonce(sheet, "abc".into())
+            .unwrap();
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 4);
+        settle(&state);
+
+        // Text under a style element.
+        dom.borrow_mut()
+            .set_text_content(sheet, "p{color:green}")
+            .unwrap();
+        assert!(walked(&state));
+        assert_eq!(calls.get(), 5);
+        assert!(!allowed(sheet).0);
+        settle(&state);
+
+        // A replaced policy is walked once; retained decisions stay.
+        let later = Rc::new(Cell::new(0));
+        state.set_inline_style_policy(Rc::new({
+            let later = later.clone();
+            move |_, _, _, _| {
+                later.set(later.get() + 1);
+                Ok(true)
+            }
+        }));
+        assert!(walked(&state));
+        assert_eq!((calls.get(), later.get()), (5, 0));
+        assert!(!allowed(sheet).0);
+        settle(&state);
+
+        // Parser readiness of a style element: a record field, not journaled.
+        dom.borrow_mut()
+            .arena_mut()
+            .get_mut(sheet)
+            .unwrap()
+            .stylesheet_parser_ready = false;
+        assert!(walked(&state));
+        assert!(
+            !state
+                .inline_style_checks
+                .borrow()
+                .contains_key(&(sheet, false))
+        );
+        settle(&state);
+
+        // The snapshot boundary.
+        state.stage_snapshot_inline_styles(&[styled]).unwrap();
+        assert!(walked(&state));
+        assert!(state.snapshot_inline_styles.borrow().contains_key(&styled));
+        settle(&state);
+        state.release_snapshot_inline_style(styled).unwrap();
+        assert!(!state.snapshot_inline_styles.borrow().contains_key(&styled));
+        settle(&state);
+
+        // A removed subtree.
+        assert!(
+            state
+                .inline_style_checks
+                .borrow()
+                .contains_key(&(styled, true))
+        );
+        dom.borrow_mut().set_text_content(body, "").unwrap();
+        assert!(walked(&state));
+        assert!(
+            !state
+                .inline_style_checks
+                .borrow()
+                .contains_key(&(styled, true))
+        );
+        settle(&state);
+        assert_eq!(later.get(), 0);
+    }
+
+    /// One reconcile per step, as a lifecycle checkpoint makes; returns what
+    /// the records and the binding hold after each step, and the walks made.
+    fn reconcile_script(realm: u32, always: bool) -> (Vec<String>, u64) {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            html::parse(
+                "<head><style id=s>p{color:red}</style></head><body><p id=p style=\"color:blue\"></p><p id=q></p></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state =
+            install_generated_bindings(scope, context, dom.clone(), RealmId(realm), 1).unwrap();
+        let sheet = dom.borrow().find_by_id("s").unwrap();
+        let styled = dom.borrow().find_by_id("p").unwrap();
+        let plain = dom.borrow().find_by_id("q").unwrap();
+        let body = dom.borrow().arena().get(styled).unwrap().parent.unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let verdict = Rc::new(Cell::new(false));
+        let install_policy = || {
+            state.set_inline_style_policy(Rc::new({
+                let calls = calls.clone();
+                let verdict = verdict.clone();
+                move |_, _, _, _| {
+                    calls.set(calls.get() + 1);
+                    Ok(verdict.get())
+                }
+            }));
+        };
+        let steps: Vec<Box<dyn Fn() + '_>> = vec![
+            Box::new(&install_policy),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .set_attribute(plain, "style", "color:green")
+                    .unwrap();
+            }),
+            Box::new(|| {
+                verdict.set(true);
+                dom.borrow_mut()
+                    .set_attribute(styled, "style", "color:red")
+                    .unwrap();
+            }),
+            Box::new(|| verdict.set(false)),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .arena_mut()
+                    .get_mut(plain)
+                    .unwrap()
+                    .style_attribute_cssom = true;
+            }),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .set_element_nonce(sheet, "abc".into())
+                    .unwrap();
+            }),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .set_text_content(sheet, "p{color:green}")
+                    .unwrap();
+            }),
+            Box::new(|| {
+                verdict.set(true);
+                install_policy();
+            }),
+            Box::new(|| {
+                state
+                    .stage_snapshot_inline_styles(&[styled, sheet])
+                    .unwrap()
+            }),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .set_attribute(styled, "style", "color:blue")
+                    .unwrap();
+            }),
+            Box::new(|| {}),
+            Box::new(|| {
+                dom.borrow_mut()
+                    .set_text_content(sheet, "p{color:blue}")
+                    .unwrap();
+            }),
+            Box::new(|| {
+                dom.borrow_mut().remove_attribute(plain, "style").unwrap();
+            }),
+            Box::new(|| {
+                dom.borrow_mut().set_text_content(body, "").unwrap();
+            }),
+            Box::new(|| {}),
+        ];
+        ALWAYS_WALK.with(|flag| flag.set(always));
+        let before = walks();
+        let mut seen = Vec::new();
+        for step in &steps {
+            step();
+            state.reconcile_inline_style_policy().unwrap();
+            let dom = dom.borrow();
+            let records = [sheet, styled, plain]
+                .into_iter()
+                .map(|node| match dom.arena().get(node) {
+                    Ok(record) => format!(
+                        "{}{}{}",
+                        u8::from(record.stylesheet_policy_allowed),
+                        u8::from(record.style_attribute_policy_allowed),
+                        u8::from(record.stylesheet_parser_ready)
+                    ),
+                    Err(_) => "gone".into(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let checks = state
+                .inline_style_checks
+                .borrow()
+                .iter()
+                .map(|((node, attribute), check)| {
+                    format!(
+                        "{}:{}:{}:{}:{:?}:{}",
+                        [sheet, styled, plain]
+                            .iter()
+                            .position(|known| known == node)
+                            .unwrap(),
+                        attribute,
+                        check.source,
+                        check.cssom,
+                        check.nonce,
+                        check.refusal.is_some()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            seen.push(format!(
+                "{records}|{checks}|waiting={}|calls={}|events={}",
+                state.snapshot_inline_styles.borrow().len(),
+                calls.get(),
+                state.stylesheet_event_tasks.borrow().len()
+            ));
+        }
+        ALWAYS_WALK.with(|flag| flag.set(false));
+        (seen, walks() - before)
+    }
+
+    #[test]
+    fn keyed_reconcile_leaves_the_same_state_as_walking_every_time() {
+        let (reference, every) = reconcile_script(944, true);
+        let (keyed, fewer) = reconcile_script(945, false);
+        assert_eq!(keyed, reference);
+        assert_eq!(every, 17);
+        assert!(fewer < every, "{fewer} walks");
+        // The script does refuse and admit sources, so it compares something.
+        assert!(reference.iter().any(|step| step.contains("None:true")));
+        assert_ne!(reference.first(), reference.last());
     }
 
     #[test]

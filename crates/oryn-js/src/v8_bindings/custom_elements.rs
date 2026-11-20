@@ -93,6 +93,124 @@ struct RegistryPool {
     next: u64,
     scopes: BTreeMap<u64, Rc<DefinitionRegistry>>,
     native_roots: BTreeMap<u64, v8::Global<v8::Object>>,
+    /// Set together with `native_roots`, and only by a refresh that needed
+    /// no retention proof: what that refresh read.
+    root_refresh: Option<RootRefreshInputs>,
+}
+/// One binding's part of what a registry-root refresh reads as long as no
+/// retention proof is needed: whether it is retired, which document it has,
+/// the records of its arena (the registry association of the document and of
+/// every node; `DomArena::write_revision`), and whether it holds a custom
+/// element at all. `instance` is never reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RootRefreshState {
+    instance: u64,
+    retired: bool,
+    arena: (oryn_dom::ArenaId, u64),
+    document: NodeId,
+    custom_elements: bool,
+}
+impl RootRefreshState {
+    fn read(state: &V8BindingState) -> Self {
+        Self {
+            instance: state.instance_id,
+            retired: state.execution_retired(),
+            arena: state.dom.borrow().arena().write_revision(),
+            document: state.document_root(),
+            custom_elements: !state.custom_elements.elements.borrow().is_empty(),
+        }
+    }
+}
+struct RootRefreshInputs {
+    states: Vec<RootRefreshState>,
+    /// Ids of the pooled registries, in pool order.
+    registries: Vec<u64>,
+    prove_rootless: bool,
+    /// Indices into `states`: bindings whose arena would have been proved had
+    /// it held a native lease. The ledger has no revision; it is read again.
+    leaseless: Vec<usize>,
+}
+/// Whether a refresh now would read exactly what the refresh that produced
+/// the pool's current roots read, and so produce the same roots. Never true
+/// after a refresh that ran a retention proof: a proof reads the native root
+/// ledger and the traced owners, which nothing here can key.
+fn registry_roots_are_current(scope: &mut v8::PinScope, states: &[Rc<V8BindingState>]) -> bool {
+    let Some(pool) = scope.get_slot::<RegistryPool>() else {
+        return false;
+    };
+    let Some(seen) = &pool.root_refresh else {
+        return false;
+    };
+    seen.prove_rootless == prove_rootless_arenas()
+        && seen.states.len() == states.len()
+        && pool.scopes.keys().eq(seen.registries.iter())
+        && states
+            .iter()
+            .zip(&seen.states)
+            .all(|(state, before)| RootRefreshState::read(state) == *before)
+        && seen
+            .leaseless
+            .iter()
+            .all(|index| !states[*index].dom.borrow().has_native_roots())
+}
+/// Make the pool's native roots exactly the roots of `registries`, and record
+/// what the refresh read. A root that is already held is kept: it keeps the
+/// registry's object alive, and a registry gets another object only after
+/// the previous one was collected, so the held Global is the one that would
+/// be created here. Nothing is changed when a new root cannot be made.
+fn publish_registry_roots(
+    scope: &mut v8::PinScope,
+    registries: &[Rc<DefinitionRegistry>],
+    inputs: Option<RootRefreshInputs>,
+) -> Result<(), V8BindingError> {
+    let mut wanted = BTreeSet::new();
+    let mut created = Vec::new();
+    for registry in registries {
+        let id = registry.id.get();
+        wanted.insert(id);
+        if scope
+            .get_slot::<RegistryPool>()
+            .is_some_and(|pool| pool.native_roots.contains_key(&id))
+        {
+            continue;
+        }
+        let object = registry_object(scope, registry)?;
+        created.push((id, v8::Global::new(scope, object)));
+        #[cfg(test)]
+        REGISTRY_ROOTS_CREATED.with(|count| count.set(count.get() + 1));
+    }
+    if let Some(pool) = scope.get_slot_mut::<RegistryPool>() {
+        pool.native_roots.retain(|id, _| wanted.contains(id));
+        pool.native_roots.extend(created);
+        pool.root_refresh = inputs;
+    }
+    Ok(())
+}
+/// Drop pooled registries that have no native root and whose object was
+/// collected.
+fn prune_collected_registries(scope: &mut v8::PinScope) {
+    let dead = scope
+        .get_slot::<RegistryPool>()
+        .map(|pool| {
+            pool.scopes
+                .iter()
+                .filter_map(|(id, registry)| {
+                    (!pool.native_roots.contains_key(id)
+                        && registry
+                            .object
+                            .borrow()
+                            .as_ref()
+                            .is_none_or(|object| object.to_local(scope).is_none()))
+                    .then_some(*id)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if let Some(pool) = scope.get_slot_mut::<RegistryPool>() {
+        for id in dead {
+            pool.scopes.remove(&id);
+        }
+    }
 }
 fn definition_constructor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -277,6 +395,36 @@ fn live_document_registry_ids(states: &[Rc<V8BindingState>]) -> BTreeSet<u64> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Refreshes that built the traced-root snapshot and ran the proof.
+    static REGISTRY_ROOT_PROOFS: Cell<usize> = const { Cell::new(0) };
+    /// Prove every candidate arena, as before the rootless-arena rule.
+    static PROVE_ROOTLESS_ARENAS: Cell<bool> = const { Cell::new(false) };
+    /// Refreshes that recomputed the registry roots.
+    static REGISTRY_ROOT_COMPUTATIONS: Cell<usize> = const { Cell::new(0) };
+    /// Registry root Globals created.
+    static REGISTRY_ROOTS_CREATED: Cell<usize> = const { Cell::new(0) };
+    /// Recompute on every refresh, as before the roots were keyed.
+    static RECOMPUTE_REGISTRY_ROOTS: Cell<bool> = const { Cell::new(false) };
+}
+#[cfg(test)]
+fn recompute_registry_roots() -> bool {
+    RECOMPUTE_REGISTRY_ROOTS.with(Cell::get)
+}
+#[cfg(not(test))]
+fn recompute_registry_roots() -> bool {
+    false
+}
+#[cfg(test)]
+fn prove_rootless_arenas() -> bool {
+    PROVE_ROOTLESS_ARENAS.with(Cell::get)
+}
+#[cfg(not(test))]
+fn prove_rootless_arenas() -> bool {
+    false
+}
+
 pub(super) fn refresh_native_registry_roots(
     scope: &mut v8::PinScope,
 ) -> Result<(), V8BindingError> {
@@ -306,6 +454,26 @@ pub(super) fn refresh_native_registry_roots(
         return Ok(());
     }
     traced_native_roots::refresh_range_endpoints(scope, &states)?;
+    // Nothing this refresh would read has changed since the roots were made.
+    // The pool is still pruned: collection of an unrooted registry's object
+    // is not an input that can be keyed.
+    if !recompute_registry_roots() && registry_roots_are_current(scope, &states) {
+        prune_collected_registries(scope);
+        return Ok(());
+    }
+    #[cfg(test)]
+    REGISTRY_ROOT_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+    // Read before anything else, so that a change made while the roots are
+    // computed is seen by the next refresh.
+    let mut inputs = RootRefreshInputs {
+        states: states
+            .iter()
+            .map(|state| RootRefreshState::read(state))
+            .collect(),
+        registries: Vec::new(),
+        prove_rootless: prove_rootless_arenas(),
+        leaseless: Vec::new(),
+    };
     // A live Document independently roots its explicit registry, even when
     // the registry was created by a now-retired binding before replacement.
     // The current document association is authoritative; Registry.owner is a
@@ -315,19 +483,15 @@ pub(super) fn refresh_native_registry_roots(
         .get_slot::<RegistryPool>()
         .map(|pool| pool.scopes.values().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
+    inputs.registries = registries
+        .iter()
+        .map(|registry| registry.id.get())
+        .collect();
     if registries
         .iter()
         .all(|registry| ids.contains(&registry.id.get()))
     {
-        let mut roots = BTreeMap::new();
-        for registry in registries {
-            let object = registry_object(scope, &registry)?;
-            roots.insert(registry.id.get(), v8::Global::new(scope, object));
-        }
-        if let Some(pool) = scope.get_slot_mut::<RegistryPool>() {
-            pool.native_roots = roots;
-        }
-        return Ok(());
+        return publish_registry_roots(scope, &registries, Some(inputs));
     }
     // The traced-root snapshot is read only to prove that a registry no live
     // document roots is still retained by a node, and a proof reads only the
@@ -339,8 +503,24 @@ pub(super) fn refresh_native_registry_roots(
     // its registry pooled until its wrapper is collected; without this scope
     // that alone made every operation of the page that replaced it pay for
     // the page's own native roots.
+    //
+    // A proof succeeds only through `Snapshot::independent`: a node whose
+    // native lease count exceeds its traced leases, or the document of a
+    // binding that is not retired. Every node a walk visits is in the arena
+    // the walk started in. So an arena that holds no live document and whose
+    // ledger has no native lease at all (traced leases never exceed it)
+    // cannot retain any registry, whatever its tree, its associations or its
+    // custom elements are: it needs no snapshot and no walk. This is decided
+    // from the current ledger on every refresh, never remembered, so a lease
+    // taken on a node of a retired document (or a binding that is live again)
+    // is seen by the very next refresh. Any other arena is proved as before.
+    let live_arenas = states
+        .iter()
+        .filter(|state| !state.execution_retired())
+        .map(|state| state.dom.borrow().arena().id())
+        .collect::<BTreeSet<_>>();
     let mut proof_arenas = BTreeSet::new();
-    for state in &states {
+    for (index, state) in states.iter().enumerate() {
         let dom = state.dom.borrow();
         if !state.custom_elements.elements.borrow().is_empty()
             || registries.iter().any(|registry| {
@@ -348,7 +528,14 @@ pub(super) fn refresh_native_registry_roots(
                 !ids.contains(&id) && !dom.arena().custom_registry_nodes(id).is_empty()
             })
         {
-            proof_arenas.insert(dom.arena().id());
+            if live_arenas.contains(&dom.arena().id())
+                || dom.has_native_roots()
+                || prove_rootless_arenas()
+            {
+                proof_arenas.insert(dom.arena().id());
+            } else {
+                inputs.leaseless.push(index);
+            }
         }
     }
     let mut runtimes: BTreeMap<usize, (SharedDomRuntime, Vec<Rc<V8BindingState>>)> =
@@ -364,6 +551,8 @@ pub(super) fn refresh_native_registry_roots(
     let roots = if proof_arenas.is_empty() {
         traced_native_roots::Snapshot::default()
     } else {
+        #[cfg(test)]
+        REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(proofs.get() + 1));
         traced_native_roots::Snapshot::capture_scoped(&states, Some(proof_arenas.clone()))?
     };
     for state in states {
@@ -414,38 +603,13 @@ pub(super) fn refresh_native_registry_roots(
             }
         }
     }
-    let mut roots = BTreeMap::new();
-    for id in ids {
-        if let Some(registry) = registry_by_id(scope, id) {
-            let object = registry_object(scope, &registry)?;
-            roots.insert(id, v8::Global::new(scope, object));
-        }
-    }
-    if let Some(pool) = scope.get_slot_mut::<RegistryPool>() {
-        pool.native_roots = roots;
-    }
-    let dead = scope
-        .get_slot::<RegistryPool>()
-        .map(|pool| {
-            pool.scopes
-                .iter()
-                .filter_map(|(id, registry)| {
-                    (!pool.native_roots.contains_key(id)
-                        && registry
-                            .object
-                            .borrow()
-                            .as_ref()
-                            .is_none_or(|object| object.to_local(scope).is_none()))
-                    .then_some(*id)
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if let Some(pool) = scope.get_slot_mut::<RegistryPool>() {
-        for id in dead {
-            pool.scopes.remove(&id);
-        }
-    }
+    let rooted = ids
+        .into_iter()
+        .filter_map(|id| registry_by_id(scope, id))
+        .collect::<Vec<_>>();
+    // A refresh that ran a proof is never reused.
+    publish_registry_roots(scope, &rooted, proof_arenas.is_empty().then_some(inputs))?;
+    prune_collected_registries(scope);
     Ok(())
 }
 fn register_definition_registry(
@@ -5094,6 +5258,373 @@ mod form_associated_regressions {
         );
         assert!(pool.scopes.contains_key(&departed_id));
         assert!(pool.scopes.contains_key(&current_id));
+    }
+
+    fn refreshed_registry_roots(scope: &mut v8::PinScope) -> BTreeSet<u64> {
+        refresh_native_registry_roots(scope).unwrap();
+        scope
+            .get_slot::<RegistryPool>()
+            .unwrap()
+            .native_roots
+            .keys()
+            .copied()
+            .collect()
+    }
+    /// The same refresh with every candidate arena proved, as before the
+    /// rootless-arena rule: the reference answer.
+    fn fully_proved_registry_roots(scope: &mut v8::PinScope) -> BTreeSet<u64> {
+        PROVE_ROOTLESS_ARENAS.with(|flag| flag.set(true));
+        let roots = refreshed_registry_roots(scope);
+        PROVE_ROOTLESS_ARENAS.with(|flag| flag.set(false));
+        roots
+    }
+    fn registry_root_proofs() -> usize {
+        REGISTRY_ROOT_PROOFS.with(Cell::get)
+    }
+
+    // What a page pays after every generated operation while the retired
+    // initial document's registry is still pooled: nothing, as long as that
+    // document's arena has no native lease. A lease on one of its nodes is
+    // seen by the next refresh and proved exactly as before.
+    #[test]
+    fn rootless_retired_arena_is_proved_only_while_it_holds_a_native_lease() {
+        super::super::tests::initialize_v8();
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let (departed_dom, current_dom) = (runtime(), runtime());
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom.clone(), RealmId(821), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom, RealmId(822), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        departed.retire_execution();
+        assert!(!departed_dom.borrow().has_native_roots());
+        let scope = &mut v8::ContextScope::new(scope, second);
+        REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(0));
+        for _ in 0..3 {
+            assert_eq!(
+                refreshed_registry_roots(scope),
+                BTreeSet::from([current_id])
+            );
+        }
+        assert_eq!(
+            registry_root_proofs(),
+            0,
+            "an arena without a live document or a native lease is not proved"
+        );
+        assert_eq!(
+            fully_proved_registry_roots(scope),
+            BTreeSet::from([current_id])
+        );
+        assert_eq!(registry_root_proofs(), 1, "the reference refresh proves it");
+
+        let body = {
+            let dom = departed_dom.borrow();
+            dom.query_selector(dom.document(), "body").unwrap().unwrap()
+        };
+        departed_dom.borrow_mut().retain_native(body).unwrap();
+        let before = registry_root_proofs();
+        let retained = BTreeSet::from([departed_id, current_id]);
+        assert_eq!(refreshed_registry_roots(scope), retained);
+        assert_eq!(refreshed_registry_roots(scope), retained);
+        assert_eq!(
+            registry_root_proofs(),
+            before + 2,
+            "a leased arena is proved on every refresh"
+        );
+        assert_eq!(fully_proved_registry_roots(scope), retained);
+
+        departed_dom.borrow_mut().release_native(body).unwrap();
+        let before = registry_root_proofs();
+        assert_eq!(
+            refreshed_registry_roots(scope),
+            BTreeSet::from([current_id])
+        );
+        assert_eq!(registry_root_proofs(), before);
+        assert_eq!(
+            fully_proved_registry_roots(scope),
+            BTreeSet::from([current_id])
+        );
+        let pool = scope.get_slot::<RegistryPool>().unwrap();
+        assert!(pool.scopes.contains_key(&departed_id));
+    }
+
+    // A lease that V8's traced graph owns (a Range of the retired realm) is
+    // not an independent owner, but it is a native lease: the arena is proved
+    // on every refresh, with the answer of the reference refresh.
+    #[test]
+    fn traced_lease_in_a_retired_arena_is_still_proved_on_every_refresh() {
+        super::super::tests::initialize_v8();
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let (departed_dom, current_dom) = (runtime(), runtime());
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let state =
+                install_generated_bindings(scope, first, departed_dom.clone(), RealmId(823), 1)
+                    .unwrap();
+            assert!(eval(scope, "globalThis.kept=document.createRange();true").is_true());
+            // Publish the Range's traced endpoints in its own realm.
+            refresh_native_registry_roots(scope).unwrap();
+            state
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom, RealmId(824), 2).unwrap()
+        };
+        let current_id = current.custom_elements.id.get();
+        departed.retire_execution();
+        // Whether retirement keeps the Range's lease is not this test's
+        // subject; the number of proofs must follow the ledger either way.
+        let leased = departed_dom.borrow().has_native_roots();
+        let scope = &mut v8::ContextScope::new(scope, second);
+        let reference = fully_proved_registry_roots(scope);
+        assert!(reference.contains(&current_id));
+        REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(0));
+        for _ in 0..2 {
+            assert_eq!(refreshed_registry_roots(scope), reference);
+        }
+        assert_eq!(registry_root_proofs(), if leased { 2 } else { 0 });
+    }
+
+    // Adoption moves the association to the arena of the live document, which
+    // is always proved: an element of a scoped registry created by the retired
+    // realm keeps that registry rooted from the live tree.
+    #[test]
+    fn node_adopted_out_of_a_retired_arena_is_proved_in_the_live_arena() {
+        super::super::tests::initialize_v8();
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let (departed_dom, current_dom) = (runtime(), runtime());
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let token = v8::String::new(scope, "registry-root-proof-adoption").unwrap();
+        first.set_security_token(token.into());
+        second.set_security_token(token.into());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom, RealmId(825), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom, RealmId(826), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let destination = wrap_node(scope, &current, current.document_root()).unwrap();
+            let key = v8::String::new(scope, "destination").unwrap();
+            first
+                .global(scope)
+                .set(scope, key.into(), destination.into());
+            assert!(
+                eval(
+                    scope,
+                    r#"(()=>{
+                      globalThis.scoped=new CustomElementRegistry();
+                      const moved=document.createElement('div',{customElementRegistry:scoped});
+                      destination.body.append(moved);
+                      return moved.ownerDocument===destination&&moved.customElementRegistry===scoped;
+                    })()"#
+                )
+                .is_true()
+            );
+        }
+        departed.retire_execution();
+        let scope = &mut v8::ContextScope::new(scope, second);
+        let scoped_ids = scope
+            .get_slot::<RegistryPool>()
+            .unwrap()
+            .scopes
+            .keys()
+            .copied()
+            .filter(|id| *id != departed_id && *id != current_id)
+            .collect::<Vec<_>>();
+        assert_eq!(scoped_ids.len(), 1);
+        let reference = fully_proved_registry_roots(scope);
+        assert!(reference.contains(&current_id));
+        assert!(
+            reference.contains(&scoped_ids[0]),
+            "the adopted element is connected to the live document"
+        );
+        REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(0));
+        assert_eq!(refreshed_registry_roots(scope), reference);
+        assert_eq!(refreshed_registry_roots(scope), reference);
+        assert_eq!(
+            registry_root_proofs(),
+            2,
+            "the live arena holds a node of an unrooted registry: proved every time"
+        );
+    }
+
+    fn registry_root_computations() -> usize {
+        REGISTRY_ROOT_COMPUTATIONS.with(Cell::get)
+    }
+    fn registry_roots_created() -> usize {
+        REGISTRY_ROOTS_CREATED.with(Cell::get)
+    }
+    /// The same refresh recomputed whatever the previous one read: the
+    /// reference answer for a refresh that may have been reused.
+    fn recomputed_registry_roots(scope: &mut v8::PinScope) -> BTreeSet<u64> {
+        RECOMPUTE_REGISTRY_ROOTS.with(|flag| flag.set(true));
+        let roots = refreshed_registry_roots(scope);
+        RECOMPUTE_REGISTRY_ROOTS.with(|flag| flag.set(false));
+        roots
+    }
+
+    // After every generated operation of a page whose retired initial
+    // document is still pooled: the roots are recomputed only when something
+    // the computation reads has changed, and a root that stays is not made
+    // again. The native root ledger has no revision, so a lease in the
+    // retired arena is found by reading the ledger on every refresh.
+    #[test]
+    fn registry_roots_are_recomputed_only_after_an_input_changed() {
+        super::super::tests::initialize_v8();
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let (departed_dom, current_dom) = (runtime(), runtime());
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom.clone(), RealmId(827), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom.clone(), RealmId(828), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        let body_of = |dom: &SharedDomRuntime| {
+            let dom = dom.borrow();
+            dom.query_selector(dom.document(), "body").unwrap().unwrap()
+        };
+        let (departed_body, current_body) = (body_of(&departed_dom), body_of(&current_dom));
+        let scope = &mut v8::ContextScope::new(scope, second);
+        let live = BTreeSet::from([current_id]);
+        let leased = BTreeSet::from([departed_id, current_id]);
+
+        // Retirement is an input.
+        refresh_native_registry_roots(scope).unwrap();
+        let before = registry_root_computations();
+        departed.retire_execution();
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), before + 1);
+
+        // Nothing changed: the roots are kept as they are.
+        let (computed, created) = (registry_root_computations(), registry_roots_created());
+        for _ in 0..3 {
+            assert_eq!(refreshed_registry_roots(scope), live);
+        }
+        assert_eq!(registry_root_computations(), computed);
+        assert_eq!(registry_roots_created(), created);
+        assert_eq!(recomputed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 1);
+        assert_eq!(
+            registry_roots_created(),
+            created,
+            "a root that is already held is not made again"
+        );
+
+        // A journaled write in the live arena, then a bare mutable borrow of
+        // a record of the retired one: each is seen once.
+        let computed = registry_root_computations();
+        current_dom
+            .borrow_mut()
+            .set_attribute(current_body, "title", "x")
+            .unwrap();
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 1);
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 1);
+        departed_dom
+            .borrow_mut()
+            .arena_mut()
+            .get_mut(departed_body)
+            .unwrap();
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 2);
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 2);
+        assert_eq!(registry_roots_created(), created);
+
+        // A native lease in the retired arena changes no record. It is found
+        // because the ledger of an arena left unproved is read every time;
+        // the refresh that proves it is never reused.
+        departed_dom
+            .borrow_mut()
+            .retain_native(departed_body)
+            .unwrap();
+        let computed = registry_root_computations();
+        assert_eq!(refreshed_registry_roots(scope), leased);
+        assert_eq!(refreshed_registry_roots(scope), leased);
+        assert_eq!(registry_root_computations(), computed + 2);
+        assert_eq!(
+            registry_roots_created(),
+            created + 1,
+            "one new root, made once"
+        );
+        assert_eq!(recomputed_registry_roots(scope), leased);
+        departed_dom
+            .borrow_mut()
+            .release_native(departed_body)
+            .unwrap();
+        let computed = registry_root_computations();
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed + 1);
+        assert_eq!(recomputed_registry_roots(scope), live);
+
+        // A registry joined the pool.
+        let computed = registry_root_computations();
+        assert!(eval(scope, "globalThis.scoped=new CustomElementRegistry();true").is_true());
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert!(registry_root_computations() > computed);
+        let computed = registry_root_computations();
+        assert_eq!(refreshed_registry_roots(scope), live);
+        assert_eq!(registry_root_computations(), computed);
+        assert_eq!(recomputed_registry_roots(scope), live);
+        let pool = scope.get_slot::<RegistryPool>().unwrap();
+        assert!(pool.scopes.contains_key(&departed_id));
+        assert_eq!(pool.scopes.len(), 3);
     }
 
     #[test]

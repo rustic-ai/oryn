@@ -284,14 +284,12 @@ impl PageState {
 
     #[cfg(feature = "v8-host")]
     pub(super) fn poll_page_tasks_inner(&mut self) -> Result<(), RuntimeError> {
-        crate::native_timing::count("page.task_passes", 1);
         let _close_phase = crate::ipc_progress::close_admission::phase("page_poll");
         if self.terminal_close_requested() {
             return Ok(());
         }
         if let Some(executable) = self.executable.as_mut() {
             if executable.standalone_close_pending() {
-                let _timing = crate::native_timing::stage("page.task_drain");
                 executable.drain_tasks().map_err(map_host_error)?;
                 return Ok(());
             }
@@ -376,7 +374,6 @@ impl PageState {
         drop(navigation_timing);
         if self.frame_scope.is_some() {
             {
-                let _timing = crate::native_timing::stage("page.task_drain");
                 self.executable
                     .as_mut()
                     .ok_or(RuntimeError::EvaluationUnavailable)?
@@ -406,7 +403,6 @@ impl PageState {
         // terminal Close. Yield before starting a new rendering pass; leave all
         // retained replies and the Close acknowledgement with their current owners.
         {
-            let _timing = crate::native_timing::stage("page.task_drain");
             self.executable
                 .as_mut()
                 .ok_or(RuntimeError::EvaluationUnavailable)?

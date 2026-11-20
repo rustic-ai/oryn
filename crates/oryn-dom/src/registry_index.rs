@@ -47,6 +47,9 @@ impl RegistryIndex {
 
 impl DomArena {
     pub(super) fn invalidate_registry_index(&mut self) {
+        // The callers write slots directly instead of going through
+        // `slot_mut`, which is also what advances the write revision.
+        self.note_node_write();
         *self
             .registry_index
             .get_mut()

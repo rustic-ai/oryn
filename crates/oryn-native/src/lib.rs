@@ -122,6 +122,8 @@ mod ipc_progress;
 #[cfg(target_os = "linux")]
 pub mod linux_sandbox;
 pub mod native_timing;
+#[allow(dead_code)]
+mod resource_timing_pending;
 pub mod network;
 mod observable;
 pub mod oil;

@@ -30,7 +30,7 @@ pub(in super::super) fn start(
     id: u64,
     reason: v8::Local<v8::Value>,
 ) -> Result<(), V8BindingError> {
-    // Diagnostic only (these three stages): where a signal abort spends time.
+    // Diagnostic only: the time a signal abort takes.
     let _stage = native_binding_stage(scope, "dom.abort");
     let root = scope
         .get_slot::<BindingStateRegistry>()
@@ -151,7 +151,6 @@ impl Target {
         let scope = &mut v8::ContextScope::new(scope, context);
         let wrapper = v8::Local::new(scope, &self.wrapper);
         if self.stage == 0 {
-            let _stage = native_binding_stage(scope, "dom.abort.graph");
             // The whole dependent set is already marked and retained by this
             // batch. Only this signal's edges (and its incoming owners) changed;
             // rebuilding every platform target for every abort is quadratic.
@@ -276,7 +275,6 @@ impl Target {
             }
             self.stage = 5;
         }
-        let _stage = native_binding_stage(scope, "dom.abort.dispatch");
         if !self.event.resume(scope, &owner)? {
             return Ok(false);
         }

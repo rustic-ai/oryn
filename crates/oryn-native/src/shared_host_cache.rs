@@ -1439,6 +1439,73 @@ mod shared_cache_retirement_tests {
         );
     }
 
+    #[test]
+    fn cached_document_refused_by_the_parent_is_evicted_and_fetched_again() {
+        let context = Browser::in_process_probe().new_context();
+        let handle = context.new_page();
+        let id = handle.page_id();
+        let client = crate::context_service::SharedContextClient::direct(context.clone(), id);
+        let mut page = PageState::new(
+            id,
+            None,
+            BrowserConfig::default(),
+            ContextOptions::default(),
+            None,
+            Some(client),
+        );
+        load(
+            &mut page,
+            "https://shared-cache.test/first",
+            "<p>first</p>",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let first = page.executable.as_ref().unwrap().agent_root_realm();
+        load(
+            &mut page,
+            "https://shared-cache.test/second",
+            "<p>second</p>",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let second = page.executable.as_ref().unwrap().agent_root_realm();
+        assert!(page.back_forward_cache[&0].reusable);
+        assert!(
+            page.cached_document_restorable(0),
+            "a parked document that missed nothing stays restorable"
+        );
+        assert!(page.back_forward_cache.contains_key(&0));
+        {
+            // What the storage write path records for a parked document
+            // whose storage events it stopped journaling.
+            let mut snapshots = context.inner.cached_document_security.lock().unwrap();
+            assert_eq!(snapshots.len(), 1);
+            for snapshot in snapshots.values_mut() {
+                snapshot.storage_events_dropped = true;
+            }
+        }
+        assert!(
+            page.restore_cached_document(0, "https://shared-cache.test/first".into())
+                .unwrap()
+                .is_none(),
+            "the caller falls through to a fetch of the entry"
+        );
+        assert!(!page.back_forward_cache.contains_key(&0));
+        assert_eq!(page.executable.as_ref().unwrap().agent_root_realm(), second);
+        assert!(page.retired_agent_document_realms().contains(&first));
+        drain(&mut page);
+        assert!(!page.has_retired_agent_documents());
+        assert!(
+            context
+                .inner
+                .cached_document_security
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "the page's own discard released the parked document"
+        );
+    }
+
     struct FailRestoreCompletion {
         inner: crate::context_service::SharedContextClient,
         context: BrowserContext,

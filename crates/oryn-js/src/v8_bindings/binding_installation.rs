@@ -392,6 +392,7 @@ pub(super) fn create_state(
         inline_style_policy: RefCell::new(None),
         snapshot_inline_styles: RefCell::new(BTreeMap::new()),
         inline_style_checks: RefCell::new(BTreeMap::new()),
+        inline_style_reconciled: Default::default(),
         script_report_retirement: RefCell::new(None),
         native_support_custody: RefCell::new(None),
         meta_csp_policy: RefCell::new(None),

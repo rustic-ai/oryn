@@ -553,7 +553,10 @@ pub(super) fn escape(
 /// is a popover command. HTML's "nearest inclusive target popover" asks this
 /// of the element's declared target, whichever way the popover was shown, so
 /// a pointer press on the invoker of a popover opened by `showPopover()`
-/// belongs to that popover for light dismiss.
+/// belongs to that popover for light dismiss. A button with a form owner
+/// invokes commands only in the explicit Button state (`command::Job::new`):
+/// a submit, reset or Auto button there submits, resets or does nothing, so
+/// its `commandfor` names no popover and a press on it is a light dismiss.
 fn declared_invoker_popover(dom: &DomRuntime, node: NodeId) -> Result<Option<NodeId>, DomError> {
     let button = dom.is_element(node, "http://www.w3.org/1999/xhtml", "button");
     if !button && !dom.is_element(node, "http://www.w3.org/1999/xhtml", "input") {
@@ -574,7 +577,12 @@ fn declared_invoker_popover(dom: &DomRuntime, node: NodeId) -> Result<Option<Nod
                 ["toggle-popover", "show-popover", "hide-popover"]
                     .iter()
                     .any(|keyword| command.eq_ignore_ascii_case(keyword))
-            }) {
+            })
+        && (dom.form_owner(node)?.is_none()
+            || dom
+                .attribute_in_null_namespace(node, "type")?
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("button")))
+    {
         dom.command_for_element(node)?
     } else {
         None
@@ -583,10 +591,10 @@ fn declared_invoker_popover(dom: &DomRuntime, node: NodeId) -> Result<Option<Nod
         let Some(target) = dom.resolve_shadow_reference_target(target)? else {
             continue;
         };
+        // An invalid value is the Manual state, as everywhere else.
         if dom.is_popover_open(target)
-            && !dom
-                .attribute_in_null_namespace(target, "popover")?
-                .is_some_and(|value| value.eq_ignore_ascii_case("manual"))
+            && oryn_dom::popover_state(dom.attribute_in_null_namespace(target, "popover")?)
+                != Some("manual")
         {
             return Ok(Some(target));
         }
@@ -1334,6 +1342,55 @@ mod tests {
         for node in [d, e, f, s] {
             assert_eq!(declared_invoker_popover(&dom, node).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn command_invoker_with_form_owner_names_its_popover_only_in_button_state() {
+        // Pinned Core popover-light-dismiss-command-edge-cases.html: a press
+        // on a submit (p7), reset (p8) or Auto (p9) button with a form owner
+        // light dismisses the popover its commandfor names; type=button in a
+        // form (p11) and a button without a form owner (p1) do not.
+        let mut dom = html::parse(
+            "<body><form>\
+             <button id=s type=submit commandfor=p command=show-popover>s</button>\
+             <button id=r type=reset commandfor=p command=show-popover>r</button>\
+             <button id=a commandfor=p command=show-popover>a</button>\
+             <button id=b type=BUTTON commandfor=p command=show-popover>b</button>\
+             </form>\
+             <button id=o commandfor=p command=show-popover>o</button>\
+             <button id=i popovertarget=v>i</button>\
+             <div id=p popover>p</div><div id=v popover=invalid>v</div></body>",
+        )
+        .into_runtime()
+        .unwrap();
+        let find = |dom: &DomRuntime, selector: &str| {
+            dom.query_selector(dom.document(), selector)
+                .unwrap()
+                .unwrap()
+        };
+        let [s, r, a, b, o, i, p, v] =
+            ["#s", "#r", "#a", "#b", "#o", "#i", "#p", "#v"].map(|id| find(&dom, id));
+        for node in [s, r, a, b] {
+            assert!(dom.form_owner(node).unwrap().is_some());
+        }
+        assert!(dom.form_owner(o).unwrap().is_none());
+        assert!(
+            dom.add_to_top_layer(p, oryn_dom::TopLayerKind::Popover)
+                .unwrap()
+        );
+        assert!(
+            dom.add_to_top_layer(v, oryn_dom::TopLayerKind::Popover)
+                .unwrap()
+        );
+        for node in [s, r, a] {
+            assert_eq!(declared_invoker_popover(&dom, node).unwrap(), None);
+        }
+        for node in [b, o] {
+            assert_eq!(declared_invoker_popover(&dom, node).unwrap(), Some(p));
+        }
+        // An invalid popover value is the Manual state: never light dismissed,
+        // so its invoker names nothing.
+        assert_eq!(declared_invoker_popover(&dom, i).unwrap(), None);
     }
 
     #[test]

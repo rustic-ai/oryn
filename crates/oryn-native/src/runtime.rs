@@ -1138,6 +1138,9 @@ struct CachedDocumentSecurity {
     isolation: Option<crate::agent_isolation::DocumentIsolationPolicy>,
     page: PageId,
     evicted: bool,
+    /// Storage events for this parked document stopped being journaled, so
+    /// it missed events and must be fetched again instead of restored.
+    storage_events_dropped: bool,
     worker_owners: Vec<crate::agent_registry::AgentOwner>,
     worker_authorities: BTreeMap<
         crate::agent_registry::AgentOwner,
@@ -7004,7 +7007,7 @@ impl BrowserContext {
             .security_origins
             .lock()
             .map_err(|_| RuntimeError::ContextService("origin registry poisoned".into()))?;
-        let cached = self.inner.cached_document_security.lock().map_err(|_| {
+        let mut cached = self.inner.cached_document_security.lock().map_err(|_| {
             RuntimeError::ContextService("cached authority registry poisoned".into())
         })?;
         let hub = self.inner.group.messages.lock().map_err(|_| {
@@ -7070,7 +7073,13 @@ impl BrowserContext {
         }
         // Parked documents accumulate notifications until restored; they may
         // not poll while suspended and successors never inherit their rows.
-        for snapshot in cached.values().filter(|snapshot| !snapshot.evicted) {
+        // That custody is bounded per parked document (below): past the bound
+        // the document stops being a recipient and is never restored.
+        let mut parked = Vec::new();
+        for snapshot in cached
+            .values()
+            .filter(|snapshot| !snapshot.evicted && !snapshot.storage_events_dropped)
+        {
             for (owner, (_, origin, _)) in &snapshot.worker_authorities {
                 if origin.opaque {
                     continue;
@@ -7101,6 +7110,7 @@ impl BrowserContext {
                                 "storage recipient capacity exhausted".into(),
                             ));
                         }
+                        parked.push((item.0, item.1.clone()));
                         documents.push(item);
                     }
                 }
@@ -7158,10 +7168,16 @@ impl BrowserContext {
         journal.prune(&retained);
         let mut prepared = None;
         let mut wake = BTreeSet::new();
+        // A parked document cannot acknowledge, so its rows would hold journal
+        // custody until every later write failed admission. It keeps at most
+        // this many (two restore polls of 32); the write that would exceed it
+        // is not journaled for that document, which is then never restored.
+        const PARKED_STORAGE_EVENTS: usize = 64;
+        let mut dropped: Vec<Recipient> = Vec::new();
         let response = self
             .context_store()
             .execute_with_admission(request, &mut |change| {
-                let targets = documents
+                let mut targets = documents
                     .iter()
                     .filter(|(page, creator, origin)| {
                         (*page != source_page || creator != &source_creator)
@@ -7171,19 +7187,61 @@ impl BrowserContext {
                     })
                     .map(|(page, creator, _)| (*page, creator.clone()))
                     .collect::<Vec<_>>();
+                targets.retain(|target| {
+                    if !parked.contains(target) {
+                        return true;
+                    }
+                    let recipient = Recipient {
+                        page: target.0,
+                        creator: target.1.clone(),
+                    };
+                    if dropped.contains(&recipient) {
+                        return false;
+                    }
+                    if journal.pending_storage(&recipient) < PARKED_STORAGE_EVENTS {
+                        return true;
+                    }
+                    dropped.push(recipient);
+                    false
+                });
                 wake.extend(targets.iter().map(|(page, _)| *page));
                 if !targets.is_empty() {
-                    prepared = Some(
-                        journal
-                            .prepare(vec![ContextEvent::Storage {
-                                source_page_id: source_page,
-                                source_creator: source_creator.clone(),
-                                source_url: source_url.clone(),
-                                targets,
-                                change: change.clone(),
-                            }])
-                            .map_err(StorageError::NotificationCapacity)?,
-                    );
+                    let event = |targets: Vec<(PageId, oryn_js::worker_wire::Creator)>| {
+                        ContextEvent::Storage {
+                            source_page_id: source_page,
+                            source_creator: source_creator.clone(),
+                            source_url: source_url.clone(),
+                            targets,
+                            change: change.clone(),
+                        }
+                    };
+                    prepared = match journal.prepare(vec![event(targets.clone())]) {
+                        Ok(prepared) => Some(prepared),
+                        // Parked documents never fail a write: give up their
+                        // custody and admit for the documents that can poll.
+                        Err(_) if targets.iter().any(|target| parked.contains(target)) => {
+                            for (page, creator) in
+                                targets.iter().filter(|target| parked.contains(target))
+                            {
+                                dropped.push(Recipient {
+                                    page: *page,
+                                    creator: creator.clone(),
+                                });
+                            }
+                            targets.retain(|target| !parked.contains(target));
+                            journal.prune(|recipient| !dropped.contains(recipient));
+                            if targets.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    journal
+                                        .prepare(vec![event(targets)])
+                                        .map_err(StorageError::NotificationCapacity)?,
+                                )
+                            }
+                        }
+                        Err(error) => return Err(StorageError::NotificationCapacity(error)),
+                    };
                 }
                 Ok(())
             })
@@ -7194,7 +7252,41 @@ impl BrowserContext {
                     }
                     error => error.to_string(),
                 })
-            })?;
+            });
+        if !dropped.is_empty() {
+            // The whole parked document (its frames included) is one unit of
+            // restoration. Flag it whether or not the write itself committed;
+            // the owning page evicts it when a traversal asks for it.
+            let mut retired = Vec::new();
+            for snapshot in cached.values_mut() {
+                let owners = snapshot
+                    .worker_authorities
+                    .keys()
+                    .filter_map(|owner| match owner {
+                        crate::agent_registry::AgentOwner::Window {
+                            page,
+                            target,
+                            generation,
+                            epoch,
+                        } => Some(Recipient {
+                            page: *page,
+                            creator: oryn_js::worker_wire::Creator::Window {
+                                target: target.clone(),
+                                document_generation: *generation,
+                                stream_epoch: *epoch,
+                            },
+                        }),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if owners.iter().any(|owner| dropped.contains(owner)) {
+                    snapshot.storage_events_dropped = true;
+                    retired.extend(owners);
+                }
+            }
+            journal.prune(|recipient| !retired.contains(recipient));
+        }
+        let response = response?;
         if let Some(prepared) = prepared {
             journal.commit(prepared, retained);
         }
@@ -8260,6 +8352,7 @@ impl BrowserContext {
                         .map_or(0, |lifetime| lifetime.epoch),
                     page: source,
                     evicted: false,
+                    storage_events_dropped: false,
                     worker_authorities: retained_authorities,
                     browsing_group: groups
                         .snapshot(source)
@@ -8389,6 +8482,7 @@ impl BrowserContext {
                     security_epoch,
                     page: source,
                     evicted: false,
+                    storage_events_dropped: false,
                     worker_owners: retained_authorities.keys().cloned().collect(),
                     worker_authorities: retained_authorities,
                     browsing_group: groups.snapshot(source).ok_or("history group missing")?,
@@ -8596,6 +8690,36 @@ impl BrowserContext {
                 | oryn_js::message_wire::MessageRequest::DiscardFrameDocument { .. }
         ) {
             return self.handle_cached_document_authority(source, request);
+        }
+        if let oryn_js::message_wire::MessageRequest::ParkedDocumentStatus {
+            document_generation,
+        } = &request
+        {
+            // Read-only, and only about the caller's own parked root: false
+            // when it stopped receiving storage events and must be fetched
+            // again. No token is taken or consumed.
+            let refused = self
+                .inner
+                .cached_document_security
+                .lock()
+                .map_err(|_| "cached security lock poisoned")?
+                .values()
+                .any(|snapshot| {
+                    snapshot.page == source
+                        && snapshot.storage_events_dropped
+                        && snapshot.worker_authorities.keys().any(|owner| {
+                            matches!(
+                                owner,
+                                crate::agent_registry::AgentOwner::Window {
+                                    page,
+                                    target: oryn_js::message_wire::WindowTarget::Root,
+                                    generation,
+                                    ..
+                                } if *page == source && generation == document_generation
+                            )
+                        })
+                });
+            return Ok(oryn_js::message_wire::MessageResponse::WindowLive(!refused));
         }
         // Serialize admission with page retirement, using the same pages ->
         // messages lock order as close/crash. Wakeups run after releasing both.
@@ -17538,6 +17662,48 @@ impl PageState {
         failure
     }
 
+    /// False when the entry cannot be restored. A parked document for which
+    /// the parent stopped journaling storage events missed events it should
+    /// have received: it is evicted here, so the traversal fetches the entry
+    /// again. Only the parent's explicit answer evicts; a failed query leaves
+    /// the restore path as it was.
+    #[cfg(feature = "v8-host")]
+    fn cached_document_restorable(&mut self, index: usize) -> bool {
+        let Some(generation) = self
+            .back_forward_cache
+            .get(&index)
+            .filter(|entry| entry.reusable)
+            .map(|entry| entry.document_generation)
+        else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            let refused = self.context_client.as_ref().is_some_and(|client| {
+                matches!(
+                    client.request(crate::context_service::ContextServiceRequest::MessageWire {
+                        source_page_id: self.page_id,
+                        request: oryn_js::message_wire::MessageRequest::ParkedDocumentStatus {
+                            document_generation: generation,
+                        },
+                    }),
+                    Ok(
+                        crate::context_service::ContextServiceResponse::MessageWire {
+                            result: Ok(oryn_js::message_wire::MessageResponse::WindowLive(false)),
+                        }
+                    )
+                )
+            });
+            if refused {
+                self.evict_cached_document(index);
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = generation;
+        true
+    }
+
     #[cfg(feature = "v8-host")]
     fn restore_cached_document(
         &mut self,
@@ -17550,6 +17716,11 @@ impl PageState {
             .get(&index)
             .is_some_and(|entry| entry.reusable)
         {
+            return Ok(None);
+        }
+        // The actor asked before its departure ran; this call asks for the
+        // direct traversal path, before beforeunload and pagehide.
+        if !actor_restore && !self.cached_document_restorable(index) {
             return Ok(None);
         }
         if self.completed_root_departure.is_none()
@@ -31092,6 +31263,260 @@ mod tests {
         );
     }
 
+    /// Writer page, a second page whose same-origin root document is parked,
+    /// the writer's root creator and the parked document's token.
+    #[cfg(unix)]
+    fn parked_storage_fixture() -> (
+        BrowserContext,
+        [PageHandle; 2],
+        oryn_js::worker_wire::Creator,
+        oryn_js::message_wire::ParkedDocumentToken,
+    ) {
+        use oryn_js::message_wire::{MessageRequest, MessageResponse};
+        let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+        let pages = [context.new_page(), context.new_page()];
+        for (page, url) in pages
+            .iter()
+            .zip(["https://storage.test/writer", "https://storage.test/parked"])
+        {
+            context
+                .install_document_security(page.page_id(), url.into(), &[])
+                .unwrap();
+            context
+                .handle_message_wire(
+                    page.page_id(),
+                    MessageRequest::RegisterRootDocument {
+                        document_generation: 1,
+                        stream_epoch: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let MessageResponse::DocumentParked(token) = context
+            .handle_message_wire(
+                pages[1].page_id(),
+                MessageRequest::ParkDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let root = oryn_js::worker_wire::Creator::Window {
+            target: oryn_js::message_wire::WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        (context, pages, root, token)
+    }
+
+    #[cfg(unix)]
+    fn local_storage_write(
+        context: &BrowserContext,
+        writer: PageId,
+        root: &oryn_js::worker_wire::Creator,
+        value: usize,
+    ) -> Result<crate::storage::StorageResponse, RuntimeError> {
+        context.execute_storage_with_events(
+            writer,
+            root.clone(),
+            "https://storage.test/writer".into(),
+            crate::storage::StorageRequest::Set {
+                area: crate::storage::StorageArea::Local,
+                scope: crate::storage::StorageScope {
+                    origin: "https://storage.test".into(),
+                    top_level_page_id: writer,
+                },
+                key: "key".into(),
+                value: value.to_string(),
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parked_storage_recipient_never_fails_a_write_and_is_not_restorable() {
+        use oryn_js::message_wire::{MessageRequest, MessageResponse};
+        let (context, pages, root, token) = parked_storage_fixture();
+        let (writer, parked) = (pages[0].page_id(), pages[1].page_id());
+        let recipient = crate::context_event_journal::Recipient {
+            page: parked,
+            creator: root.clone(),
+        };
+        let pending = || {
+            context
+                .inner
+                .context_events
+                .lock()
+                .unwrap()
+                .pending_storage(&recipient)
+        };
+        let dropped = || {
+            context.inner.cached_document_security.lock().unwrap()[&token].storage_events_dropped
+        };
+        let restorable = |page, document_generation| match context.handle_message_wire(
+            page,
+            MessageRequest::ParkedDocumentStatus {
+                document_generation,
+            },
+        ) {
+            Ok(MessageResponse::WindowLive(restorable)) => restorable,
+            other => panic!("{other:?}"),
+        };
+        for value in 0..64 {
+            local_storage_write(&context, writer, &root, value).unwrap();
+        }
+        assert_eq!(pending(), 64, "a parked document keeps its bounded rows");
+        assert!(!dropped());
+        assert!(restorable(parked, 1));
+        // More writes than the journal holds: none fails, and the first one
+        // past the bound ends the parked document's custody.
+        for value in 64..4200 {
+            local_storage_write(&context, writer, &root, value).unwrap();
+            assert_eq!(pending(), 0);
+        }
+        assert!(dropped());
+        assert!(!restorable(parked, 1));
+        assert!(
+            restorable(parked, 2),
+            "only the exact parked root is refused"
+        );
+        assert!(
+            restorable(writer, 1),
+            "another page's document is not named"
+        );
+        // The owning page evicts on that answer; its discard is the usual one.
+        context
+            .handle_message_wire(parked, MessageRequest::DiscardDocument { token })
+            .unwrap();
+        assert!(
+            context
+                .inner
+                .cached_document_security
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        local_storage_write(&context, writer, &root, 4200).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parked_storage_recipient_within_bound_is_restored_with_its_events() {
+        use oryn_js::message_wire::{MessageRequest, MessageResponse};
+        let (context, pages, root, token) = parked_storage_fixture();
+        let (writer, parked) = (pages[0].page_id(), pages[1].page_id());
+        for value in 0..3 {
+            local_storage_write(&context, writer, &root, value).unwrap();
+        }
+        assert!(
+            !context.inner.cached_document_security.lock().unwrap()[&token].storage_events_dropped
+        );
+        assert!(matches!(
+            context.handle_message_wire(
+                parked,
+                MessageRequest::ParkedDocumentStatus {
+                    document_generation: 1
+                }
+            ),
+            Ok(MessageResponse::WindowLive(true))
+        ));
+        assert!(matches!(
+            context.handle_message_wire(parked, MessageRequest::RestoreDocument { token }),
+            Ok(MessageResponse::DocumentRestored {
+                document_generation: 1,
+                stream_epoch: 0
+            })
+        ));
+        let events = context
+            .poll_context_event_channel(
+                parked,
+                &root,
+                crate::context_event_journal::Channel::Storage,
+                0,
+                32,
+            )
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "writes made while parked arrive on restore"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_storage_recipient_keeps_its_admission_failure() {
+        use oryn_js::message_wire::MessageRequest;
+        let (context, pages, root, token) = parked_storage_fixture();
+        let writer = pages[0].page_id();
+        let live = context.new_page();
+        context
+            .install_document_security(live.page_id(), "https://storage.test/live".into(), &[])
+            .unwrap();
+        context
+            .handle_message_wire(
+                live.page_id(),
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let recipient = crate::context_event_journal::Recipient {
+            page: live.page_id(),
+            creator: root.clone(),
+        };
+        // The live document never polls here. The parked one stops holding
+        // rows after 64 writes, so the journal fills at the same write as it
+        // would without any parked document.
+        for value in 0..4096 {
+            local_storage_write(&context, writer, &root, value).unwrap();
+        }
+        assert_eq!(
+            context
+                .inner
+                .context_events
+                .lock()
+                .unwrap()
+                .pending_storage(&recipient),
+            4096
+        );
+        assert!(
+            context.inner.cached_document_security.lock().unwrap()[&token].storage_events_dropped
+        );
+        let error = local_storage_write(&context, writer, &root, 4096).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("context event custody capacity exhausted"),
+            "{error}"
+        );
+        // Acknowledged rows give the capacity back, as before.
+        let first = context
+            .poll_context_event_channel(
+                live.page_id(),
+                &root,
+                crate::context_event_journal::Channel::Storage,
+                0,
+                32,
+            )
+            .unwrap();
+        assert_eq!(first.len(), 32);
+        context
+            .poll_context_event_channel(
+                live.page_id(),
+                &root,
+                crate::context_event_journal::Channel::Storage,
+                first[31].event_id,
+                0,
+            )
+            .unwrap();
+        local_storage_write(&context, writer, &root, 4096).unwrap();
+    }
+
     #[test]
     fn csp_sandbox_uses_unique_opaque_security_origins() {
         let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
@@ -35965,9 +36390,33 @@ mod tests {
                     read > 0,
                     "transport ended before CommitPage #{index} for {url}"
                 );
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let command: crate::context_service::ContextServiceRequest =
+                let mut request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let mut command: crate::context_service::ContextServiceRequest =
                     serde_json::from_value(request["request"].clone()).unwrap();
+                // A restore first asks whether the parked document is still
+                // restorable. This fixture has no parent state for it: answer
+                // with an error, which keeps the restore, and read on.
+                if matches!(
+                    command,
+                    crate::context_service::ContextServiceRequest::MessageWire {
+                        request: oryn_js::message_wire::MessageRequest::ParkedDocumentStatus { .. },
+                        ..
+                    }
+                ) {
+                    let response = serde_json::json!({"protocol_version":request["protocol_version"],"route":request["route"],
+                        "correlation_id":request["message_id"],
+                        "response":serde_json::Value::Null,
+                        "error":Some("fixture has no parked document status")});
+                    serde_json::to_writer(&mut server, &response).unwrap();
+                    server.write_all(b"\n").unwrap();
+                    server.flush().unwrap();
+                    let mut receipt = String::new();
+                    assert!(reader.read_line(&mut receipt).unwrap() > 0);
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    request = serde_json::from_str(&line).unwrap();
+                    command = serde_json::from_value(request["request"].clone()).unwrap();
+                }
                 assert!(
                     matches!(command,crate::context_service::ContextServiceRequest::CommitPage{url:actual,..} if actual==url)
                 );
@@ -37238,14 +37687,27 @@ mod tests {
         page.goto(format!("http://{address}/"))
             .await
             .expect("navigate fetch fixture");
-        assert!(
-            page.observe()
+        // Navigation settles at the document's load. The fetch the page
+        // starts from a script is not part of that load, so its result is
+        // observed when it arrives, within a bound, not in the same instant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let fetched = page
+                .observe()
                 .await
                 .expect("observe")
                 .nodes
                 .iter()
-                .any(|node| node.name == "Fetched")
-        );
+                .any(|node| node.name == "Fetched");
+            if fetched {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fetched label never reached the document"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         server.join().expect("fixture server");
     }
 

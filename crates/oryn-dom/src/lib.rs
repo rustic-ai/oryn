@@ -627,6 +627,10 @@ pub struct DomArena {
     accessibility_computed_text_style: BTreeMap<NodeId, (String, String)>,
     /// Native successful FACE definitions, retained in semantic snapshots.
     form_associated_custom_elements: BTreeSet<NodeId>,
+    /// Advanced before every mutable access to a node record, every node
+    /// allocation and every stylesheet revision change. See
+    /// [`DomArena::write_revision`].
+    write_revision: u64,
 }
 
 impl Default for DomArena {
@@ -646,6 +650,7 @@ impl Default for DomArena {
             accessibility_computed_visibility: BTreeMap::new(),
             accessibility_computed_text_style: BTreeMap::new(),
             form_associated_custom_elements: BTreeSet::new(),
+            write_revision: 0,
         }
     }
 }
@@ -684,6 +689,8 @@ impl Clone for DomArena {
             accessibility_computed_visibility: self.accessibility_computed_visibility.clone(),
             accessibility_computed_text_style: self.accessibility_computed_text_style.clone(),
             form_associated_custom_elements: self.form_associated_custom_elements.clone(),
+            // The copy has its own identity; its revisions start over.
+            write_revision: 0,
         }
     }
 }
@@ -792,6 +799,27 @@ impl DomArena {
         self.id
     }
 
+    /// A token for everything this arena stores in or about its node records:
+    /// kinds, tree edges, attributes, character data, every other `Node`
+    /// field, and the per-node stylesheet revisions. Two reads that return
+    /// the same pair saw the same records. `ArenaId` is never reused and a
+    /// copy of an arena gets a fresh one, so the pair is not ambiguous across
+    /// snapshots or replaced arenas.
+    ///
+    /// The revision advances on every mutable borrow of a record, whether or
+    /// not the borrower changed it, so it can only err towards "changed".
+    /// It does not cover state kept outside the records: the native and
+    /// wrapper root ledger, live ranges, the mutation journal, hosted-document
+    /// and retired-document sets, or the accessibility projections.
+    pub const fn write_revision(&self) -> (ArenaId, u64) {
+        (self.id, self.write_revision)
+    }
+
+    /// Node records are about to be written without `slot_mut`.
+    pub(crate) fn note_node_write(&mut self) {
+        self.write_revision = self.write_revision.wrapping_add(1);
+    }
+
     pub fn node_ref(&self, node: NodeId) -> Result<NodeRef, DomError> {
         self.get(node)?;
         Ok(NodeRef {
@@ -844,6 +872,7 @@ impl DomArena {
             attribute_nodes: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),
             name_attribute_revisions: BTreeMap::new(),
+            write_revision: 0,
         };
         for id in retained {
             if let Some(slot) = arena.slots.get_mut(id.slot as usize) {
@@ -901,6 +930,7 @@ impl DomArena {
             _ => None,
         };
         let node = Arc::new(new_node(kind));
+        self.note_node_write();
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
@@ -1328,6 +1358,7 @@ impl DomArena {
     }
 
     fn bump_stylesheet_revision(&mut self, node: NodeId) {
+        self.note_node_write();
         let revision = self.stylesheet_revisions.entry(node).or_default();
         *revision = revision.saturating_add(1);
     }
@@ -1374,6 +1405,8 @@ impl DomArena {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .mark_dirty(id);
+        // For the same reason every mutable borrow is a possible write.
+        self.write_revision = self.write_revision.wrapping_add(1);
         Some(slot)
     }
 }
@@ -4681,6 +4714,14 @@ impl DomRuntime {
         Ok(self.roots.get(&node).map_or(0, |roots| roots.native))
     }
 
+    /// Whether any node of this runtime holds a native lease, traced or not.
+    /// While this is false `native_root_count` is zero for every node, so no
+    /// node can be an independent native owner. Reads the ledger itself: it
+    /// is exact at the time of the call and is not a revision or a cache.
+    pub fn has_native_roots(&self) -> bool {
+        self.roots.values().any(|roots| roots.native != 0)
+    }
+
     /// Native task/parser/document custody, excluding JavaScript wrapper
     /// leases so a callback closing over a detached wrapper is collectible.
     pub fn retained_by_native_root(&self, node: NodeId) -> Result<bool, DomError> {
@@ -7896,6 +7937,59 @@ fn document_head_body_are_direct_html_children_with_frameset_precedence() {
         let parent = dom.arena().get(host).unwrap().parent.unwrap();
         dom.remove_child(parent, host).unwrap();
         assert!(dom.arena().stylesheet_revision(sheet).unwrap() > changed);
+    }
+
+    #[test]
+    fn write_revision_advances_with_every_record_write_and_never_with_a_read() {
+        let mut dom =
+            html::parse("<div id='host'><style id='sheet'>a { color: red; }</style></div>")
+                .into_runtime()
+                .unwrap();
+        let sheet = dom.find_by_id("sheet").unwrap();
+        let host = dom.find_by_id("host").unwrap();
+        let before = dom.arena().write_revision();
+        assert_eq!(before.0, dom.arena().id());
+        // Reads, including the lazily built registry index.
+        let _ = dom.arena().get(sheet).unwrap();
+        let _ = dom.arena().descendants_inclusive(dom.document()).unwrap();
+        let _ = dom.arena().stylesheet_revision(sheet).unwrap();
+        let _ = dom.arena().custom_registry_nodes(1);
+        let _ = dom.element_nonce_for_csp(sheet).unwrap();
+        assert_eq!(dom.arena().write_revision(), before);
+        // Writes that are journaled and writes that are not.
+        let mut last = before;
+        let mut changed = |dom: &DomRuntime, what: &str| {
+            let now = dom.arena().write_revision();
+            assert_eq!(now.0, last.0, "{what}");
+            assert_ne!(now.1, last.1, "{what}");
+            last = now;
+        };
+        dom.set_attribute(host, "style", "color:red").unwrap();
+        changed(&dom, "attribute");
+        dom.set_element_nonce(sheet, "abc".into()).unwrap();
+        changed(&dom, "nonce IDL value");
+        dom.arena_mut().get_mut(host).unwrap().style_attribute_cssom = true;
+        changed(&dom, "public record field");
+        let text = dom.create_text("b { color: green; }");
+        changed(&dom, "allocation");
+        dom.append_child(sheet, text).unwrap();
+        changed(&dom, "insertion");
+        dom.set_text_content(sheet, "a { color: blue; }").unwrap();
+        changed(&dom, "text");
+        let parent = dom.arena().get(host).unwrap().parent.unwrap();
+        dom.remove_child(parent, host).unwrap();
+        changed(&dom, "removal");
+        // A stale id borrows nothing.
+        let stale = NodeId {
+            slot: sheet.slot,
+            generation: sheet.generation.wrapping_add(7),
+        };
+        let now = dom.arena().write_revision();
+        assert!(dom.arena_mut().get_mut(stale).is_err());
+        assert_eq!(dom.arena().write_revision(), now);
+        // A copy is another arena: its token never equals the source's.
+        let copy = dom.arena().clone();
+        assert_ne!(copy.write_revision().0, dom.arena().write_revision().0);
     }
 
     #[test]

@@ -117,7 +117,8 @@ impl Queue {
     fn push(&mut self, mut record: Record) {
         record.finished = Instant::now();
         if self.ready.len() < 250 {
-            self.ready.push_back(record)
+            self.ready.push_back(record);
+            crate::resource_timing_pending::added(1);
         }
     }
     pub(super) fn finish(
@@ -203,7 +204,13 @@ impl Queue {
     }
     #[cfg(any(feature = "v8-host", test))]
     pub(super) fn drain(&mut self) -> Vec<Record> {
+        crate::resource_timing_pending::removed(self.ready.len());
         self.ready.drain(..).collect()
+    }
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        crate::resource_timing_pending::removed(self.ready.len());
     }
 }
 

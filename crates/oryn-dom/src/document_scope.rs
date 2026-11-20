@@ -66,6 +66,7 @@ impl DomArena {
             accessibility_computed_visibility: copy_map!(&self.accessibility_computed_visibility),
             accessibility_computed_text_style: copy_map!(&self.accessibility_computed_text_style),
             form_associated_custom_elements: copy_set!(&self.form_associated_custom_elements),
+            write_revision: 0,
         };
         checkpoint()?;
         Ok(snapshot)
@@ -414,6 +415,7 @@ impl DomArena {
             form_associated_custom_elements,
             hosted_documents,
             retired_documents,
+            write_revision: 0,
         };
         checkpoint()?;
         Ok(snapshot)

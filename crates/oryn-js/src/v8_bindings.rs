@@ -3061,6 +3061,7 @@ pub struct V8BindingState {
     inline_style_policy: RefCell<Option<Rc<inline_style_policy::Policy>>>,
     snapshot_inline_styles: RefCell<BTreeMap<NodeId, (u64, u64)>>,
     inline_style_checks: RefCell<BTreeMap<(NodeId, bool), inline_style_policy::Check>>,
+    inline_style_reconciled: inline_style_policy::Reconciled,
     script_report_retirement: RefCell<Option<Rc<dyn Fn()>>>,
     native_support_custody: RefCell<Option<Rc<dyn NativeSupportCustody>>>,
     meta_csp_policy: RefCell<Option<MetaCspPolicy>>,
@@ -3213,9 +3214,7 @@ pub fn checkpoint_dom_lifecycle(scope: &mut v8::PinScope) {
             throw_binding_error(scope, &error);
             return;
         }
-        let policy_stage = native_binding_stage(scope, "dom.lifecycle.inline_style_policy");
         let reconciled = state.reconcile_inline_style_policy();
-        drop(policy_stage);
         if let Err(error) = reconciled {
             throw_binding_error(scope, &error);
             return;

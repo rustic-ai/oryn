@@ -102,9 +102,16 @@ impl Drop for ExternalTimingGuard {
             }
             let mut queue = self.queue.2.lock().unwrap_or_else(|e| e.into_inner());
             if queue.len() < 250 {
-                queue.push(record)
+                queue.push(record);
+                crate::resource_timing_pending::added(1);
             }
         }
+    }
+}
+impl Drop for ScriptCspReports {
+    fn drop(&mut self) {
+        let left = self.2.get_mut().unwrap_or_else(|e| e.into_inner()).len();
+        crate::resource_timing_pending::removed(left);
     }
 }
 impl ScriptCspReports {
@@ -127,7 +134,9 @@ impl ScriptCspReports {
         }
     }
     pub(crate) fn take_timings(&self) -> Vec<ExternalTiming> {
-        std::mem::take(&mut *self.2.lock().unwrap_or_else(|e| e.into_inner()))
+        let mut queue = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        crate::resource_timing_pending::removed(queue.len());
+        std::mem::take(&mut *queue)
     }
 
     pub(crate) fn with_transport(

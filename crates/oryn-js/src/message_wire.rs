@@ -503,6 +503,13 @@ pub enum MessageRequest {
     ClaimTransfer {
         ports: Vec<PortToken>,
     },
+    /// Whether the calling page's parked root document of this generation may
+    /// still be restored (answered with `WindowLive`). Only the parent's
+    /// history authority answers it; the hub refuses it on every generic
+    /// path. Appended: wire order is kept.
+    ParkedDocumentStatus {
+        document_generation: u64,
+    },
 }
 impl MessageRequest {
     /// Executable Window IPC must wrap these operations in native InDocument.
@@ -535,6 +542,7 @@ impl MessageRequest {
             | Self::WindowStatus { .. }
             | Self::ClosePort { .. }
             | Self::DiscardTransfers { .. }
+            | Self::ParkedDocumentStatus { .. }
             | Self::BroadcastClose { .. } => false,
         }
     }
@@ -1357,6 +1365,7 @@ impl MessageHub {
                 | MessageRequest::WindowStatus { .. }
                 | MessageRequest::PostWindow { .. }
                 | MessageRequest::PollWindow { .. }
+                | MessageRequest::ParkedDocumentStatus { .. }
         ) {
             return Err("agent cannot invoke Window routing".into());
         }
@@ -1904,6 +1913,9 @@ impl MessageHub {
             )),
             MessageRequest::OfferTransfer { .. } | MessageRequest::ClaimTransfer { .. } => {
                 Err("cross-page MessagePort transfer requires parent placement authority".into())
+            }
+            MessageRequest::ParkedDocumentStatus { .. } => {
+                Err("parked document status requires parent history authority".into())
             }
             MessageRequest::DiscardTransfers { ports } => {
                 for token in &ports {

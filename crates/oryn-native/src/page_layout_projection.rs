@@ -79,7 +79,6 @@ impl PageState {
 
     #[cfg(feature = "v8-host")]
     pub(super) fn refresh_page_task_layout(&mut self) -> Result<bool, RuntimeError> {
-        let _profile = crate::native_timing::stage("deep.page_task_layout");
         let _close_phase = crate::ipc_progress::close_admission::phase("layout");
         if self.terminal_close_requested() {
             return Ok(false);

@@ -149,6 +149,17 @@ impl Journal {
     pub(crate) fn evidence(&self) -> Evidence {
         self.evidence.clone()
     }
+    /// Storage rows still owed to `recipient`. A parked document cannot
+    /// acknowledge, so its producer bounds this count before admission.
+    pub(crate) fn pending_storage(&self, recipient: &Recipient) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry.record.event, ContextEvent::Storage { .. })
+                    && entry.pending.contains(recipient)
+            })
+            .count()
+    }
     fn remove(&mut self, index: usize) {
         if let Some(entry) = self.entries.remove(index) {
             self.bytes -= entry.bytes;
@@ -629,6 +640,29 @@ mod tests {
             .unwrap();
         publish(&mut journal, storage(&[a], "accepted"));
         assert_eq!(journal.len(), MAX_EVENTS);
+    }
+    #[test]
+    fn pending_storage_counts_only_rows_owed_to_that_recipient() {
+        let mut journal = Journal::default();
+        let a = recipient(1, 1);
+        let b = recipient(2, 1);
+        publish(&mut journal, storage(&[a.clone(), b.clone()], "both"));
+        publish(&mut journal, storage(std::slice::from_ref(&a), "a"));
+        assert_eq!(journal.pending_storage(&a), 2);
+        assert_eq!(journal.pending_storage(&b), 1);
+        assert_eq!(journal.pending_storage(&recipient(1, 2)), 0);
+        let first = journal
+            .poll(a.clone(), Channel::Storage, 0, 1, |_| true)
+            .unwrap()[0]
+            .event_id;
+        journal
+            .poll(a.clone(), Channel::Storage, first, 0, |_| true)
+            .unwrap();
+        assert_eq!(journal.pending_storage(&a), 1);
+        assert_eq!(journal.pending_storage(&b), 1);
+        journal.prune(|recipient| recipient != &a);
+        assert_eq!(journal.pending_storage(&a), 0);
+        assert_eq!(journal.len(), 1);
     }
     #[test]
     fn identity_exhaustion_and_cancelled_admission_never_wrap() {

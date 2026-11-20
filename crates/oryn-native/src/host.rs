@@ -9225,7 +9225,6 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             v8::scope!(let scope,&mut self.isolate);
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let _phase = crate::native_timing::stage("close_event_publication_start");
             let result = oryn_js::navigation_api::start_native_event_publication(scope, event);
             observe_close_binding_result(&result);
             result.map_err(|error| crate::host::host_execution_error(&error))
@@ -9243,7 +9242,6 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             v8::scope!(let scope,&mut self.isolate);
             let context = v8::Local::new(scope, &context);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let _phase = crate::native_timing::stage("close_event_publication_resume");
             let result = oryn_js::navigation_api::resume_native_history_publication(scope, receipt);
             observe_close_binding_result(&result);
             result.map_err(|error| crate::host::host_execution_error(&error))
@@ -12094,7 +12092,6 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn process_binding_releases(&mut self) -> Result<usize, HostError> {
             let _stage = crate::native_timing::stage("host.binding_releases");
             let released_connected_roots = {
-                let _stage = crate::native_timing::stage("host.binding_releases.roots");
                 v8::scope!(let handle_scope, &mut self.isolate);
                 let mut released = 0;
                 // The registry root refresh that ends each realm's wrapper
@@ -12104,7 +12101,6 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 // root (the order a release had before), and otherwise runs
                 // once, in the last realm's context, when the sweep ends.
                 let mut registry_refresh_owed = None;
-                let mut registry_refreshes = 0_u64;
                 for (realm, state) in &self.binding_states {
                     let context = v8::Local::new(
                         handle_scope,
@@ -12117,7 +12113,6 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                     released += own;
                     if own > 0 {
                         oryn_js::v8_bindings::refresh_agent_registry_roots(scope);
-                        registry_refreshes += 1;
                         registry_refresh_owed = None;
                     } else {
                         registry_refresh_owed = Some(context);
@@ -12126,19 +12121,13 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 if let Some(context) = registry_refresh_owed {
                     let scope = &mut v8::ContextScope::new(handle_scope, context);
                     oryn_js::v8_bindings::refresh_agent_registry_roots(scope);
-                    registry_refreshes += 1;
                 }
-                crate::native_timing::count(
-                    "host.binding_releases.registry_refreshes",
-                    registry_refreshes,
-                );
                 released
             };
             if released_connected_roots > 0 {
                 crate::native_timing::count("host.binding_releases.collections", 1);
                 self.isolate.low_memory_notification();
             }
-            let _stage = crate::native_timing::stage("host.binding_releases.weak");
             self.binding_states
                 .values()
                 .try_fold(0_usize, |total, state| {
