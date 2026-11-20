@@ -4861,6 +4861,40 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
     }
 
+    /// A `<meta http-equiv>` policy joins the document's CSP list after the
+    /// realm's compilation decisions were taken from the response headers.
+    /// One that lacks `'unsafe-eval'` / `'wasm-unsafe-eval'` narrows them as
+    /// soon as it is processed. Like `constrain_code_generation` this only
+    /// removes a grant; a policy that allows compilation changes nothing.
+    fn narrow_code_generation_for_meta(
+        scope: &mut v8::PinScope,
+        context: v8::Local<v8::Context>,
+        source: &str,
+    ) {
+        let mut meta = crate::csp::CspPolicySet::new("about:blank");
+        meta.install_meta(source);
+        let eval = meta.allows_eval(false).allowed;
+        let wasm = meta.allows_eval(true).allowed;
+        if eval && wasm {
+            return;
+        }
+        let current = context.get_slot::<DocumentCodePolicy>();
+        let allow_eval = eval && current.as_ref().is_none_or(|policy| policy.allow_eval);
+        let allow_wasm = wasm && current.as_ref().is_none_or(|policy| policy.allow_wasm);
+        let report_wasm = current.as_ref().is_some_and(|policy| policy.report_wasm);
+        context.set_allow_generation_from_strings(allow_eval);
+        context.set_slot(Rc::new(DocumentCodePolicy {
+            trusted_types: current
+                .as_ref()
+                .map(|policy| policy.trusted_types.clone())
+                .unwrap_or_default(),
+            allow_eval,
+            allow_wasm,
+            report_wasm,
+        }));
+        sync_code_generation_gate(scope, context, allow_eval);
+    }
+
     fn install_native_document(
         scope: &mut v8::PinScope<'_, '_, ()>,
         context: v8::Local<v8::Context>,
@@ -5242,6 +5276,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 )
             }));
         }
+        state.set_meta_csp_code_gate(Rc::new(narrow_code_generation_for_meta));
         if let Some(policy) = policy {
             state.configure_trusted_types(policy.trusted_types.clone());
             context.set_allow_generation_from_strings(policy.allow_eval);
@@ -10615,6 +10650,27 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             }));
             let scope = &mut v8::ContextScope::new(handle_scope, context);
             sync_code_generation_gate(scope, context, allow_eval);
+            Ok(())
+        }
+
+        /// `narrow_code_generation_for_meta` for a `<meta http-equiv>` policy
+        /// that the parser reported for `realm`.
+        pub fn constrain_meta_code_generation(
+            &mut self,
+            realm: RealmId,
+            source: &str,
+        ) -> Result<(), HostError> {
+            let context = self
+                .contexts
+                .get(&realm)
+                .ok_or_else(|| {
+                    HostError::Execution("meta policy realm context is unavailable".into())
+                })?
+                .clone();
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let context = v8::Local::new(handle_scope, &context);
+            let scope = &mut v8::ContextScope::new(handle_scope, context);
+            narrow_code_generation_for_meta(scope, context, source);
             Ok(())
         }
 
@@ -24136,6 +24192,38 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 &previous,
                 &context.get_slot::<V8BindingState>().unwrap()
             ));
+        }
+
+        #[test]
+        fn meta_policy_narrows_string_and_webassembly_compilation() {
+            let mut host = host();
+            host.install_dom(Rc::new(RefCell::new(oryn_dom::DomRuntime::new())), 1)
+                .unwrap();
+            let realm = host.active_realm;
+            let eval = "(()=>{try{eval('1');return 'evaluated'}catch(error){return error.name}})()";
+            let function = "(()=>{try{new Function('return 1')();return 'evaluated'}catch(error){return error.name}})()";
+            let wasm = "(()=>{try{new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));return 'compiled'}catch(error){return error.name}})()";
+            // A meta policy that does not govern script changes nothing.
+            host.constrain_meta_code_generation(realm, "img-src 'none'")
+                .unwrap();
+            assert_eq!(host.evaluate_string(eval).unwrap(), "evaluated");
+            assert_eq!(host.evaluate_string(function).unwrap(), "evaluated");
+            assert_eq!(host.evaluate_string(wasm).unwrap(), "compiled");
+            // 'wasm-unsafe-eval' alone keeps WebAssembly and removes eval.
+            host.constrain_meta_code_generation(realm, "script-src 'self' 'wasm-unsafe-eval'")
+                .unwrap();
+            assert_eq!(host.evaluate_string(eval).unwrap(), "EvalError");
+            assert_eq!(host.evaluate_string(function).unwrap(), "EvalError");
+            assert_eq!(host.evaluate_string(wasm).unwrap(), "compiled");
+            // A later policy with neither keyword removes WebAssembly too.
+            host.constrain_meta_code_generation(realm, "default-src 'self'")
+                .unwrap();
+            assert_eq!(host.evaluate_string(wasm).unwrap(), "CompileError");
+            // A later policy that allows compilation restores nothing.
+            host.constrain_meta_code_generation(realm, "script-src 'unsafe-eval'")
+                .unwrap();
+            assert_eq!(host.evaluate_string(eval).unwrap(), "EvalError");
+            assert_eq!(host.evaluate_string(wasm).unwrap(), "CompileError");
         }
 
         #[test]

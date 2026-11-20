@@ -326,10 +326,28 @@ pub(super) fn refresh_native_registry_roots(
         }
         return Ok(());
     }
-    let roots = traced_native_roots::Snapshot::capture(&states)?;
+    // The traced-root snapshot is read only to prove that a registry no live
+    // document roots is still retained by a node. It costs one entry per
+    // native root (every node of every live NodeList), so it is not built
+    // when no such proof can be asked for: no node is associated with an
+    // unrooted registry and no binding holds a custom element.
+    let proof_possible = states.iter().any(|state| {
+        !state.custom_elements.elements.borrow().is_empty()
+            || state.dom.try_borrow().map_or(true, |dom| {
+                registries.iter().any(|registry| {
+                    let id = registry.id.get();
+                    !ids.contains(&id) && !dom.arena().custom_registry_nodes(id).is_empty()
+                })
+            })
+    });
     let mut runtimes: BTreeMap<usize, (SharedDomRuntime, Vec<Rc<V8BindingState>>)> =
         BTreeMap::new();
-    for state in states {
+    let roots = if proof_possible {
+        traced_native_roots::Snapshot::capture(&states)?
+    } else {
+        traced_native_roots::Snapshot::default()
+    };
+    for state in states.into_iter().filter(|_| proof_possible) {
         runtimes
             .entry(Rc::as_ptr(&state.dom) as usize)
             .or_insert_with(|| (state.dom.clone(), Vec::new()))

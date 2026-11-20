@@ -40,8 +40,15 @@ pub(crate) struct NativeAgentBackend {
     retired: AtomicBool,
     platform: AgentPlatformService,
     worklet_credentials: std::sync::Mutex<std::collections::BTreeMap<String, WorkerCredentials>>,
+    /// The creator and its policy when this agent was created. Static imports
+    /// of a module worker's entry graph are also checked against it.
+    entry_graph_creator: Option<(AgentOwner, AgentPolicy)>,
 }
 impl NativeAgentBackend {
+    fn with_entry_graph_creator(mut self, owner: AgentOwner, policy: AgentPolicy) -> Self {
+        self.entry_graph_creator = Some((owner, policy));
+        self
+    }
     fn new(
         context: &BrowserContext,
         bootstrap: AgentBootstrap,
@@ -65,6 +72,7 @@ impl NativeAgentBackend {
             agent_base,
             retired: AtomicBool::new(false),
             platform: AgentPlatformService::new(driver),
+            entry_graph_creator: None,
         }
     }
 }
@@ -233,6 +241,18 @@ impl WorkerTransport for NativeAgentBackend {
                         .unwrap_or(self.bootstrap.options.credentials),
                     _ => self.bootstrap.options.credentials,
                 };
+                let entry_graph_creator = match &request {
+                    AgentServiceRequest::ImportModule {
+                        entry_graph: true, ..
+                    } if matches!(
+                        self.bootstrap.kind,
+                        AgentKind::Dedicated | AgentKind::Shared
+                    ) && self.bootstrap.options.script_type == ScriptType::Module =>
+                    {
+                        self.entry_graph_creator.as_ref()
+                    }
+                    _ => None,
+                };
                 let (url, kind, referrer_source, referrer_policy) = match request {
                     AgentServiceRequest::ImportScript { url, module } => (
                         url,
@@ -249,6 +269,7 @@ impl WorkerTransport for NativeAgentBackend {
                         kind,
                         referrer_source,
                         referrer_policy,
+                        ..
                     } => (
                         url,
                         match kind {
@@ -343,6 +364,48 @@ impl WorkerTransport for NativeAgentBackend {
                 } else {
                     services.as_deref().map(|services| (services, &owner))
                 };
+                // The creator document may already be gone for a shared
+                // worker; its policy still decides, and reports are queued
+                // without addressing a successor document.
+                let creator_report =
+                    |policy: &crate::csp::CspPolicySet,
+                     violations: Vec<crate::csp::CspViolation>| {
+                        match entry_graph_creator {
+                            Some((creator, _)) => context.report_worker_csp(
+                                creator,
+                                policy,
+                                violations,
+                                self.bootstrap
+                                    .top_level_url
+                                    .as_deref()
+                                    .unwrap_or(&self.bootstrap.script_url),
+                                true,
+                            ),
+                            None => Ok(()),
+                        }
+                    };
+                if let Some((_, creator_policy)) = entry_graph_creator
+                    && resolved.scheme() == "blob"
+                {
+                    // Blob imports bypass the network loader below.
+                    let creator = crate::csp::CspPolicySet::from_agent_policy(creator_policy);
+                    let decision = creator.authorize(&crate::csp::CspRequest {
+                        destination: crate::csp::CspDestination::Worker,
+                        url: resolved.to_string(),
+                        nonce: None,
+                        inline_source: None,
+                        parser_inserted: false,
+                        initiated_by_trusted_script: true,
+                    });
+                    creator_report(&creator, decision.violations)?;
+                    if !decision.allowed {
+                        return Err(WorkerError::new(
+                            "SecurityError",
+                            "worker module import blocked by creator policy",
+                        )
+                        .with_script_failure(ScriptFailureKind::Fetch));
+                    }
+                }
                 let loaded = if self.bootstrap.kind == AgentKind::Service {
                     let services = services
                         .as_ref()
@@ -388,31 +451,46 @@ impl WorkerTransport for NativeAgentBackend {
                         },
                     })?
                 } else {
-                    crate::agent_script::load_controlled(
-                        &self.network,
-                        crate::agent_script::ScriptAuthority {
-                            hash_report: None,
-                            worker_destination: if self.bootstrap.kind == AgentKind::AudioWorklet {
-                                "audioworklet"
-                            } else {
-                                "worker"
-                            },
-                            coep_report: Some(&coep_report),
-                            report: Some(&report),
-                            cookie_ancestor_urls: &self.bootstrap.cookie_ancestor_urls,
-                            referrer_source: referrer_source.as_deref(),
-                            origin: &self.bootstrap.origin,
-                            policy: &self.bootstrap.policy,
-                            script_url: &self.bootstrap.script_url,
-                            referrer_policy: &referrer_policy,
-                            top_level_url: self.bootstrap.top_level_url.as_deref(),
-                            credentials,
+                    let authority = crate::agent_script::ScriptAuthority {
+                        hash_report: None,
+                        worker_destination: if self.bootstrap.kind == AgentKind::AudioWorklet {
+                            "audioworklet"
+                        } else {
+                            "worker"
                         },
-                        &url,
-                        kind,
-                        &self.retired,
-                        controller,
-                    )?
+                        coep_report: Some(&coep_report),
+                        report: Some(&report),
+                        cookie_ancestor_urls: &self.bootstrap.cookie_ancestor_urls,
+                        referrer_source: referrer_source.as_deref(),
+                        origin: &self.bootstrap.origin,
+                        policy: &self.bootstrap.policy,
+                        script_url: &self.bootstrap.script_url,
+                        referrer_policy: &referrer_policy,
+                        top_level_url: self.bootstrap.top_level_url.as_deref(),
+                        credentials,
+                    };
+                    match entry_graph_creator {
+                        Some((_, creator_policy)) => crate::agent_script::load_entry_graph_import(
+                            &self.network,
+                            authority,
+                            crate::agent_script::EntryGraphCreator {
+                                policy: creator_policy,
+                                report: &creator_report,
+                            },
+                            &url,
+                            kind,
+                            &self.retired,
+                            controller,
+                        )?,
+                        None => crate::agent_script::load_controlled(
+                            &self.network,
+                            authority,
+                            &url,
+                            kind,
+                            &self.retired,
+                            controller,
+                        )?,
+                    }
                 };
                 context.worker_bootstrap(self.bootstrap.id)?;
                 if self.bootstrap.kind == AgentKind::AudioWorklet {
@@ -1129,6 +1207,7 @@ fn create(
         .existing_service_registry()
         .and_then(|registry| registry.controller_registration(&owner));
     let secure_context = context.worker_secure_context(&owner)?;
+    let entry_graph_creator = (owner.clone(), policy.clone());
     let bootstrap = AgentBootstrap {
         cookie_ancestor_urls,
         import_metadata: Default::default(),
@@ -1179,11 +1258,11 @@ fn create(
         let cluster_parent = owner.clone();
         registry.connect_with_ports(hub, owner, bootstrap, move |bootstrap| {
             factory_context.admit_worker_shared_memory(bootstrap, Some(&cluster_parent))?;
-            let backend: Arc<dyn WorkerTransport> = Arc::new(NativeAgentBackend::new(
-                &factory_context,
-                bootstrap.clone(),
-                agent_network,
-            ));
+            let (creator, creator_policy) = entry_graph_creator;
+            let backend: Arc<dyn WorkerTransport> = Arc::new(
+                NativeAgentBackend::new(&factory_context, bootstrap.clone(), agent_network)
+                    .with_entry_graph_creator(creator, creator_policy),
+            );
             let result =
                 (|| -> Result<Box<dyn crate::agent_registry::AgentProcess>, WorkerError> {
                     if child_mode {

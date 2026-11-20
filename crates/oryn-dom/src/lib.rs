@@ -2559,7 +2559,7 @@ impl DomRuntime {
         let record = self.arena.get(node)?;
         let kind = crate::html::script_block_type(
             record.attributes.get_null("type").map(String::as_str),
-            record.attributes.get_null("language").map(String::as_str),
+            self.script_language_attribute(node)?,
         );
         let has_source = self.script_external_source(node)?.is_some()
             || !self
@@ -2617,6 +2617,18 @@ impl DomRuntime {
             self.attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")
         } else {
             self.attribute_in_null_namespace(node, "src")
+        }
+    }
+
+    /// The `language` content attribute as script preparation may use it.
+    /// It is an HTML attribute: an SVG script element with no `type` is
+    /// JavaScript whatever its `language` says (no specification text; all
+    /// browsers agree and web-platform-tests require it).
+    pub fn script_language_attribute(&self, node: NodeId) -> Result<Option<&str>, DomError> {
+        if self.is_element(node, "http://www.w3.org/1999/xhtml", "script") {
+            self.attribute_in_null_namespace(node, "language")
+        } else {
+            Ok(None)
         }
     }
 
@@ -5606,6 +5618,15 @@ impl DomRuntime {
             .matches_selector_chain(node, selector, self.focused)
     }
 
+    /// Whether `node` is an HTML element that serializes as void: the HTML
+    /// fragment serialization of such a node is the empty string even when
+    /// script has given it children.
+    pub fn serializes_as_void(&self, node: NodeId) -> Result<bool, DomError> {
+        Ok(matches!(&self.arena.get(node)?.kind,
+            NodeKind::Element { name } if name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+                && is_void_html_element(&name.local)))
+    }
+
     pub fn serialize(&self, node: NodeId) -> Result<String, DomError> {
         serialize_html_with_resolver(
             NodeRef {
@@ -6339,17 +6360,23 @@ fn matches_compound_selector(node: &Node, selector: &str) -> bool {
     true
 }
 
+/// HTML "serializes as void": the void elements plus the obsolete elements
+/// that never had an end tag. Both serializers use this list.
 fn is_void_html_element(name: &LocalName) -> bool {
     matches!(
         name.as_ref(),
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
@@ -6362,6 +6389,36 @@ fn is_void_html_element(name: &LocalName) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_language_attribute_belongs_to_html_scripts_only() {
+        let mut dom = DomRuntime::new();
+        let html = dom.create_element_ns("http://www.w3.org/1999/xhtml", "script");
+        let svg = dom.create_element_ns("http://www.w3.org/2000/svg", "script");
+        for node in [html, svg] {
+            dom.set_attribute_ns(node, None, "language", "VBScript")
+                .unwrap();
+        }
+        assert_eq!(
+            dom.script_language_attribute(html).unwrap(),
+            Some("VBScript")
+        );
+        assert_eq!(dom.script_language_attribute(svg).unwrap(), None);
+        let block_type = |dom: &DomRuntime, node| {
+            crate::html::script_block_type(
+                dom.attribute_in_null_namespace(node, "type").unwrap(),
+                dom.script_language_attribute(node).unwrap(),
+            )
+        };
+        assert_eq!(block_type(&dom, html), "text/vbscript");
+        assert_eq!(block_type(&dom, svg), "text/javascript");
+        // The type attribute still decides for both.
+        for node in [html, svg] {
+            dom.set_attribute_ns(node, None, "type", "text/plain")
+                .unwrap();
+            assert_eq!(block_type(&dom, node), "text/plain");
+        }
+    }
 
     #[test]
     fn sparse_slots_keep_identity_without_inline_node_payloads() {

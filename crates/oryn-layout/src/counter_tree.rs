@@ -21,6 +21,9 @@ struct Event {
     style: ComputedStyle,
     active: bool,
     list: bool,
+    /// An HTML li with no ol, ul or menu ancestor: its list owner is its
+    /// parent, so it is numbered among that parent's children only.
+    parent_owned_item: bool,
 }
 fn changes(style: &BTreeMap<String, String>, property: &str) -> Result<Vec<Change>, LayoutError> {
     let source = style_value(style, property, "none");
@@ -123,6 +126,7 @@ fn events(
                 style: pseudo_style.clone(),
                 active: true,
                 list: false,
+                parent_owned_item: false,
             });
             continue;
         }
@@ -133,6 +137,23 @@ fn events(
             .split_ascii_whitespace()
             .any(|value| value == "list-item");
         let contents = style_value(style, "display", "inline") == "contents";
+        let html = |node: &LayoutNode| node.namespace == "http://www.w3.org/1999/xhtml";
+        let parent_owned_item = list && html(node) && node.tag == "li" && {
+            let mut ancestor = node.parent;
+            let mut owned = false;
+            let mut seen = BTreeSet::new();
+            while let Some(current) = ancestor.and_then(|id| nodes.get(&id)) {
+                if !seen.insert(current.id) {
+                    break;
+                }
+                if html(current) && matches!(current.tag.as_str(), "ol" | "ul" | "menu") {
+                    owned = true;
+                    break;
+                }
+                ancestor = current.parent;
+            }
+            !owned
+        };
         if !contents {
             result.push(Event {
                 key: (id, ""),
@@ -140,6 +161,7 @@ fn events(
                 style: style.clone(),
                 active: true,
                 list,
+                parent_owned_item,
             });
         }
         let parent = if contents { parent } else { Some((id, "")) };
@@ -237,6 +259,31 @@ pub(super) fn build(
                 }
                 let mut increments = changes(&event.style, "counter-increment")?;
                 if event.list && !increments.iter().any(|change| change.name == "list-item") {
+                    // HTML list owner: without a list ancestor the owner is
+                    // the li's parent. A list-item counter inherited from
+                    // further out (an earlier sibling of an ancestor) is not
+                    // this item's list, so numbering restarts here and is
+                    // shared with the following siblings as usual.
+                    if event.parent_owned_item
+                        && counters
+                            .iter()
+                            .rev()
+                            .find(|counter| counter.name == "list-item")
+                            .is_some_and(|counter| {
+                                event.parent != Some(counter.origin)
+                                    && parents.get(&counter.origin) != Some(&event.parent)
+                            })
+                    {
+                        instantiate(
+                            &mut counters,
+                            &Change {
+                                name: "list-item".into(),
+                                value: Some(0),
+                                reversed: false,
+                            },
+                            0,
+                        );
+                    }
                     increments.push(Change {
                         name: "list-item".into(),
                         value: Some(
@@ -291,6 +338,26 @@ pub(super) fn build(
                     for (key, (increment, set)) in effects {
                         if let Some(tally) = tallies.get_mut(&key) {
                             if tally.stopped {
+                                continue;
+                            }
+                            // Only the originating element and its
+                            // descendants are the reversed list's items. A
+                            // following sibling inherits the counter but is
+                            // not counted into its initial value.
+                            let mut inside = false;
+                            let mut current = Some(event.key);
+                            let mut seen = BTreeSet::new();
+                            while let Some(candidate) = current {
+                                if candidate == key.0 {
+                                    inside = true;
+                                    break;
+                                }
+                                if !seen.insert(candidate) {
+                                    break;
+                                }
+                                current = parents.get(&candidate).copied().flatten();
+                            }
+                            if !inside {
                                 continue;
                             }
                             let negated = increment.saturating_neg();

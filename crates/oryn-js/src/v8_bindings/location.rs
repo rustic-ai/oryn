@@ -273,6 +273,20 @@ fn navigate_impl(
             return Ok(());
         }
     }
+    // Before the source is sealed: the default policy may replace the URL.
+    let url = if url.scheme() == "javascript" {
+        let initiator = caller.as_deref().unwrap_or(state);
+        let Some(url) = javascript_url_pre_navigation(scope, initiator, url)? else {
+            return Ok(());
+        };
+        // The default policy ran author code.
+        if state.execution_retired() || state.is_unloading() || state.navigation_discard_pending() {
+            return Ok(());
+        }
+        url
+    } else {
+        url
+    };
     let backend = state.location_navigation_backend.borrow().clone();
     let script_authority = if let Some(backend) = backend {
         let source = caller.as_deref().ok_or_else(|| error("SecurityError"))?;
@@ -350,6 +364,94 @@ fn navigate_impl(
         });
     *state.location_url.borrow_mut() = url;
     Ok(())
+}
+/// Trusted Types pre-navigation check of a `javascript:` URL set through
+/// Location (CSP "Should navigation request of type be blocked by Content
+/// Security Policy?", the `require-trusted-types-for` pre-navigation check).
+/// The policy is the initiator's: the document whose script set the URL.
+///
+/// When that document requires Trusted Types for script, its default policy's
+/// `createScript` receives the URL without the `javascript:` prefix and the
+/// sink name `Location href`, and the string it returns replaces the script.
+/// Without a default policy, when it returns null or undefined, or when it
+/// throws (the exception is not rethrown), the policy owner is asked about
+/// the sink: it reports one violation per policy and answers whether any of
+/// them is enforced. Returns the URL to navigate to, or `None` when the
+/// navigation is blocked (an enforced violation, or a replacement that is
+/// not a valid URL).
+fn javascript_url_pre_navigation(
+    scope: &mut v8::PinScope,
+    initiator: &V8BindingState,
+    url: Url,
+) -> Result<Option<Url>> {
+    const SINK: &str = "Location href";
+    let required_by_host =
+        initiator.check_trusted_types_policy(&crate::trusted_types::PolicyCheck::SinkRequired)?;
+    if required_by_host != Some(true)
+        && !initiator
+            .trusted_registry
+            .borrow()
+            .requires(TrustedKind::Script)
+    {
+        return Ok(Some(url));
+    }
+    let serialized = url.to_string();
+    let Some(source) = serialized.strip_prefix("javascript:") else {
+        return Ok(Some(url));
+    };
+    let callback = initiator
+        .trusted_policies
+        .borrow()
+        .values()
+        .find(|policy| policy.name == "default")
+        .and_then(|policy| policy.create_script.clone());
+    if let Some(callback) = callback {
+        let converted = {
+            v8::tc_scope!(let caught, scope);
+            let callback = callback
+                .to_local(caught)
+                .ok_or(V8BindingError::Allocation("Trusted Types callback"))?;
+            let undefined = v8::undefined(caught).into();
+            let input = v8::String::new(caught, source)
+                .ok_or(V8BindingError::Allocation("javascript: URL source"))?;
+            let kind = v8::String::new(caught, TrustedKind::Script.interface_name())
+                .ok_or(V8BindingError::Allocation("trusted type name"))?;
+            let sink = v8::String::new(caught, SINK)
+                .ok_or(V8BindingError::Allocation("trusted sink name"))?;
+            let converted =
+                match callback.call(caught, undefined, &[input.into(), kind.into(), sink.into()]) {
+                    Some(value) if !value.is_null_or_undefined() => value.to_string(caught),
+                    _ => None,
+                };
+            if caught.has_terminated() {
+                caught.rethrow();
+                return Err(V8BindingError::JavaScriptException);
+            }
+            if caught.has_caught() {
+                caught.reset();
+            }
+            match converted {
+                Some(value) => Some(rust_string_preserving_utf16(caught, value)?),
+                None => None,
+            }
+        };
+        if initiator.execution_retired() {
+            return Ok(None);
+        }
+        if let Some(converted) = converted {
+            return Ok(Url::parse(&format!("javascript:{converted}")).ok());
+        }
+    }
+    if required_by_host == Some(true)
+        && initiator.check_trusted_types_policy(&crate::trusted_types::PolicyCheck::Sink {
+            sink: SINK.into(),
+            input: source.to_owned(),
+            location: trusted_source_location(scope),
+        })? == Some(true)
+    {
+        return Ok(Some(url));
+    }
+    Ok(None)
 }
 pub(super) fn set(
     scope: &mut v8::PinScope,
@@ -504,6 +606,82 @@ mod installation_tests {
             })()"#).is_true());
             assert!(state.take_location_navigation().is_none());
             assert_eq!(state.location_url.borrow().as_str(), initial);
+        }
+    }
+    #[test]
+    fn javascript_url_pre_navigation_runs_default_policy_and_asks_policy_owner() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(
+            scope,
+            context,
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+            )),
+            RealmId(324),
+            1,
+        )
+        .unwrap();
+        let url = || Url::parse("javascript:run()").unwrap();
+        let check = |scope: &mut v8::PinScope| {
+            javascript_url_pre_navigation(scope, &state, url())
+                .unwrap()
+                .map(String::from)
+        };
+        // No Trusted Types requirement: the URL is unchanged.
+        assert_eq!(check(scope).as_deref(), Some("javascript:run()"));
+        let sinks = Rc::new(RefCell::new(Vec::new()));
+        let saved = sinks.clone();
+        let enforcing = Rc::new(std::cell::Cell::new(false));
+        let enforcing_hook = enforcing.clone();
+        state.set_trusted_types_policy(Rc::new(move |_, check| {
+            Ok(match check {
+                crate::trusted_types::PolicyCheck::Sink { sink, input, .. } => {
+                    saved.borrow_mut().push((sink.clone(), input.clone()));
+                    !enforcing_hook.get()
+                }
+                _ => true,
+            })
+        }));
+        let reported = || std::mem::take(&mut *sinks.borrow_mut());
+        let violation = vec![("Location href".to_owned(), "run()".to_owned())];
+        // No default policy: report-only continues, enforcement blocks.
+        assert_eq!(check(scope).as_deref(), Some("javascript:run()"));
+        assert_eq!(reported(), violation);
+        enforcing.set(true);
+        assert_eq!(check(scope), None);
+        assert_eq!(reported(), violation);
+        // The default policy replaces the script and no violation is reported.
+        let install = r#"globalThis.mode='replace';globalThis.calls=[];
+            trustedTypes.createPolicy('default',{createScript(input,type,sink){
+                calls.push(input+'|'+type+'|'+sink);
+                if(mode==='throw')throw new Error('refused');
+                if(mode==='null')return null;
+                if(mode==='invalid')return '//make:invalid/';
+                return input.replace('run','changed');
+            }});true"#;
+        assert!(eval(scope, install).is_true());
+        assert_eq!(check(scope).as_deref(), Some("javascript:changed()"));
+        assert!(reported().is_empty());
+        let called = "calls.length===1&&calls[0]==='run()|TrustedScript|Location href'";
+        assert!(eval(scope, called).is_true());
+        // A replacement that is not a URL blocks without a violation.
+        assert!(eval(scope, "mode='invalid';true").is_true());
+        assert_eq!(check(scope), None);
+        assert!(reported().is_empty());
+        // Null and a thrown exception are violations; nothing is rethrown.
+        for mode in ["null", "throw"] {
+            assert!(eval(scope, &format!("mode='{mode}';true")).is_true());
+            enforcing.set(true);
+            assert_eq!(check(scope), None, "{mode}");
+            assert_eq!(reported(), violation, "{mode}");
+            enforcing.set(false);
+            assert_eq!(check(scope).as_deref(), Some("javascript:run()"), "{mode}");
+            assert_eq!(reported(), violation, "{mode}");
+            assert!(eval(scope, "calls.length>0").is_true());
         }
     }
     #[test]

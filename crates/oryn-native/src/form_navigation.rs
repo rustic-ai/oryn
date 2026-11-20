@@ -323,27 +323,188 @@ impl BrowserContext {
                 .javascript_policy
                 .as_ref()
                 .ok_or(RuntimeError::NavigationCancelled)?;
-            let decision = policy.authorize(&crate::csp::CspRequest {
-                destination: crate::csp::CspDestination::JavascriptNavigation,
-                url: snapshot.destination_url.clone(),
-                inline_source: Some(snapshot.destination_url.clone()),
-                nonce: None,
-                parser_inserted: false,
-                initiated_by_trusted_script: false,
-            });
-            if report {
-                self.handle_csp_violations_for_creator(
-                    snapshot.source,
-                    decision.violations,
-                    Some(policy),
-                    Some(snapshot.source_creator.clone()),
-                )?;
+            if !self.javascript_url_policy_allows(
+                snapshot.source,
+                &snapshot.source_creator,
+                policy,
+                &snapshot.destination_url,
+                report,
+            )? {
+                return Err(RuntimeError::NavigationCancelled);
             }
-            if !decision.allowed {
+            // The initiator's policy is checked first. A URL it allows must
+            // also be allowed by the document that would run it, when that
+            // is another document; its violations are reported there.
+            if (snapshot.source != destination || &snapshot.source_creator != target_creator)
+                && !self.javascript_url_policy_allows(
+                    destination,
+                    target_creator,
+                    &crate::csp::CspPolicySet::from_agent_policy(&target_policy),
+                    &snapshot.destination_url,
+                    report,
+                )?
+            {
                 return Err(RuntimeError::NavigationCancelled);
             }
         }
         Ok(())
+    }
+    /// CSP "Should navigation request of type be blocked by Content Security
+    /// Policy?" for a `javascript:` URL: the inline check (type navigation)
+    /// of one document's policy, with the URL as the source. Violations are
+    /// reported to that document (`creator` of `page`).
+    fn javascript_url_policy_allows(
+        &self,
+        page: PageId,
+        creator: &Creator,
+        policy: &crate::csp::CspPolicySet,
+        url: &str,
+        report: bool,
+    ) -> Result<bool, RuntimeError> {
+        let decision = policy.authorize(&crate::csp::CspRequest {
+            destination: crate::csp::CspDestination::JavascriptNavigation,
+            url: url.to_owned(),
+            inline_source: Some(url.to_owned()),
+            nonce: None,
+            parser_inserted: false,
+            initiated_by_trusted_script: false,
+        });
+        if report {
+            self.handle_csp_violations_for_creator(
+                page,
+                decision.violations,
+                Some(policy),
+                Some(creator.clone()),
+            )?;
+        }
+        Ok(decision.allowed)
+    }
+    /// HTML "navigate to a javascript: URL" for a document of a frame. The
+    /// worker runs such a URL in place, without a navigation actor, so this
+    /// is the only parent decision it gets. Decision and violation reports
+    /// only: nothing is fetched and no authority is issued.
+    ///
+    /// The initiator is, in this order: the sealed script navigation source
+    /// (Location, hyperlink), the sealed form source, or the node document of
+    /// the frame's container (`src` attribute). Its policy is checked first
+    /// and its violations are reported to it. When it allows the URL and the
+    /// frame's active document is another document, that document's policy
+    /// is checked too and reported to that document. A request that names no
+    /// initiator is checked against the target document alone.
+    ///
+    /// `target` is the frame's active document; `None` only for a container
+    /// that has no committed document yet (its initial document inherits the
+    /// container document's policy).
+    pub(crate) fn authorize_frame_javascript_navigation(
+        &self,
+        page: PageId,
+        target: Option<&Creator>,
+        url: &str,
+        script_authority: Option<&oryn_js::navigation::ScriptNavigationAuthority>,
+        form_authority: Option<&FormNavigationAuthority>,
+        initiator: Option<&Creator>,
+    ) -> Result<bool, RuntimeError> {
+        if !url.starts_with("javascript:") {
+            return Err(RuntimeError::ProtocolViolation(
+                "javascript: URL authorization requires a javascript: URL".into(),
+            ));
+        }
+        let url = url::Url::parse(url).map_or_else(|_| url.to_owned(), String::from);
+        let document = |creator: &Creator| -> Result<
+            Option<(crate::csp::CspPolicySet, String)>,
+            RuntimeError,
+        > {
+            let Creator::Window {
+                target,
+                document_generation,
+                stream_epoch,
+            } = creator
+            else {
+                return Ok(None);
+            };
+            let (owner, _, _) =
+                self.window_worker_creator(page, target, *document_generation, *stream_epoch)?;
+            let policy = crate::csp::CspPolicySet::from_agent_policy(&self.window_worker_policy(
+                page,
+                target,
+                *document_generation,
+                *stream_epoch,
+            )?);
+            let domain = self
+                .native_document_domain_identity(&owner)
+                .map_err(RuntimeError::ContextService)?
+                .security_token_key();
+            Ok(Some((policy, domain)))
+        };
+        let target = match target {
+            Some(creator) => match document(creator)? {
+                Some((policy, domain)) => Some((creator, policy, domain)),
+                None => return Ok(false),
+            },
+            None => None,
+        };
+        // Same origin-domain with the document that would run the URL, and
+        // that document may run script at all.
+        let reaches_target = |domain: Option<&str>| {
+            target.as_ref().is_none_or(|(_, policy, target_domain)| {
+                domain == Some(target_domain.as_str())
+                    && !policy.sandbox().is_some_and(|flags| !flags.allow_scripts)
+            })
+        };
+        let same_document = if let Some(authority) = script_authority {
+            let Some((creator, _, _)) = target.as_ref() else {
+                return Ok(false);
+            };
+            let snapshot = self.open_script_navigation_source(authority, page, creator, &url)?;
+            match self.check_javascript_navigation(&snapshot, page, creator, true) {
+                Ok(()) => {}
+                Err(RuntimeError::NavigationCancelled) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+            // Both policies were checked above.
+            true
+        } else if let Some(authority) = form_authority {
+            let snapshot = self.open_form_authority(authority, page)?;
+            if !reaches_target(snapshot.fetch.source_domain_key.as_deref())
+                || !self.javascript_url_policy_allows(
+                    snapshot.source,
+                    &snapshot.creator,
+                    &snapshot.policy,
+                    &url,
+                    true,
+                )?
+            {
+                return Ok(false);
+            }
+            snapshot.source == page
+                && target
+                    .as_ref()
+                    .is_some_and(|(creator, _, _)| &snapshot.creator == *creator)
+        } else if let Some(initiator) = initiator {
+            let Some((policy, domain)) = document(initiator)? else {
+                return Ok(false);
+            };
+            if !reaches_target(Some(domain.as_str()))
+                || !self.javascript_url_policy_allows(page, initiator, &policy, &url, true)?
+            {
+                return Ok(false);
+            }
+            target
+                .as_ref()
+                .is_none_or(|(creator, _, _)| *creator == initiator)
+        } else {
+            let Some((_, policy, _)) = target.as_ref() else {
+                return Ok(false);
+            };
+            if policy.sandbox().is_some_and(|flags| !flags.allow_scripts) {
+                return Ok(false);
+            }
+            false
+        };
+        if !same_document && let Some((creator, policy, _)) = target.as_ref() {
+            return self.javascript_url_policy_allows(page, creator, policy, &url, true);
+        }
+        Ok(true)
     }
     pub(crate) fn javascript_navigation_origin(
         &self,

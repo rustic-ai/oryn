@@ -1528,6 +1528,10 @@ impl FrameScriptPreparation {
                 .host
                 .prepare_event_handler_attribute(node, &name)?,
             html::ParserEvent::MetaSecurity { content } => {
+                // The realm's eval / WebAssembly decisions predate this policy.
+                page.agent
+                    .host
+                    .constrain_meta_code_generation(self.load.realm, &content)?;
                 #[cfg(unix)]
                 if page.context.is_none() {
                     page.agent.host.install_standalone_meta_policy(&content)?;

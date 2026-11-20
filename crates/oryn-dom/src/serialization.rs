@@ -14,6 +14,12 @@ pub trait SerializationResolver {
             node: content,
         }))
     }
+    /// HTML "scripting is enabled" for `node`, which decides whether the
+    /// text inside a noscript element is serialized literally. A resolver
+    /// that cannot tell answers false: the text is then escaped as before.
+    fn scripting_enabled(&self, _node: NodeRef) -> Result<bool, DomError> {
+        Ok(false)
+    }
 }
 pub(crate) struct LocalResolver<'a>(pub &'a DomRuntime);
 impl SerializationResolver for LocalResolver<'_> {
@@ -51,8 +57,10 @@ pub(crate) fn escaped(value: &str, attribute: bool, xml: bool) -> String {
     for unit in dom_string::units(value) {
         let replacement = match unit {
             38 => Some("&amp;"),
-            60 if xml || !attribute => Some("&lt;"),
-            62 if xml || !attribute => Some("&gt;"),
+            // HTML "escaping a string" replaces "<" and ">" in attribute
+            // mode as well, like the XML serializer always did.
+            60 => Some("&lt;"),
+            62 => Some("&gt;"),
             34 if attribute => Some("&quot;"),
             160 if !xml => Some("&nbsp;"),
             9 if xml && attribute => Some("&#x9;"),
@@ -141,10 +149,30 @@ pub fn serialize_html_with_options(
                 emit(&mut output, ">");
             }
             NodeKind::Text { data } => {
-                let raw=record.parent.map(|parent|resolver.node(NodeRef{arena:node.arena,node:parent})).transpose()?
-                    .is_some_and(|parent|matches!(&parent.kind,NodeKind::Element{name}
-                        if name.ns.as_ref()=="http://www.w3.org/1999/xhtml"
-                        &&matches!(name.local.as_ref(),"script"|"style"|"xmp"|"iframe"|"noembed"|"noframes"|"plaintext")));
+                let parent = record
+                    .parent
+                    .map(|parent| NodeRef {
+                        arena: node.arena,
+                        node: parent,
+                    })
+                    .map(|parent| resolver.node(parent).map(|record| (parent, record)))
+                    .transpose()?;
+                let raw = match &parent {
+                    Some((parent, record)) => match &record.kind {
+                        NodeKind::Element { name }
+                            if name.ns.as_ref() == "http://www.w3.org/1999/xhtml" =>
+                        {
+                            match name.local.as_ref() {
+                                "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes"
+                                | "plaintext" => true,
+                                "noscript" => resolver.scripting_enabled(*parent)?,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    },
+                    None => false,
+                };
                 emit(
                     &mut output,
                     &if raw {
@@ -154,9 +182,9 @@ pub fn serialize_html_with_options(
                     },
                 );
             }
-            NodeKind::CDataSection { data } => {
-                emit(&mut output, &concat(&["<![CDATA[", data, "]]>"]))
-            }
+            // A CDATASection is a Text node and the HTML algorithm has no
+            // CDATA syntax: it is escaped like any other text.
+            NodeKind::CDataSection { data } => emit(&mut output, &escaped(data, false, false)),
             NodeKind::ProcessingInstruction { target, data } => {
                 emit(&mut output, &concat(&["<?", target, " ", data, "?>"]))
             }
@@ -325,6 +353,68 @@ pub fn serialize_html_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn html_serialization_follows_void_escaping_and_noscript_rules() {
+        const HTML: &str = "http://www.w3.org/1999/xhtml";
+        let mut dom = DomRuntime::new();
+        let span = dom.create_element_ns(HTML, "span");
+        for name in ["basefont", "bgsound", "frame", "keygen", "param", "br"] {
+            let void = dom.create_element_ns(HTML, name);
+            let child = dom.create_element_ns(HTML, "a");
+            dom.append_child(void, child).unwrap();
+            assert!(dom.serializes_as_void(void).unwrap(), "{name}");
+            assert_eq!(dom.serialize(void).unwrap(), format!("<{name}>"));
+            dom.append_child(span, void).unwrap();
+        }
+        assert!(!dom.serializes_as_void(span).unwrap());
+        // The list is about HTML elements only.
+        let foreign = dom.create_element_ns("http://www.w3.org/2000/svg", "frame");
+        assert!(!dom.serializes_as_void(foreign).unwrap());
+        assert_eq!(dom.serialize(foreign).unwrap(), "<frame></frame>");
+        assert_eq!(
+            dom.serialize(span).unwrap(),
+            "<span><basefont><bgsound><frame><keygen><param><br></span>"
+        );
+
+        let link = dom.create_element_ns(HTML, "a");
+        dom.set_attribute_ns(link, None, "b", "<\"&>\u{a0}")
+            .unwrap();
+        let text = dom.create_text("<\"&>\u{a0}");
+        dom.append_child(link, text).unwrap();
+        assert_eq!(
+            dom.serialize(link).unwrap(),
+            "<a b=\"&lt;&quot;&amp;&gt;&nbsp;\">&lt;\"&amp;&gt;&nbsp;</a>"
+        );
+
+        let svg = dom.create_element_ns("http://www.w3.org/2000/svg", "svg");
+        let cdata = dom.create(NodeKind::CDataSection {
+            data: "<img>".into(),
+        });
+        dom.append_child(svg, cdata).unwrap();
+        assert_eq!(dom.serialize(svg).unwrap(), "<svg>&lt;img&gt;</svg>");
+
+        struct Scripted<'a>(LocalResolver<'a>);
+        impl SerializationResolver for Scripted<'_> {
+            fn node(&self, node: NodeRef) -> Result<Node, DomError> {
+                self.0.node(node)
+            }
+            fn scripting_enabled(&self, _node: NodeRef) -> Result<bool, DomError> {
+                Ok(true)
+            }
+        }
+        let noscript = dom.create_element_ns(HTML, "noscript");
+        let text = dom.create_text("<&>");
+        dom.append_child(noscript, text).unwrap();
+        assert_eq!(
+            dom.serialize(noscript).unwrap(),
+            "<noscript>&lt;&amp;&gt;</noscript>"
+        );
+        assert_eq!(
+            serialize_html_with_resolver(identity(&dom, noscript), &Scripted(LocalResolver(&dom)))
+                .unwrap(),
+            "<noscript><&></noscript>"
+        );
+    }
     #[test]
     fn selected_shadow_serialization_precedes_light_children_and_preserves_flags() {
         let mut dom = DomRuntime::new();

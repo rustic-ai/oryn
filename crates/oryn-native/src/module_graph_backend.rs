@@ -251,6 +251,45 @@ pub(crate) enum ModuleGraphBackend {
         Arc<ScriptCspReports>,
     ),
 }
+/// Marks the module imports of a worker's entry graph (see
+/// `ModuleGraphBackend::worker_entry_graph`); everything else passes through.
+struct EntryGraphTransport(Arc<dyn oryn_js::worker_wire::WorkerTransport>);
+impl oryn_js::worker_wire::WorkerTransport for EntryGraphTransport {
+    fn request(
+        &self,
+        request: oryn_js::worker_wire::AgentServiceRequest,
+    ) -> Result<oryn_js::worker_wire::AgentServiceResponse, oryn_js::worker_wire::WorkerError> {
+        self.0.request(match request {
+            oryn_js::worker_wire::AgentServiceRequest::ImportModule {
+                url,
+                kind,
+                referrer_source,
+                referrer_policy,
+                ..
+            } => oryn_js::worker_wire::AgentServiceRequest::ImportModule {
+                url,
+                kind,
+                referrer_source,
+                referrer_policy,
+                entry_graph: true,
+            },
+            other => other,
+        })
+    }
+    fn reclaim_response(
+        &self,
+        scope: oryn_js::worker_wire::ServiceResponseScope,
+        response: &oryn_js::worker_wire::AgentServiceResponse,
+    ) -> Result<(), oryn_js::worker_wire::WorkerError> {
+        self.0.reclaim_response(scope, response)
+    }
+    fn retire(&self) {
+        self.0.retire();
+    }
+    fn drain(&self, timeout: std::time::Duration) -> Result<(), oryn_js::worker_wire::WorkerError> {
+        self.0.drain(timeout)
+    }
+}
 impl ModuleGraphBackend {
     /// Data modules finish synchronously through the same policy/SRI/MIME loader;
     /// this entry point can never start network IO for a nonlocal URL.
@@ -514,6 +553,21 @@ impl ModuleGraphBackend {
             Self::Worker { .. } => Ok(true),
         }
     }
+    /// The backend for a module worker's entry graph: its static imports are
+    /// marked so the parent also applies the creator's policy to them.
+    /// Dynamic imports keep the unmarked backend.
+    pub(crate) fn worker_entry_graph(self) -> Self {
+        match self {
+            Self::Worker {
+                transport,
+                bootstrap,
+            } => Self::Worker {
+                transport: Arc::new(EntryGraphTransport(transport)),
+                bootstrap,
+            },
+            other => other,
+        }
+    }
     fn resource_job(&self) -> Result<Option<super::script_admission::ResourceJob>, HostError> {
         match self {
             #[cfg(unix)]
@@ -675,6 +729,7 @@ impl ModuleGraphBackend {
                         kind,
                         referrer_source: fetch.parent,
                         referrer_policy: fetch.policy,
+                        entry_graph: false,
                     })
                     .map_err(|error| HostError::ScriptLoad(ScriptLoadFailure::worker(error)))?
                 {

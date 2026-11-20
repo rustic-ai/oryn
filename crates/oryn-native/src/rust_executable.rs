@@ -2911,7 +2911,7 @@ fn script_record(dom: &DomRuntime, node: NodeId) -> Result<ScriptRecord, HostErr
     let script_type = Some(html::script_block_type(
         dom.attribute_in_null_namespace(node, "type")
             .map_err(|error| HostError::Execution(error.to_string()))?,
-        dom.attribute_in_null_namespace(node, "language")
+        dom.script_language_attribute(node)
             .map_err(|error| HostError::Execution(error.to_string()))?,
     ));
     let external = dom
@@ -15830,6 +15830,70 @@ impl RustExecutableDocument {
         Ok(())
     }
 
+    /// HTML "navigate to a javascript: URL" for a frame document: the parent
+    /// runs the CSP pre-navigation check (the initiator's policy, then the
+    /// policy of `target`, the frame's active document) and reports the
+    /// violations. A refusal, an invalid answer and a failed request all
+    /// leave the URL unevaluated. Without a parent context there is no policy
+    /// owner and the URL runs as before.
+    fn frame_javascript_url_allowed(
+        &self,
+        target: Option<RealmId>,
+        url: &str,
+        script_authority: Option<&oryn_js::navigation::ScriptNavigationAdmission>,
+        form_authority: Option<&oryn_js::navigation::FormNavigationAuthority>,
+        initiator: Option<RealmId>,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some((client, page_id, _)) = &self.context {
+            let creator = |realm: Option<RealmId>| {
+                realm
+                    .map(|realm| self.agent.host.native_creator_for_realm(realm))
+                    .transpose()
+            };
+            let reason = match (creator(target), creator(initiator)) {
+                (Ok(target), Ok(initiator)) => match client.request(
+                    crate::context_service::ContextServiceRequest::AuthorizeJavascriptUrlNavigation {
+                        page_id: *page_id,
+                        target,
+                        url: url.to_owned(),
+                        script_authority: script_authority
+                            .map(|admission| admission.authority.clone()),
+                        form_authority: form_authority.cloned(),
+                        initiator,
+                    },
+                ) {
+                    Ok(crate::context_service::ContextServiceResponse::ScriptAuthorized) => {
+                        return true;
+                    }
+                    Ok(crate::context_service::ContextServiceResponse::ScriptLoadFailed {
+                        ..
+                    }) => "policy",
+                    Ok(_) => "invalid_response",
+                    Err(_) => "request_failed",
+                },
+                _ => "document_retired",
+            };
+            // One record per javascript: URL that did not run in a frame.
+            // No URL text: the reason and the kind of initiator only.
+            crate::native_timing::point(
+                "frame_javascript_navigation_blocked",
+                serde_json::json!({
+                    "target_realm": target.map(|realm| realm.0),
+                    "reason": reason,
+                    "script_authority": script_authority.is_some(),
+                    "form_authority": form_authority.is_some(),
+                    "container": initiator.is_some(),
+                    "completion_inferred": false
+                }),
+            );
+            return false;
+        }
+        #[cfg(not(unix))]
+        let _ = (target, url, script_authority, form_authority, initiator);
+        true
+    }
+
     fn drain_frame_location_navigations(&mut self) -> Result<(), HostError> {
         let mut navigations = Vec::new();
         let mut owners = self.frame_realms.clone();
@@ -15976,6 +16040,19 @@ impl RustExecutableDocument {
                 // committed from; its URL names no fetchable resource.
                 .or_else(|| request.reload.then(|| owner.source.clone()).flatten());
             if let Some(source) = href.strip_prefix("javascript:") {
+                if !self.frame_javascript_url_allowed(
+                    Some(realm),
+                    &href,
+                    request.script_authority.as_ref(),
+                    request.form_authority.as_ref(),
+                    None,
+                ) {
+                    if let Some(observer) = request.execution_observer {
+                        observer
+                            .complete(oryn_js::navigation::NavigationExecutionOutcome::Canceled);
+                    }
+                    continue;
+                }
                 execute_javascript_url(
                     &mut self.agent.host,
                     source,
@@ -17491,6 +17568,28 @@ impl RustExecutableDocument {
                     })
                     .and_then(|url| url.strip_prefix("javascript:"))
                     .map(str::to_owned);
+                // The container's node document starts this navigation. A
+                // refused URL starts nothing: the frame keeps its document.
+                if let Some(source) = javascript_url.as_deref()
+                    && !self.frame_javascript_url_allowed(
+                        replaced_realms.first().copied(),
+                        &javascript_navigation_url(source),
+                        None,
+                        None,
+                        Some(parent_realm),
+                    )
+                {
+                    if let Some(observer) = navigation_context
+                        .as_ref()
+                        .and_then(|context| context.execution_observer.as_ref())
+                    {
+                        observer
+                            .complete(oryn_js::navigation::NavigationExecutionOutcome::Canceled);
+                    }
+                    self.frame_attribute_replacements
+                        .remove(&(parent_realm, frame));
+                    continue;
+                }
                 let request_referrer_policy = navigation_context
                     .as_ref()
                     .and_then(|context| context.referrer_policy.clone())
@@ -18685,6 +18784,31 @@ impl RustExecutableDocument {
                     } else {
                         "push"
                     };
+                    // One record per committed frame document: the history
+                    // handling chosen and each input that can select
+                    // "replace". Booleans only: no URL disclosure.
+                    crate::native_timing::point(
+                        "frame_navigation_history_kind",
+                        serde_json::json!({
+                            "parent_realm": parent_realm.0,
+                            "kind": kind,
+                            "initial_or_attribute_before_load": replaces_initial_document,
+                            "attribute_before_load": self
+                                .frame_attribute_replacements
+                                .contains(&(parent_realm, frame)),
+                            "same_srcdoc": replaces_same_srcdoc,
+                            "context": navigation_context.is_some(),
+                            "context_replace": navigation_context
+                                .as_ref()
+                                .is_some_and(|context| context.replace),
+                            "target": navigation_context
+                                .as_ref()
+                                .is_some_and(|context| context.target_url.is_some()),
+                            "restores_entry": restores_entry,
+                            "about_srcdoc": committed_url.starts_with("about:srcdoc"),
+                            "completion_inferred": false
+                        }),
+                    );
                     let from = previous_frame_history
                         .as_ref()
                         .and_then(|history| history.entries.get(history.current))

@@ -6,6 +6,14 @@ fn error(name: &str) -> V8BindingError {
         member: name.into(),
     }
 }
+/// Web IDL "convert to unsigned short" of an already converted Number, with
+/// neither [Clamp] nor [EnforceRange]: truncate, then reduce modulo 2^16.
+fn to_unsigned_short(number: f64) -> u16 {
+    if !number.is_finite() {
+        return 0;
+    }
+    number.trunc().rem_euclid(65536.0) as u16
+}
 pub(super) fn handles(member: &str) -> bool {
     matches!(
         member,
@@ -244,10 +252,14 @@ pub(super) fn operation<'s>(
 ) -> Result<Option<v8::Local<'s, v8::Value>>, V8BindingError> {
     owner(scope, object)?; // receiver brand always precedes argument conversion
     if member == "compareBoundaryPoints" {
-        let how = (args
-            .get(0)
-            .uint32_value(scope)
-            .ok_or(V8BindingError::JavaScriptException)? as u16) as u32;
+        // Not `uint32_value`: for a value that is not already a Number, V8
+        // converts through ToUint32 of a small integer, which gives 0 for
+        // every negative one, so "-1" and "-65535" both arrived here as 0.
+        let how = u32::from(to_unsigned_short(
+            args.get(0)
+                .number_value(scope)
+                .ok_or(V8BindingError::JavaScriptException)?,
+        ));
         let other = args
             .get(1)
             .try_cast::<v8::Object>()
@@ -486,6 +498,70 @@ mod tests {
           return true;
         })()"#).is_true());
         let _ = a;
+    }
+    #[test]
+    fn compare_boundary_points_converts_how_as_unsigned_short() {
+        for (number, expected) in [
+            (0.0, 0),
+            (3.0, 3),
+            (-0.0, 0),
+            (f64::NAN, 0),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (2.9, 2),
+            (-0.9, 0),
+            (-1.0, 65535),
+            (65535.0, 65535),
+            (65536.0, 0),
+            (65537.0, 1),
+            (-65532.0, 4),
+            (-65533.0, 3),
+            (-65534.0, 2),
+            (-65535.0, 1),
+            (-65536.0, 0),
+            (-65537.0, 65535),
+            (4294967297.0, 1),
+        ] {
+            assert_eq!(to_unsigned_short(number), expected, "{number}");
+        }
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><div id=source>abcd</div></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let _state = install_generated_bindings(scope, context, dom, RealmId(181), 1).unwrap();
+        // range is [1,3] and other is collapsed at 2, so how 0..3 give
+        // -1, 1, 1, -1: how 1 and 2 differ from how 0.
+        let failures = eval(
+            scope,
+            r#"(()=>{
+          const text=document.getElementById('source').firstChild;
+          const range=document.createRange(),other=document.createRange();
+          range.setStart(text,1);range.setEnd(text,3);other.setStart(text,2);other.setEnd(text,2);
+          const result=how=>{try{return String(range.compareBoundaryPoints(how,other))}catch(e){return e.name}};
+          const failed=[];
+          for(const [how,expected] of [
+            [0,'-1'],[1,'1'],[2,'1'],[3,'-1'],['1','1'],['65537','1'],[65538,'1'],
+            [-65535,'1'],[-65534,'1'],[-65533,'-1'],[-65536,'-1'],
+            ['-65535','1'],['-65534','1'],['-65533','-1'],['-65536','-1'],['-0','-1'],['x','-1'],[NaN,'-1'],
+            [4,'NotSupportedError'],[-1,'NotSupportedError'],[65535,'NotSupportedError'],
+            ['-1','NotSupportedError'],['-65537','NotSupportedError'],['-65532','NotSupportedError'],['4','NotSupportedError'],
+          ]){
+            const actual=result(how);
+            if(actual!==expected)failed.push(JSON.stringify(how)+' gave '+actual);
+          }
+          let thrown;const sentinel={};
+          try{range.compareBoundaryPoints({valueOf(){throw sentinel}},other)}catch(e){thrown=e}
+          if(thrown!==sentinel)failed.push('conversion exception');
+          return failed.join('; ');
+        })()"#,
+        );
+        assert_eq!(failures.to_rust_string_lossy(scope), "");
     }
     #[test]
     fn selected_range_leaves_selection_on_fragment_boundary() {

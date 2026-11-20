@@ -33,6 +33,7 @@ pub fn attribute_type(
     const HTML: &str = "http://www.w3.org/1999/xhtml";
     const SVG: &str = "http://www.w3.org/2000/svg";
     const XLINK: &str = "http://www.w3.org/1999/xlink";
+    const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
     let attribute_namespace = attribute_namespace.filter(|value| !value.is_empty());
     if namespace == SVG
         && tag == "script"
@@ -41,7 +42,9 @@ pub fn attribute_type(
     {
         return Some(TrustedKind::ScriptUrl);
     }
-    if attribute_namespace.is_some() || !matches!(namespace, HTML | SVG) {
+    // "Get Trusted Type data for attribute": an event handler content
+    // attribute is a TrustedScript sink on HTML, SVG and MathML elements.
+    if attribute_namespace.is_some() || !matches!(namespace, HTML | SVG | MATHML) {
         return None;
     }
     match (namespace, tag, attribute) {
@@ -312,6 +315,20 @@ mod tests {
         );
         assert_eq!(attribute_type("div", "oncustom", html, None), None);
         assert_eq!(attribute_type("div", "onclick", "urn:custom", None), None);
+        let mathml = "http://www.w3.org/1998/Math/MathML";
+        assert_eq!(
+            attribute_type("mrow", "onclick", mathml, None),
+            Some(TrustedKind::Script)
+        );
+        assert_eq!(attribute_type("mrow", "oncustom", mathml, None), None);
+        assert_eq!(
+            attribute_type("mrow", "onclick", mathml, Some("urn:custom")),
+            None
+        );
+        // The element-specific sinks stay tied to their own namespace.
+        assert_eq!(attribute_type("script", "src", mathml, None), None);
+        assert_eq!(attribute_type("iframe", "srcdoc", mathml, None), None);
+        assert_eq!(attribute_type("script", "href", mathml, None), None);
     }
 
     #[test]

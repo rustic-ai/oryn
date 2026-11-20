@@ -707,6 +707,20 @@ pub(super) fn dispatch_document_createevent<'s>(
             "MouseEvent"
         } else if requested == "keyboardevent" {
             "KeyboardEvent"
+        // The other rows of the DOM createEvent() table whose interface this
+        // engine has. devicemotionevent, deviceorientationevent and textevent
+        // stay NotSupportedError because no such interface is exposed, and
+        // touchevent because the legacy touch event APIs are not exposed.
+        } else if requested == "beforeunloadevent" {
+            "BeforeUnloadEvent"
+        } else if requested == "compositionevent" {
+            "CompositionEvent"
+        } else if requested == "dragevent" {
+            "DragEvent"
+        } else if requested == "hashchangeevent" {
+            "HashChangeEvent"
+        } else if requested == "storageevent" {
+            "StorageEvent"
         } else if matches!(
             requested.as_str(),
             "event" | "events" | "htmlevents" | "svgevents"
@@ -718,7 +732,7 @@ pub(super) fn dispatch_document_createevent<'s>(
                 member: "NotSupportedError".into(),
             });
         };
-        let event = if matches!(interface, "MouseEvent" | "KeyboardEvent") {
+        let event = if matches!(interface, "MouseEvent" | "KeyboardEvent" | "DragEvent") {
             let mut fields = Vec::new();
             for name in [
                 "ctrlKey",
@@ -783,7 +797,30 @@ pub(super) fn dispatch_document_createevent<'s>(
             message_events::initialize_empty(scope, state, event)
                 .ok_or(V8BindingError::Allocation("MessageEvent payload"))?;
         }
-        if matches!(interface, "UIEvent" | "FocusEvent") {
+        // Each interface gets the payload its constructor would store for an
+        // empty init dictionary, so its own attributes read their defaults.
+        match interface {
+            "DragEvent" => {
+                let null = v8::null(scope);
+                data_transfer::attach_event(scope, event, "DragEvent", null.into())?;
+            }
+            "HashChangeEvent" => {
+                let payload = history_events::payload(scope, interface, None)?;
+                event.set_internal_field(2, payload.into());
+            }
+            "StorageEvent" => storage_events::initialize(scope, event, None)?,
+            "CompositionEvent" => {
+                let key = v8::String::new(scope, "oryn.composition.data")
+                    .ok_or(V8BindingError::Allocation("composition data key"))?;
+                let key = v8::Private::for_api(scope, Some(key));
+                let empty = v8_string(scope, "")?;
+                event
+                    .set_private(scope, key, empty)
+                    .ok_or(V8BindingError::Allocation("composition data"))?;
+            }
+            _ => {}
+        }
+        if matches!(interface, "UIEvent" | "FocusEvent" | "CompositionEvent") {
             let data = v8::Array::new(scope, 4);
             let null = v8::null(scope);
             data.set_index(scope, 0, null.into());
@@ -800,6 +837,10 @@ pub(super) fn dispatch_document_createevent<'s>(
         let record = events.get_mut(&id).unwrap();
         record.initialized = false;
         record.is_trusted = false;
+        if interface == "BeforeUnloadEvent" {
+            // HTML: returnValue is initially the empty string.
+            record.before_unload_return_value = Some(String::new());
+        }
         Ok(Some(event.into()))
     }
 }
@@ -2313,7 +2354,11 @@ pub(super) fn dispatch_removechild<'s>(
     {
         let child = argument_node(scope, state, args.get(0))?;
         if state.dom.borrow().parent(child)? != Some(node) {
-            return Err(DomError::NotAChild(child, node).into());
+            // DOM "pre-remove" step 1.
+            return Err(V8BindingError::Unsupported {
+                interface: "Node".into(),
+                member: "NotFoundError".into(),
+            });
         }
         let preparation = script_children_changed::parent_change(scope, state, Some(node))?;
         let result = state.dom.borrow_mut().remove_child(node, child);
@@ -2362,14 +2407,20 @@ pub(super) fn dispatch_replacechild<'s>(
         let state = &insertion.owner;
         let node = insertion.parent;
         let replacement = insertion.node;
-        let child = insertion.replaced.ok_or(DomError::NotAChild(child, node))?;
+        // DOM "replace" step 3; a children-changed script can also have
+        // moved the child away since validation.
+        let not_found = || V8BindingError::Unsupported {
+            interface: "Node".into(),
+            member: "NotFoundError".into(),
+        };
+        let child = insertion.replaced.ok_or_else(not_found)?;
         let reference = {
             let dom = state.dom.borrow();
             let siblings = light_children(&dom, node)?;
             let index = siblings
                 .iter()
                 .position(|candidate| *candidate == child)
-                .ok_or(DomError::NotAChild(child, node))?;
+                .ok_or_else(not_found)?;
             siblings[index + 1..]
                 .iter()
                 .copied()

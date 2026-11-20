@@ -700,6 +700,12 @@ pub enum HtmlEncodingConfidence {
 /// Incremental browser text decoder. It buffers only the HTML charset
 /// prescan window and then retains `encoding_rs` state across network chunks.
 const HTML_DETECTION_SAMPLE_BYTES: usize = 1024;
+/// HTML encoding prescan window. Only tags that start inside it are examined.
+const HTML_PRESCAN_BYTES: usize = 1024;
+/// A `<meta` start tag that begins inside the prescan window but is cut by
+/// its end may be completed from at most this many further bytes. HTML lets
+/// the user agent wait for more bytes before settling on an encoding.
+const HTML_PRESCAN_TAG_OVERRUN: usize = 1024;
 struct HtmlDetection {
     detector: Box<chardetng::EncodingDetector>,
     sample: Vec<u8>,
@@ -709,6 +715,7 @@ pub struct IncrementalTextDecoder {
     content_type: Option<String>,
     kind: TextResourceKind,
     prescan: Vec<u8>,
+    prescan_limit: usize,
     decoder: Option<encoding_rs::Decoder>,
     encoding_name: Option<&'static str>,
     fallback: Option<&'static encoding_rs::Encoding>,
@@ -723,6 +730,7 @@ impl IncrementalTextDecoder {
             content_type: content_type.map(str::to_owned),
             kind,
             prescan: Vec::new(),
+            prescan_limit: HTML_PRESCAN_BYTES,
             decoder: None,
             encoding_name: None,
             fallback: None,
@@ -757,7 +765,9 @@ impl IncrementalTextDecoder {
 
     pub fn push(&mut self, bytes: &[u8]) -> String {
         if self.decoder.is_none() {
-            let prefix = bytes.len().min(1024 - self.prescan.len());
+            let mut prefix = bytes
+                .len()
+                .min(self.prescan_limit.saturating_sub(self.prescan.len()));
             self.prescan.extend_from_slice(&bytes[..prefix]);
             let declaration_ready = matches!(self.kind, TextResourceKind::Xml)
                 && self.prescan.len() >= 5
@@ -773,8 +783,30 @@ impl IncrementalTextDecoder {
                             .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
                     })
                     .is_some();
-            if self.prescan.len() < 1024 && !declaration_ready && !header_ready {
-                return String::new();
+            if self.prescan.len() < self.prescan_limit && !declaration_ready && !header_ready {
+                // While completing a cut meta tag, stop as soon as it closes.
+                if self.prescan_limit == HTML_PRESCAN_BYTES
+                    || html_prescan_meta_is_cut(&self.prescan)
+                {
+                    return String::new();
+                }
+            } else if self.kind == TextResourceKind::Html
+                && !header_ready
+                && self.prescan_limit == HTML_PRESCAN_BYTES
+                && html_prescan_meta_is_cut(&self.prescan)
+            {
+                // The window ends inside a meta start tag that began within
+                // it: take the bytes that complete the tag before deciding.
+                self.prescan_limit = HTML_PRESCAN_BYTES + HTML_PRESCAN_TAG_OVERRUN;
+                let more = (bytes.len() - prefix).min(self.prescan_limit - self.prescan.len());
+                self.prescan
+                    .extend_from_slice(&bytes[prefix..prefix + more]);
+                prefix += more;
+                if self.prescan.len() < self.prescan_limit
+                    && html_prescan_meta_is_cut(&self.prescan)
+                {
+                    return String::new();
+                }
             }
             let mut output = self.start(false);
             output.push_str(&self.decode(&bytes[prefix..], false));
@@ -851,6 +883,7 @@ impl IncrementalTextDecoder {
             return None;
         }
         self.prescan.clear();
+        self.prescan_limit = HTML_PRESCAN_BYTES;
         self.encoding_name = Some(encoding.name());
         self.decoder = Some(encoding.new_decoder_without_bom_handling());
         Some(self.decode(raw_prefix, last))
@@ -1112,13 +1145,62 @@ fn html_content_charset(value: &str) -> Option<&'static encoding_rs::Encoding> {
 }
 
 fn html_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
-    let bytes = &bytes[..bytes.len().min(1024)];
+    html_prescan(bytes).0
+}
+
+/// Whether the input ends inside a `<meta` start tag (or a `<`, `<m`, `<me`,
+/// `<met` that may still become one) that began inside the prescan window.
+fn html_prescan_meta_is_cut(bytes: &[u8]) -> bool {
+    html_prescan(bytes).1
+}
+
+/// Elements whose content the tokenizer treats as text, so markup-looking
+/// bytes inside them are not tags. Browsers and the pinned Core tests
+/// (html/syntax/charset/in-script.html, in-style.html, in-title.html) do not
+/// honour a `<meta>` there, although the HTML prescan algorithm as written
+/// would (whatwg/html#6962).
+const HTML_PRESCAN_TEXT_ELEMENTS: [&[u8]; 8] = [
+    b"script",
+    b"style",
+    b"title",
+    b"textarea",
+    b"xmp",
+    b"iframe",
+    b"noembed",
+    b"noframes",
+];
+
+/// Offset of the end tag that closes a text element opened before `from`.
+fn html_prescan_text_end(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    let mut index = from;
+    while index + 2 + name.len() < bytes.len() {
+        if bytes[index] == b'<'
+            && bytes[index + 1] == b'/'
+            && bytes[index + 2..index + 2 + name.len()].eq_ignore_ascii_case(name)
+            && (bytes[index + 2 + name.len()].is_ascii_whitespace()
+                || matches!(bytes[index + 2 + name.len()], b'/' | b'>'))
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Scans the tags that start within the first `HTML_PRESCAN_BYTES` bytes. A
+/// tag that starts there is read to its end even when that lies further on.
+/// The flag reports that the input ended inside a possible meta start tag.
+fn html_prescan(bytes: &[u8]) -> (Option<&'static encoding_rs::Encoding>, bool) {
+    let window = bytes.len().min(HTML_PRESCAN_BYTES);
     let mut cursor = 0;
-    while cursor < bytes.len() {
+    while cursor < window {
         if bytes[cursor..].starts_with(b"<!--") {
-            let end = bytes[cursor + 4..]
+            let Some(end) = bytes[cursor + 4..]
                 .windows(3)
-                .position(|part| part == b"-->")?;
+                .position(|part| part == b"-->")
+            else {
+                return (None, false);
+            };
             cursor += 4 + end + 3;
             continue;
         }
@@ -1127,23 +1209,34 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
             continue;
         }
         cursor += 1;
+        let Some(next) = bytes.get(cursor) else {
+            // The input ends with a less-than sign that may open a meta tag.
+            return (None, true);
+        };
         // A stray less-than sign is text, not a tag whose attributes can
         // consume a later real meta element. Declarations and end tags keep
         // their separate skip path below.
-        if !bytes
-            .get(cursor)
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'!' | b'?' | b'/'))
-        {
+        if !(next.is_ascii_alphabetic() || matches!(next, b'!' | b'?' | b'/')) {
             continue;
         }
         let start = cursor;
         while cursor < bytes.len() && bytes[cursor].is_ascii_alphanumeric() {
             cursor += 1;
         }
-        let is_meta = bytes[start..cursor].eq_ignore_ascii_case(b"meta")
-            && bytes
-                .get(cursor)
-                .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'));
+        let name = &bytes[start..cursor];
+        let Some(delimiter) = bytes.get(cursor) else {
+            // The input ends inside a tag name.
+            return (
+                None,
+                name.len() <= 4 && b"meta"[..name.len()].eq_ignore_ascii_case(name),
+            );
+        };
+        let delimited = delimiter.is_ascii_whitespace() || matches!(delimiter, b'/' | b'>');
+        let is_meta = delimited && name.eq_ignore_ascii_case(b"meta");
+        let text_element = HTML_PRESCAN_TEXT_ELEMENTS
+            .iter()
+            .copied()
+            .find(|element| delimited && name.eq_ignore_ascii_case(*element));
         let mut attributes = Vec::new();
         let mut seen_attributes = std::collections::BTreeSet::new();
         while cursor < bytes.len() && bytes[cursor] != b'>' {
@@ -1193,8 +1286,16 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
                 attributes.push((name, value));
             }
         }
+        let closed = cursor < bytes.len();
         cursor = cursor.saturating_add(1);
         if !is_meta {
+            if closed && let Some(element) = text_element {
+                // Everything up to the matching end tag is text.
+                let Some(end) = html_prescan_text_end(bytes, cursor, element) else {
+                    return (None, false);
+                };
+                cursor = end;
+            }
             continue;
         }
         // Prescan attributes are processed in source order. A later charset
@@ -1223,22 +1324,24 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
                 _ => {}
             }
         }
-        if need_pragma.is_none() || (need_pragma == Some(true) && !got_pragma) {
-            continue;
-        }
-        if let Some(encoding) = charset {
-            return Some(
+        let found = if need_pragma.is_none() || (need_pragma == Some(true) && !got_pragma) {
+            None
+        } else {
+            charset.map(|encoding| {
                 if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
                     encoding_rs::UTF_8
                 } else if encoding == encoding_rs::X_USER_DEFINED {
                     encoding_rs::WINDOWS_1252
                 } else {
                     encoding
-                },
-            );
+                }
+            })
+        };
+        if found.is_some() || !closed {
+            return (found, !closed);
         }
     }
-    None
+    (None, false)
 }
 
 /// Decode a content-coded response incrementally. The source is counted before
@@ -1769,6 +1872,72 @@ mod tests {
         ] {
             assert_eq!(html_meta_charset(source.as_bytes()), None, "{source}");
         }
+    }
+
+    #[test]
+    fn html_prescan_ignores_meta_text_inside_text_elements() {
+        // Pinned Core html/syntax/charset/in-script.html, in-style.html and
+        // in-title.html (mismatch references): the meta must not take effect.
+        for source in [
+            "<script><meta charset=\"windows-1251\"></script>",
+            "<style><meta charset=\"windows-1251\"></style>",
+            "<title><meta charset=\"windows-1251\"></title>",
+            "<TEXTAREA><meta charset=windows-1251></textarea>",
+            "<script><meta charset=windows-1251>",
+        ] {
+            assert_eq!(html_meta_charset(source.as_bytes()), None, "{source}");
+        }
+        for source in [
+            "<title>t</title><meta charset=windows-1251>",
+            "<script>'</scripts>'</SCRIPT ><meta charset=windows-1251>",
+            "<object><meta charset=windows-1251></object>",
+            "<scripted><meta charset=windows-1251>",
+        ] {
+            assert_eq!(
+                html_meta_charset(source.as_bytes()),
+                Some(encoding_rs::WINDOWS_1251),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_prescan_completes_a_meta_tag_that_starts_inside_the_window() {
+        // Pinned Core html/syntax/charset/after-head-in-1kb.html: the tag's
+        // less-than sign is the 1024th byte. after-head-after-1kb.html starts
+        // one byte later and must be left to the tree builder.
+        for (padding, expected) in [(1023, "windows-1251"), (1024, "windows-1252")] {
+            let mut bytes = vec![b'\n'; padding];
+            bytes.extend_from_slice(b"<meta charset=\"windows-1251\">\n<p>\xe6</p>");
+            assert_eq!(
+                html_meta_charset(&bytes).map(|encoding| encoding.name()),
+                (padding == 1023).then_some("windows-1251")
+            );
+            assert_eq!(html_prescan_meta_is_cut(&bytes[..1024]), padding == 1023);
+            for split in [0, 1, 1023, 1024, 1025, 1030, bytes.len()] {
+                let mut decoder = IncrementalTextDecoder::new(None, TextResourceKind::Html);
+                let actual = decoder.push(&bytes[..split])
+                    + &decoder.push(&bytes[split..])
+                    + &decoder.finish();
+                assert_eq!(decoder.encoding_name(), Some(expected), "split at {split}");
+                assert!(decoder.prescan.is_empty());
+                assert_eq!(
+                    actual.ends_with("<p>\u{436}</p>"),
+                    padding == 1023,
+                    "split at {split}"
+                );
+                // The one non-ASCII byte decodes to a two-byte scalar either way.
+                assert_eq!(actual.len(), bytes.len() + 1);
+            }
+        }
+        // A tag that never closes is decided at the overrun bound.
+        let mut bytes = vec![b' '; 1020];
+        bytes.extend_from_slice(b"<meta ");
+        bytes.resize(4096, b'x');
+        let mut decoder = IncrementalTextDecoder::new(None, TextResourceKind::Html);
+        assert_eq!(decoder.push(&bytes[..1500]), "");
+        assert_eq!(decoder.push(&bytes[1500..]).len(), 4096);
+        assert_eq!(decoder.encoding_name(), Some("windows-1252"));
     }
 
     #[test]

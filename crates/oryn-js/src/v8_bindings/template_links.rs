@@ -239,6 +239,10 @@ pub(super) fn complete_clone(
 struct Resolver {
     arenas: BTreeMap<oryn_dom::ArenaId, SharedDom>,
     templates: BTreeMap<oryn_dom::NodeRef, oryn_dom::NodeRef>,
+    /// Whether the serialized root belongs to the active document of a
+    /// realm. Decided once for the root: nodes of another document reached
+    /// below it (template contents) share the answer.
+    scripting: bool,
 }
 pub(super) fn get_html(
     scope: &mut v8::PinScope,
@@ -303,6 +307,9 @@ pub(super) fn get_html(
     )?)
 }
 impl oryn_dom::SerializationResolver for Resolver {
+    fn scripting_enabled(&self, _node: oryn_dom::NodeRef) -> Result<bool, DomError> {
+        Ok(self.scripting)
+    }
     fn non_global_shadow_registry(&self, node: oryn_dom::NodeRef) -> Result<bool, DomError> {
         self.arenas
             .get(&node.arena)
@@ -350,6 +357,7 @@ fn resolver(
     let mut result = Resolver {
         arenas: BTreeMap::new(),
         templates: BTreeMap::new(),
+        scripting: active_document_state_for_node(scope, state, root).is_some(),
     };
     let mut pending = vec![(state.clone(), root)];
     let mut seen = BTreeSet::new();
@@ -452,6 +460,11 @@ pub(super) fn serialize_children(
     node: NodeId,
 ) -> Result<String, V8BindingError> {
     let html = html_document(state, node)?;
+    // HTML fragment serialization, step 1: a node that serializes as void
+    // has the empty string as its serialization, whatever children it has.
+    if html && state.dom.borrow().serializes_as_void(node)? {
+        return Ok(String::new());
+    }
     let (root, resolver) = resolver(scope, state, node, false)?;
     let children = light_children(&state.dom.borrow(), node)?;
     let mut units = Vec::new();

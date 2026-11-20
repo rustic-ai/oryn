@@ -102,6 +102,9 @@ type LocalInlinePolicy =
     Rc<dyn Fn(&V8BindingState, &str, Option<&str>, bool, bool) -> Result<bool, String>>;
 
 type MetaCspPolicy = Rc<dyn Fn(&V8BindingState, &str) -> Result<(), String>>;
+/// Runs in the document's own context right after a `<meta http-equiv>`
+/// policy was installed, so the host can narrow that realm's code generation.
+type MetaCspCodeGate = Rc<dyn Fn(&mut v8::PinScope<'_, '_>, v8::Local<'_, v8::Context>, &str)>;
 
 mod binding_installation;
 mod blob_construction;
@@ -3061,6 +3064,7 @@ pub struct V8BindingState {
     script_report_retirement: RefCell<Option<Rc<dyn Fn()>>>,
     native_support_custody: RefCell<Option<Rc<dyn NativeSupportCustody>>>,
     meta_csp_policy: RefCell<Option<MetaCspPolicy>>,
+    meta_csp_code_gate: RefCell<Option<MetaCspCodeGate>>,
     local_script_policy_capture: RefCell<Option<ScriptPolicyProvider>>,
     local_inline_script_policy: RefCell<Option<LocalInlinePolicy>>,
     script_policy_capture: RefCell<Option<ParserCreatorUrl>>,
@@ -4078,6 +4082,7 @@ impl V8BindingState {
         self.local_script_policy_capture.borrow_mut().take();
         self.local_inline_script_policy.borrow_mut().take();
         self.meta_csp_policy.borrow_mut().take();
+        self.meta_csp_code_gate.borrow_mut().take();
         self.inline_style_policy.borrow_mut().take();
         if let Some(cancel) = self.script_report_retirement.borrow_mut().take() {
             cancel();
@@ -19586,6 +19591,9 @@ fn generated_operation<'s>(
     } else {
         None
     };
+    // Diagnostic only: native time of the operation body, apart from the
+    // lifecycle checkpoints that follow. None without an embedder timing hook.
+    let operation_stage = native_binding_stage(scope, "dom.generated_operation");
     // Keep the operation's abrupt completion outside all native checkpoint
     // calls. Calling back into V8 with a pending ThrowException can consume it.
     let original = {
@@ -19604,6 +19612,7 @@ fn generated_operation<'s>(
         caught.reset();
         exception
     };
+    drop(operation_stage);
     let follow_on = {
         v8::tc_scope!(let caught,scope);
         checkpoint_dom_lifecycle(caught);
@@ -27961,7 +27970,12 @@ fn response_value_from_bytes<'s>(
                 state,
                 PlatformObjectRecord::Blob(BlobRecord {
                     bytes,
-                    media_type: normalize_media_type(media_type),
+                    // Fetch "consume body" blob(): the type is the serialised
+                    // MIME type extracted from the headers. Both callers pass
+                    // exactly that (or the empty string); the Blob
+                    // constructor's lower-casing rule does not apply and would
+                    // change parameter values and drop non-ASCII ones.
+                    media_type,
                     file: None,
                 }),
             );
@@ -35454,6 +35468,11 @@ fn is_window_handler_alias(state: &V8BindingState, node: NodeId, member: &str) -
             | "ononline"
             | "onrejectionhandled"
             | "onunhandledrejection"
+            // HTML "Window-reflecting body element event handler set".
+            | "onblur"
+            | "onfocus"
+            | "onresize"
+            | "onscroll"
     ) {
         return false;
     }
@@ -47130,7 +47149,7 @@ fn prepare_inline_script_or_queue(
         (
             html::script_block_type(
                 dom.attribute_in_null_namespace(script, "type")?,
-                dom.attribute_in_null_namespace(script, "language")?,
+                dom.script_language_attribute(script)?,
             ),
             dom.script_external_source(script)?.map(str::to_owned),
             dom.attribute_in_null_namespace(script, "nomodule")?
@@ -47878,6 +47897,12 @@ fn prepare_dynamic_referrer_meta(
             policy(state, &source).map_err(|_| V8BindingError::DocumentWriteLimit {
                 resource: "native metadata policy",
             })?;
+            // The policy is now part of the document's CSP list; string and
+            // WebAssembly compilation must follow it from this point on.
+            let gate = state.meta_csp_code_gate.borrow().clone();
+            if let Some(gate) = gate {
+                gate(&mut *scope, context, &source);
+            }
         }
     }
     let (policies, refreshes) = {
@@ -48722,15 +48747,41 @@ fn validate_pre_insertion(
     reference: Option<NodeId>,
     replaced: Option<NodeId>,
 ) -> Result<(), V8BindingError> {
-    validate_tree_insertion(dom, parent, child)?;
+    // DOM "ensure pre-insertion validity" and "replace": a reference child
+    // that is not a child of parent (step 3) is reported before anything is
+    // checked about the kind of node being inserted (steps 4 to 6). Only
+    // the parent's own kind (step 1) and the ancestor check (step 2) precede.
     if let Some(reference) = reference
         && dom.arena().get(reference)?.parent != Some(parent)
     {
-        return Err(V8BindingError::Unsupported {
-            interface: "Node".into(),
-            member: "NotFoundError".into(),
+        let parent_accepts_children = matches!(
+            dom.arena().get(parent)?.kind,
+            NodeKind::Document
+                | NodeKind::DocumentFragment
+                | NodeKind::Element { .. }
+                | NodeKind::ShadowRoot { .. }
+        );
+        let mut ancestor = matches!(
+            dom.arena().validate_tree_edge(parent, child),
+            Err(oryn_dom::DomError::Cycle | oryn_dom::DomError::SelfParent)
+        );
+        // validate_tree_edge reports the kind of a Document or Attr node
+        // before it walks the ancestors.
+        let mut cursor = Some(parent);
+        while let (false, Some(current)) = (ancestor, cursor) {
+            ancestor = current == child;
+            cursor = dom.arena().get(current)?.parent;
+        }
+        return Err(if !parent_accepts_children || ancestor {
+            hierarchy_request_error()
+        } else {
+            V8BindingError::Unsupported {
+                interface: "Node".into(),
+                member: "NotFoundError".into(),
+            }
         });
     }
+    validate_tree_insertion(dom, parent, child)?;
     let inserted = if matches!(dom.arena().get(child)?.kind, NodeKind::DocumentFragment) {
         light_children(dom, child)?
     } else {
@@ -60403,7 +60454,7 @@ fn document_head_body_getters_keep_foreign_owner_and_namespace() {
                     check(caught instanceof TypeError,'second body operation');
                     const binary=make(new Uint8Array([0,128,255]));const bytes=await binary.bytes();
                     check(bytes instanceof Uint8Array && bytes.join(',')==='0,128,255','typed bytes');
-                    const blob=await make('text').blob();check(blob.type==='text/plain;charset=utf-8' && await blob.text()==='text','blob conversion');
+                    const blob=await make('text').blob();check(blob.type==='text/plain;charset=UTF-8' && await blob.text()==='text','blob conversion');
                     const absent=make(null);check((await absent.bytes()).length===0 && !absent.bodyUsed,'null body bytes');
                 }
                 result='ok';
@@ -64573,7 +64624,10 @@ target.srcdoc='raw';
                 const json=new Uint8Array([239,187,191,123,34,120,34,58,49,125]);
                 check((await new Response(json).json()).x===1,'JSON BOM');
                 const blob=await new Response(bytes,{headers:{'Content-Type':'Text/Plain;Charset=UTF-8'}}).blob();
-                check(blob.type==='text/plain;charset=utf-8','blob MIME');
+                check(blob.type==='text/plain;charset=UTF-8','blob MIME keeps parameter value case');
+                const quoted=await new Request('https://example.test/',{method:'POST',body:'x',headers:{'Content-Type':'TEXT/HTML;X="A B";Charset=GBK'}}).blob();
+                check(quoted.type==='text/html;x="A B";charset=GBK','Request blob MIME is serialised once');
+                check((await new Response('x',{headers:{'Content-Type':'bogus'}}).blob()).type==='','invalid MIME gives the empty type');
                 const binary=new Uint8Array(await blob.arrayBuffer());
                 check(binary.length===4 && binary[0]===239,'blob keeps BOM');
                 check(new Uint8Array(await new Response(bytes).arrayBuffer())[0]===239,'arrayBuffer keeps BOM');
@@ -72227,6 +72281,53 @@ opening.onsuccess = () => {
     }
 
     #[test]
+    fn create_event_covers_the_legacy_interface_table() {
+        check_global_event_prototype_script(
+            r#"(()=>{
+          const check=(ok,label)=>{if(!ok)throw Error(label)};
+          const target=document.body;
+          const table={BeforeUnloadEvent,CompositionEvent,DragEvent,HashChangeEvent,StorageEvent};
+          for(const [name,constructor] of Object.entries(table)){
+            for(const alias of [name,name.toLowerCase(),name.toUpperCase()]){
+              const event=document.createEvent(alias);
+              check(Object.getPrototypeOf(event)===constructor.prototype,'prototype '+alias);
+              check(event.type===''&&event.target===null&&event.currentTarget===null&&event.eventPhase===0,'event defaults '+alias);
+              check(!event.bubbles&&!event.cancelable&&!event.defaultPrevented&&!event.isTrusted,'event flags '+alias);
+              let error='none';
+              try{target.dispatchEvent(event)}catch(e){error=e.name}
+              check(error==='InvalidStateError','uninitialized dispatch '+alias+': '+error);
+              let seen=null;
+              target.addEventListener('ready',e=>{seen=e},{once:true});
+              event.initEvent('ready',true,true);
+              check(event.type==='ready'&&event.bubbles&&event.cancelable,'initEvent '+alias);
+              check(target.dispatchEvent(event)&&seen===event,'initialized dispatch '+alias);
+            }
+            let plural='none';
+            try{document.createEvent(name+'s')}catch(e){plural=e.name}
+            check(plural==='NotSupportedError','plural '+name+': '+plural);
+          }
+          check(document.createEvent('BeforeUnloadEvent').returnValue==='','returnValue default');
+          const composition=document.createEvent('CompositionEvent');
+          check(composition instanceof UIEvent&&composition.data===''&&composition.view===null&&composition.detail===0,'composition defaults');
+          composition.initCompositionEvent('compositionstart',true,false,globalThis,'text');
+          check(composition.type==='compositionstart'&&composition.data==='text'&&composition.view===globalThis,'initCompositionEvent');
+          const drag=document.createEvent('DragEvent');
+          check(drag instanceof MouseEvent&&drag.dataTransfer===null&&drag.clientX===0&&drag.button===0&&drag.view===null,'drag defaults');
+          const hash=document.createEvent('HashChangeEvent');
+          check(hash.oldURL===''&&hash.newURL==='','hashchange defaults');
+          const storage=document.createEvent('StorageEvent');
+          check(storage.key===null&&storage.newValue===null&&storage.oldValue===null&&storage.storageArea===null&&storage.url==='','storage defaults');
+          for(const name of ['DeviceMotionEvent','DeviceOrientationEvent','TextEvent','TouchEvent']){
+            let error='none';
+            try{document.createEvent(name)}catch(e){error=e.name}
+            check(error==='NotSupportedError','interface not exposed '+name+': '+error);
+          }
+          return true;
+        })()"#,
+        );
+    }
+
+    #[test]
     fn ui_event_constructors_validate_payloads_and_legacy_initialization() {
         initialize_v8();
         let dom = Rc::new(RefCell::new(
@@ -74982,6 +75083,39 @@ opening.onsuccess = () => {
     }
 
     #[test]
+    fn missing_reference_child_is_not_found_before_the_inserted_node_is_judged() {
+        check_global_event_prototype_script(
+            r#"(()=>{
+          const name=fn=>{try{fn();return 'no exception'}catch(e){return e.name}};
+          const expect=(fn,expected,label)=>{const actual=name(fn);if(actual!==expected)throw Error(label+': '+actual)};
+          const parent=document.createElement('div'),child=document.createElement('div'),other=document.createElement('span');
+          parent.append(child);
+          expect(()=>parent.removeChild(other),'NotFoundError','removeChild of a detached node');
+          expect(()=>other.removeChild(parent),'NotFoundError','removeChild on a childless node');
+          expect(()=>parent.removeChild(document),'NotFoundError','removeChild of the document');
+          if(parent.removeChild(child)!==child||parent.firstChild!==null)throw Error('removeChild of a child');
+          parent.append(child);
+          expect(()=>parent.replaceChild(document.createElement('p'),other),'NotFoundError','replaceChild of a non-child');
+          const foreign=document.implementation.createHTMLDocument('x');
+          const doctype=document.implementation.createDocumentType('html','','');
+          const text=document.createTextNode('t');
+          for(const method of ['insertBefore','replaceChild']){
+            expect(()=>parent[method](foreign,other),'NotFoundError',method+' Document node, missing child');
+            expect(()=>parent[method](doctype,other),'NotFoundError',method+' doctype into element, missing child');
+            expect(()=>parent[method](foreign,child),'HierarchyRequestError',method+' Document node, present child');
+            expect(()=>parent[method](doctype,child),'HierarchyRequestError',method+' doctype into element, present child');
+            expect(()=>text[method](document.createElement('i'),other),'HierarchyRequestError',method+' parent kind first');
+            const ancestor=document.createElement('section');ancestor.append(parent);
+            expect(()=>parent[method](ancestor,other),'HierarchyRequestError',method+' ancestor first');
+            parent.remove();
+          }
+          if(parent.firstChild!==child||parent.childNodes.length!==1)throw Error('failed calls changed the tree');
+          return true;
+        })()"#,
+        );
+    }
+
+    #[test]
     fn body_load_property_shares_window_registration_without_element_dispatch() {
         check_global_event_prototype_script(
             r#"(()=>{
@@ -75009,6 +75143,48 @@ opening.onsuccess = () => {
     }
 
     #[test]
+    fn window_has_every_global_event_handler_and_body_reflects_the_window_set() {
+        check_global_event_prototype_script(
+            r#"(()=>{
+          const names=['onabort','onauxclick','onbeforeinput','onbeforematch','oncancel','oncanplay','oncanplaythrough','onclose','oncontextlost','oncontextmenu','oncontextrestored','oncuechange','ondblclick','ondurationchange','onemptied','onended','oninvalid','onkeypress','onloadeddata','onloadedmetadata','onloadstart','onmousedown','onmouseenter','onmouseleave','onmousemove','onmouseout','onmouseover','onmouseup','onpause','onplay','onplaying','onprogress','onratechange','onreset','onresize','onscroll','onscrollend','onseeked','onseeking','onselect','onslotchange','onstalled','onsuspend','ontimeupdate','onvolumechange','onwaiting','onwheel','oncommand','onbeforetoggle','ontoggle','onclick','oninput','onchange','onsubmit','onformdata','onfocus','onblur','onkeydown','onkeyup','onselectstart','onselectionchange'];
+          if(names.length!==61)throw Error('list length');
+          for(const name of names){
+            const d=Object.getOwnPropertyDescriptor(window,name);
+            if(!d||typeof d.get!=='function'||typeof d.set!=='function'||!d.enumerable||!d.configurable)throw Error('own accessor: '+name);
+            if(window[name]!==null)throw Error('default: '+name);
+            window[name]=1;
+            if(window[name]!==null)throw Error('non-object is null: '+name);
+          }
+          const order=[];
+          addEventListener('click',()=>order.push('first'));
+          onclick=function(event){if(this!==window||event.type!=='click')throw Error('handler receiver');order.push('handler')};
+          addEventListener('click',()=>order.push('last'));
+          dispatchEvent(new Event('click'));
+          if(order.join(',')!=='first,handler,last')throw Error('registration order: '+order);
+          onclick=null;order.length=0;dispatchEvent(new Event('click'));
+          if(order.join(',')!=='first,last')throw Error('removed handler ran: '+order);
+          const body=document.body,f=()=>0;
+          for(const name of ['onblur','onfocus','onresize','onscroll']){
+            body[name]=f;
+            if(window[name]!==f||body[name]!==f)throw Error('body reflects Window: '+name);
+            window[name]=null;
+            if(body[name]!==null)throw Error('Window removal reflected: '+name);
+          }
+          body.onclick=f;
+          if(window.onclick!==null||body.onclick!==f)throw Error('onclick is not Window-reflecting');
+          body.onclick=null;
+          body.setAttribute('onscroll','globalThis.scrolled=(globalThis.scrolled||0)+1');
+          dispatchEvent(new Event('scroll'));
+          if(globalThis.scrolled!==1)throw Error('body content handler did not run on Window');
+          if(typeof window.onscroll!=='function'||window.onscroll!==body.onscroll)throw Error('compiled handler identity');
+          body.dispatchEvent(new Event('scroll'));
+          if(globalThis.scrolled!==1)throw Error('Window handler ran for an event at body');
+          return true;
+        })()"#,
+        );
+    }
+
+    #[test]
     fn body_window_handler_aliases_follow_owner_document_and_ignore_inert_documents() {
         check_global_event_prototype_script(
             r#"(()=>{
@@ -75030,6 +75206,31 @@ opening.onsuccess = () => {
           if(frameset[member]!==null||window[member]!==callback)throw Error('frameset adoption cleared old Window handler: '+member);
           window[member]=null;
           }
+          return true;
+        })()"#,
+        );
+    }
+
+    #[test]
+    fn html_fragment_serialization_handles_void_context_escaping_and_noscript() {
+        check_global_event_prototype_script(
+            r#"(()=>{
+          const check=(actual,expected,label)=>{if(actual!==expected)throw Error(label+': '+actual)};
+          for(const name of ['br','basefont','bgsound','frame','keygen','param']){
+            const element=document.createElement(name);
+            element.append(document.createElement('a'),'text');
+            check(element.innerHTML,'',name+' innerHTML');
+            check(element.outerHTML,'<'+name+'>',name+' outerHTML');
+          }
+          const link=document.createElement('a');link.setAttribute('b','<>');
+          const span=document.createElement('span');span.append(link);
+          check(span.innerHTML,'<a b="&lt;&gt;"></a>','attribute escaping');
+          const noscript=document.createElement('noscript');noscript.textContent='<&>';
+          check(noscript.innerHTML,'<&>','noscript text in the active document');
+          check(noscript.outerHTML,'<noscript><&></noscript>','noscript outerHTML');
+          const inert=document.implementation.createHTMLDocument('');
+          const other=inert.createElement('noscript');other.textContent='<&>';
+          check(other.innerHTML,'&lt;&amp;&gt;','noscript text without a browsing context');
           return true;
         })()"#,
         );

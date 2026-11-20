@@ -272,3 +272,154 @@ async fn javascript_navigation_authority_rejects_changed_url_stale_and_foreign_t
     target.close().await.unwrap();
     source.close().await.unwrap();
 }
+
+/// `javascript:` URLs that run in a frame document are decided by
+/// `authorize_frame_javascript_navigation` (request
+/// `AuthorizeJavascriptUrlNavigation`). A root document stands in for the
+/// frame document here: the decision depends on the creators and their
+/// policies only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_javascript_url_authorization_checks_each_initiator_kind() {
+    let context = Browser::in_process_probe().new_context();
+    let strict = context.new_page();
+    strict
+        .load_html(
+            "https://script.test/strict",
+            r#"<meta http-equiv=Content-Security-Policy content="script-src 'nonce-abc'"><body>strict"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(strict.evaluate("globalThis.events=[];addEventListener('securitypolicyviolation',e=>events.push(e.effectiveDirective+' '+e.blockedURI));true").await.unwrap(), "true");
+    let open = context.new_page();
+    open.load_html("https://script.test/open", "<body>open")
+        .await
+        .unwrap();
+    let url = "javascript:parent.ran=true";
+    for (page, source_url, expected) in [
+        (&strict, "https://script.test/strict", false),
+        (&open, "https://script.test/open", true),
+    ] {
+        let id = page.page_id();
+        let document = context.capture_command_navigation_source(id).unwrap();
+        // Location and hyperlink navigations carry the sealed script source.
+        let script = context
+            .issue_script_navigation_authority(ScriptNavigationInputs {
+                source: id,
+                source_creator: document.clone(),
+                destination: id,
+                target_creator: document.clone(),
+                destination_url: url,
+                source_url,
+                referrer_policy: "",
+            })
+            .unwrap();
+        assert_eq!(
+            context
+                .authorize_frame_javascript_navigation(
+                    id,
+                    Some(&document),
+                    url,
+                    Some(&script),
+                    None,
+                    None
+                )
+                .unwrap(),
+            expected,
+            "script source"
+        );
+        // The sealed source names one URL and one target document.
+        assert!(
+            context
+                .authorize_frame_javascript_navigation(
+                    id,
+                    Some(&document),
+                    "javascript:other()",
+                    Some(&script),
+                    None,
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            !context
+                .authorize_frame_javascript_navigation(id, None, url, Some(&script), None, None)
+                .unwrap()
+        );
+        // Form submission: the sealed form source.
+        let form = context.issue_form_authority(id, document.clone()).unwrap();
+        assert_eq!(
+            context
+                .authorize_frame_javascript_navigation(
+                    id,
+                    Some(&document),
+                    url,
+                    None,
+                    Some(&form),
+                    None
+                )
+                .unwrap(),
+            expected,
+            "form source"
+        );
+        // Container `src`: the container's node document, with and without
+        // a committed document in the frame.
+        for target in [None, Some(&document)] {
+            assert_eq!(
+                context
+                    .authorize_frame_javascript_navigation(
+                        id,
+                        target,
+                        url,
+                        None,
+                        None,
+                        Some(&document)
+                    )
+                    .unwrap(),
+                expected,
+                "container source"
+            );
+        }
+        // No initiator: the target document's own policy.
+        assert_eq!(
+            context
+                .authorize_frame_javascript_navigation(id, Some(&document), url, None, None, None)
+                .unwrap(),
+            expected,
+            "target policy"
+        );
+        // Nothing to check against is a refusal, and only javascript: URLs
+        // are decided here.
+        assert!(
+            !context
+                .authorize_frame_javascript_navigation(id, None, url, None, None, None)
+                .unwrap()
+        );
+        assert!(
+            context
+                .authorize_frame_javascript_navigation(
+                    id,
+                    Some(&document),
+                    "https://script.test/",
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+        );
+    }
+    // Every refusal by policy is reported to the document that was checked.
+    wait_for(&context, &strict, "events.length>=1").await;
+    assert_eq!(
+        strict
+            .evaluate("events.every(event=>event==='script-src-elem inline')")
+            .await
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(
+        strict.evaluate("globalThis.ran===undefined").await.unwrap(),
+        "true"
+    );
+    strict.close().await.unwrap();
+    open.close().await.unwrap();
+}

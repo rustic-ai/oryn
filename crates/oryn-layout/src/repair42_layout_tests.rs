@@ -592,3 +592,21 @@ fn fragmentation_line_limits_use_native_positive_integer_cascade() {
         assert_eq!(output.computed_styles[&id]["widows"], "2", "id={id}");
     }
 }
+
+#[test]
+fn hidden_attribute_hint_applies_to_html_elements_only() {
+    // Pinned Core html/editing/the-hidden-attribute/hidden-2.svg: an SVG rect
+    // carrying a hidden attribute still renders.
+    let mut rect = node(2, Some(1), "rect", "");
+    rect.namespace = "http://www.w3.org/2000/svg".into();
+    rect.attributes.insert("hidden".into(), String::new());
+    let mut input = column_fixture("", vec![rect]);
+    input.nodes[0].tag = "svg".into();
+    input.nodes[0].namespace = "http://www.w3.org/2000/svg".into();
+    let styles = stylo_computed_values(&input).unwrap();
+    assert_ne!(styles[&2]["display"], "none");
+    let mut html = node(2, Some(1), "div", "");
+    html.attributes.insert("hidden".into(), String::new());
+    let styles = stylo_computed_values(&column_fixture("", vec![html])).unwrap();
+    assert_eq!(styles[&2]["display"], "none");
+}

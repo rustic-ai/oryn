@@ -3677,6 +3677,65 @@ fn project_rendered_tree(input: &LayoutInput) -> LayoutInput {
     projected
 }
 
+/// Top-layer elements, with their subtrees, that cannot generate boxes
+/// because an ancestor generates none for its children: display:none,
+/// table columns and column groups, and replaced elements (including
+/// 'content: url()' replacement and frame or media fallback content).
+fn top_layer_without_boxes(
+    rendered: &LayoutInput,
+    styles: &ComputedStyles,
+    top: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    let by_id = rendered
+        .nodes
+        .iter()
+        .map(|node| (node.id, node))
+        .collect::<BTreeMap<_, _>>();
+    let suppresses_children = |node: &LayoutNode| {
+        (node.namespace == "http://www.w3.org/1999/xhtml"
+            && (matches!(
+                node.tag.as_str(),
+                "iframe" | "frame" | "img" | "canvas" | "audio" | "video" | "embed"
+            ) || (node.tag == "object"
+                && (node.intrinsic_image_size.is_some() || node.document_replaced))))
+            || styles.get(&node.id).is_some_and(|style| {
+                matches!(
+                    style_value(style, "display", "block"),
+                    "none" | "table-column" | "table-column-group"
+                ) || {
+                    let content = style_value(style, "content", "normal").trim_start();
+                    content.starts_with("url(") || content.starts_with("image-set(")
+                }
+            })
+    };
+    let mut boxless = BTreeSet::new();
+    for id in top {
+        let mut seen = BTreeSet::new();
+        let mut current = by_id.get(id).and_then(|node| node.parent);
+        while let Some(ancestor) = current.and_then(|id| by_id.get(&id)) {
+            if !seen.insert(ancestor.id) {
+                break;
+            }
+            if suppresses_children(ancestor) {
+                boxless.insert(*id);
+                break;
+            }
+            current = ancestor.parent;
+        }
+    }
+    let mut pending = boxless.iter().copied().collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        if let Some(node) = by_id.get(&id) {
+            for child in &node.children {
+                if boxless.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+    }
+    boxless
+}
+
 /// Media fallback remains in the selector/DOM tree but does not generate
 /// boxes or text in the native rendered tree.
 fn suppress_replaced_media_fallback(input: &mut LayoutInput) {
@@ -4325,6 +4384,21 @@ fn compute_with_scrollbar_gutters(
             })
             .map(|entry| entry.node_id)
             .collect::<BTreeSet<_>>();
+        // The top layer changes where a box is rendered, not whether the
+        // element generates one: nothing is hoisted out of an ancestor that
+        // generates no boxes for its children.
+        let boxless = top_layer_without_boxes(&rendered, &computed_styles, &top);
+        if !boxless.is_empty() {
+            rendered.nodes.retain(|node| !boxless.contains(&node.id));
+            for node in &mut rendered.nodes {
+                node.children.retain(|child| !boxless.contains(child));
+                if let Some(content) = &mut node.content {
+                    content.retain(|item| {
+                        !matches!(item, LayoutContent::Element(child) if boxless.contains(child))
+                    });
+                }
+            }
+        }
         for node in &mut rendered.nodes {
             layout_checkpoint(&cancelled)?;
             if top.contains(&node.id) {

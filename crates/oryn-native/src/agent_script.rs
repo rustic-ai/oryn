@@ -13,9 +13,18 @@ struct CachedScriptLoad<'a> {
     )>,
     revalidate: bool,
     service: bool,
+    graph: Option<EntryGraphCreator<'a>>,
 }
 type ViolationReporter<'a> =
     &'a dyn Fn(&CspPolicySet, Vec<crate::csp::CspViolation>) -> Result<(), WorkerError>;
+/// The creator of a module worker, for the static imports of its entry graph.
+/// HTML fetches those with the creator as fetch client and the worker's own
+/// destination, so the creator's `worker-src` and upgrade-insecure-requests
+/// govern them. They are applied in addition to the worker's own policy.
+pub(crate) struct EntryGraphCreator<'a> {
+    pub policy: &'a AgentPolicy,
+    pub report: ViolationReporter<'a>,
+}
 
 use crate::{
     cookies::{CookieCredentials, CookieRequestContext, CookieRequestKind},
@@ -196,6 +205,32 @@ pub(crate) fn decode_imported_source(
         })
     }
 }
+/// The policy a network-fetched script starts from before its own
+/// Referrer-Policy header is applied. HTML takes a dedicated or shared
+/// worker's policy from its own response, so one without the header uses the
+/// default policy, not its creator's. Only a creator policy that discloses at
+/// least as much as the default on every request is replaced here; a stricter
+/// or incomparable one is still inherited, so this never adds disclosure.
+/// Imports keep the importing script's policy, as HTML requires.
+fn network_worker_referrer_policy<'a>(
+    kind: ScriptLoadKind,
+    worker_destination: &str,
+    creator: &'a str,
+) -> &'a str {
+    if kind.entry()
+        && matches!(worker_destination, "worker" | "sharedworker")
+        && matches!(
+            ReferrerPolicy::parse_list(creator),
+            ReferrerPolicy::UnsafeUrl
+                | ReferrerPolicy::NoReferrerWhenDowngrade
+                | ReferrerPolicy::OriginWhenCrossOrigin
+        )
+    {
+        ""
+    } else {
+        creator
+    }
+}
 fn loaded(
     response: NetworkResponse,
     url: &Url,
@@ -273,6 +308,32 @@ pub(crate) fn load_controlled(
         controller,
         revalidate: false,
         service: false,
+        graph: None,
+    })
+}
+/// `load_controlled` for a static import of a module worker's entry graph.
+pub(crate) fn load_entry_graph_import(
+    network: &SharedNetworkBroker,
+    authority: ScriptAuthority<'_>,
+    graph: EntryGraphCreator<'_>,
+    requested: &str,
+    kind: ScriptLoadKind,
+    cancel: &AtomicBool,
+    controller: Option<(
+        &crate::service_registry::ServiceRegistry,
+        &crate::agent_registry::AgentOwner,
+    )>,
+) -> Result<LoadedAgentScript, WorkerError> {
+    load_with_cache(CachedScriptLoad {
+        network,
+        authority,
+        requested,
+        kind,
+        cancel,
+        controller,
+        revalidate: false,
+        service: false,
+        graph: Some(graph),
     })
 }
 /// Service update cache policy is supplied by the native registration job.
@@ -294,6 +355,7 @@ pub(crate) fn load_service(
         controller: None,
         revalidate,
         service: true,
+        graph: None,
     })
 }
 fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, WorkerError> {
@@ -306,6 +368,7 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
         controller,
         revalidate,
         service,
+        graph,
     } = params;
 
     let base = Url::parse(authority.script_url)
@@ -315,6 +378,9 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
         .map_err(|failure| error(ScriptFailureKind::Fetch, "SyntaxError", failure.to_string()))?;
     let hash_request_url = url.to_string();
     let policy = CspPolicySet::from_agent_policy(authority.policy);
+    let graph_policy = graph
+        .as_ref()
+        .map(|graph| CspPolicySet::from_agent_policy(graph.policy));
     let embedder =
         crate::agent_isolation::DocumentIsolationPolicy::from_headers(&authority.policy.headers);
     let mut referrer_policy = ReferrerPolicy::parse_list(authority.referrer_policy);
@@ -347,6 +413,13 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
         authority.origin.opaque,
     );
     for redirect in 0..=10 {
+        // The creator's upgrade-insecure-requests, ahead of the mixed-content gate.
+        if let Some(upgraded) = graph_policy
+            .as_ref()
+            .and_then(|creator| creator.upgraded_url(&url))
+        {
+            url = upgraded;
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(error(
                 ScriptFailureKind::Cancelled,
@@ -357,15 +430,18 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
         if let Some(upgraded) = policy.upgraded_url(&url) {
             url = upgraded;
         }
-        crate::context_service::enforce_mixed_content(&authority.origin.serialized, &url).map_err(
-            |failure| {
-                error(
-                    ScriptFailureKind::Fetch,
-                    "SecurityError",
-                    failure.to_string(),
-                )
-            },
-        )?;
+        crate::context_service::enforce_mixed_content_inherited(
+            &authority.origin.serialized,
+            &[authority.top_level_url.unwrap_or("")],
+            &url,
+        )
+        .map_err(|failure| {
+            error(
+                ScriptFailureKind::Fetch,
+                "SecurityError",
+                failure.to_string(),
+            )
+        })?;
         let decision = policy.authorize_redirect_from(
             &CspRequest {
                 destination: if kind.entry() && authority.worker_destination != "audioworklet" {
@@ -391,6 +467,28 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
                 "SecurityError",
                 "worker script blocked by creator policy",
             ));
+        }
+        if let (Some(creator), Some(graph)) = (&graph_policy, &graph) {
+            let decision = creator.authorize_redirect_from(
+                &CspRequest {
+                    destination: CspDestination::Worker,
+                    url: url.to_string(),
+                    nonce: None,
+                    inline_source: None,
+                    parser_inserted: false,
+                    initiated_by_trusted_script: true,
+                },
+                redirect != 0,
+                &hash_request_url,
+            );
+            (graph.report)(creator, decision.violations)?;
+            if !decision.allowed {
+                return Err(error(
+                    ScriptFailureKind::Fetch,
+                    "SecurityError",
+                    "worker module import blocked by creator policy",
+                ));
+            }
         }
         if url.scheme() == "data" {
             let (content_type, body) =
@@ -768,7 +866,17 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
                 "dedicated worker script lacks the embedder policy required by its owner",
             ));
         }
-        let result = loaded(response, &url, kind, None, authority.referrer_policy);
+        let result = loaded(
+            response,
+            &url,
+            kind,
+            None,
+            network_worker_referrer_policy(
+                kind,
+                authority.worker_destination,
+                authority.referrer_policy,
+            ),
+        );
         if cancel.load(Ordering::Acquire) {
             return Err(error(
                 ScriptFailureKind::Cancelled,
@@ -1005,6 +1113,90 @@ mod tests {
             requests.lock().unwrap().is_empty(),
             "data worker loading must not issue a network request"
         );
+    }
+    #[test]
+    fn entry_graph_import_also_obeys_creator_worker_src_and_upgrade() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let network = SharedNetworkBroker::new(Fixture {
+            requests: requests.clone(),
+            allow_origin: Some("https://a.test".into()),
+        });
+        let origin = AgentOrigin {
+            serialized: "https://a.test".into(),
+            authority: "origin:a".into(),
+            opaque: false,
+        };
+        // The worker's own response policy has no CSP.
+        let policy = AgentPolicy::default();
+        let creator = |csp: &str| {
+            CspPolicySet::from_headers(
+                "https://a.test/page",
+                &[("Content-Security-Policy".into(), csp.into())],
+            )
+            .worker_snapshot()
+        };
+        let reported = Mutex::new(Vec::new());
+        let report = |_: &CspPolicySet,
+                      violations: Vec<crate::csp::CspViolation>|
+         -> Result<(), WorkerError> {
+            reported.lock().unwrap().extend(
+                violations
+                    .into_iter()
+                    .map(|violation| violation.effective_directive),
+            );
+            Ok(())
+        };
+        let import = |creator: &AgentPolicy, url: &str| {
+            load_entry_graph_import(
+                &network,
+                authority(&origin, &policy),
+                EntryGraphCreator {
+                    policy: creator,
+                    report: &report,
+                },
+                url,
+                ScriptLoadKind::ModuleImport,
+                &AtomicBool::new(false),
+                None,
+            )
+        };
+        // worker-src, and script-src as its fallback, block a cross-origin
+        // static import before transport and report worker-src to the creator.
+        for csp in ["worker-src 'self'", "script-src 'self'"] {
+            let failure = import(&creator(csp), "https://b.test/dep.js")
+                .err()
+                .expect("creator policy must block the import");
+            assert_eq!(failure.name, "SecurityError");
+            assert_eq!(failure.script_failure, Some(ScriptFailureKind::Fetch));
+        }
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(*reported.lock().unwrap(), vec!["worker-src", "worker-src"]);
+        // A same-origin import passes the same policy.
+        assert!(import(&creator("worker-src 'self'"), "./dep.js").is_ok());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(reported.lock().unwrap().len(), 2);
+        // The creator's upgrade-insecure-requests applies before the
+        // mixed-content gate; without it the same import is blocked.
+        requests.lock().unwrap().clear();
+        assert!(
+            load(
+                &network,
+                authority(&origin, &policy),
+                "http://a.test/dep.js",
+                ScriptLoadKind::ModuleImport,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(
+            import(
+                &creator("upgrade-insecure-requests"),
+                "http://a.test/dep.js"
+            )
+            .is_ok()
+        );
+        assert_eq!(requests.lock().unwrap()[0].url, "https://a.test/dep.js");
     }
     #[test]
     fn worker_import_rejects_mixed_content_before_transport() {
@@ -1294,6 +1486,93 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "referer")
         );
+    }
+    #[test]
+    fn network_worker_without_header_drops_a_laxer_creator_referrer_policy() {
+        let entries = [ScriptLoadKind::EntryClassic, ScriptLoadKind::EntryModule];
+        for destination in ["worker", "sharedworker"] {
+            for kind in entries {
+                for creator in [
+                    "unsafe-url",
+                    "no-referrer-when-downgrade",
+                    "origin-when-cross-origin",
+                ] {
+                    assert_eq!(
+                        network_worker_referrer_policy(kind, destination, creator),
+                        ""
+                    );
+                }
+                // Stricter or incomparable creator policies stay inherited.
+                for creator in [
+                    "no-referrer",
+                    "same-origin",
+                    "strict-origin",
+                    "origin",
+                    "strict-origin-when-cross-origin",
+                    "",
+                ] {
+                    assert_eq!(
+                        network_worker_referrer_policy(kind, destination, creator),
+                        creator
+                    );
+                }
+            }
+        }
+        // Imports, worklets and service workers are unchanged.
+        for (kind, destination) in [
+            (ScriptLoadKind::ClassicImport, "worker"),
+            (ScriptLoadKind::ModuleImport, "worker"),
+            (ScriptLoadKind::EntryModule, "audioworklet"),
+            (ScriptLoadKind::EntryClassic, "serviceworker"),
+        ] {
+            assert_eq!(
+                network_worker_referrer_policy(kind, destination, "unsafe-url"),
+                "unsafe-url"
+            );
+        }
+        // Through the loader: the fixture response has no Referrer-Policy.
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let network = SharedNetworkBroker::new(Fixture {
+            requests: requests.clone(),
+            allow_origin: None,
+        });
+        let origin = AgentOrigin {
+            serialized: "https://a.test".into(),
+            authority: "origin:a".into(),
+            opaque: false,
+        };
+        let policy = AgentPolicy {
+            url: "https://a.test/page".into(),
+            ..Default::default()
+        };
+        let mut options = authority(&origin, &policy);
+        options.referrer_policy = "unsafe-url";
+        let entry = load(
+            &network,
+            options,
+            "./worker.js",
+            ScriptLoadKind::EntryClassic,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(entry.referrer_policy, "strict-origin-when-cross-origin");
+        // The request for the worker script itself used the creator's policy.
+        assert!(
+            requests.lock().unwrap()[0]
+                .headers
+                .contains(&("referer".into(), "https://a.test/main.js".into()))
+        );
+        let mut options = authority(&origin, &policy);
+        options.referrer_policy = "unsafe-url";
+        let import = load(
+            &network,
+            options,
+            "./import.js",
+            ScriptLoadKind::ClassicImport,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(import.referrer_policy, "unsafe-url");
     }
     #[test]
     fn creator_policy_and_cross_origin_entry_reject_before_network() {

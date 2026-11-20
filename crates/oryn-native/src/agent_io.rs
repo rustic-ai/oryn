@@ -440,8 +440,9 @@ impl AgentIo {
             if let Some(upgraded) = policy.upgraded_url(&target) {
                 target = upgraded;
             }
-            crate::context_service::upgrade_mixed_image(
+            crate::context_service::upgrade_mixed_image_inherited(
                 &self.bootstrap.origin.serialized,
+                &[self.bootstrap.top_level_url.as_deref().unwrap_or("")],
                 &mut target,
                 request.upgrade_mixed_image,
             );
@@ -481,8 +482,15 @@ impl AgentIo {
             if !decision.allowed {
                 return Err("SecurityError: agent fetch blocked by CSP".into());
             }
-            crate::context_service::enforce_mixed_content(&self.bootstrap.script_url, &target)
-                .map_err(|error| error.to_string())?;
+            crate::context_service::enforce_mixed_content_inherited(
+                &self.bootstrap.script_url,
+                &[
+                    self.bootstrap.origin.serialized.as_str(),
+                    self.bootstrap.top_level_url.as_deref().unwrap_or(""),
+                ],
+                &target,
+            )
+            .map_err(|error| error.to_string())?;
             let local_data = target.scheme() == "data";
             if local_data && redirects != 0 {
                 return Err("HTTP redirect to data URL denied".into());
@@ -909,6 +917,20 @@ impl AgentIo {
                         return Err("agent redirect limit".into());
                     }
                     let next = target.join(location).map_err(|error| error.to_string())?;
+                    if oryn_net::fetch::cors_redirect_credentials_denied(
+                        request
+                            .fetch
+                            .as_ref()
+                            .map_or(cors_enabled, |fetch| fetch.mode == "cors"),
+                        cors_enabled && cross,
+                        !self.bootstrap.origin.opaque
+                            && next.origin().ascii_serialization()
+                                == self.bootstrap.origin.serialized,
+                        &next,
+                    ) {
+                        let _ = self.network.cancel_operation(operation.request_id);
+                        return Err("CORS redirect Location contains credentials".into());
+                    }
                     oryn_net::fetch::rewrite_redirect_request(
                         status,
                         &target,
@@ -1397,8 +1419,15 @@ impl AgentIo {
         if !decision.allowed {
             return Err("agent WebSocket blocked by CSP".into());
         }
-        crate::context_service::enforce_mixed_content(&self.bootstrap.script_url, &url)
-            .map_err(|error| error.to_string())?;
+        crate::context_service::enforce_mixed_content_inherited(
+            &self.bootstrap.script_url,
+            &[
+                self.bootstrap.origin.serialized.as_str(),
+                self.bootstrap.top_level_url.as_deref().unwrap_or(""),
+            ],
+            &url,
+        )
+        .map_err(|error| error.to_string())?;
         let mut seen = std::collections::BTreeSet::new();
         for protocol in protocols {
             if protocol.is_empty()

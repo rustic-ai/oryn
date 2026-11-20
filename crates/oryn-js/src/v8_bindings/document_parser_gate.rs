@@ -622,7 +622,7 @@ fn write_input(
                             let dom = state.dom.borrow();
                             html::script_block_type(
                                 dom.attribute_in_null_namespace(node, "type")?,
-                                dom.attribute_in_null_namespace(node, "language")?,
+                                dom.script_language_attribute(node)?,
                             )
                         };
                         // A data block has no preparation or execution step. Its
@@ -669,7 +669,7 @@ fn write_input(
                         && dom.script_external_source(node)?.is_none()
                         && html::is_javascript_mime_type(&html::script_block_type(
                             dom.attribute_in_null_namespace(node, "type")?,
-                            dom.attribute_in_null_namespace(node, "language")?,
+                            dom.script_language_attribute(node)?,
                         ))
                 };
                 if inline {
@@ -779,6 +779,12 @@ impl V8BindingState {
             }),
             None => policy,
         });
+    }
+
+    /// The host's narrowing of eval / WebAssembly for a `<meta>` policy. It
+    /// can only remove a grant; it is never consulted to allow compilation.
+    pub fn set_meta_csp_code_gate(&self, gate: MetaCspCodeGate) {
+        *self.meta_csp_code_gate.borrow_mut() = Some(gate);
     }
 
     pub fn set_local_script_policy(

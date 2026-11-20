@@ -197,6 +197,21 @@ pub fn rewrite_redirect_request(
     }
 }
 
+/// Fetch "HTTP-redirect fetch": a request whose mode is "cors" must not follow a
+/// Location that includes credentials when that URL is cross-origin to the
+/// request's origin, or when an earlier hop already made the response tainting
+/// "cors". `same_origin_with_request` must be false for an opaque request origin.
+pub fn cors_redirect_credentials_denied(
+    cors_mode: bool,
+    cors_tainted: bool,
+    same_origin_with_request: bool,
+    next: &Url,
+) -> bool {
+    cors_mode
+        && (!next.username().is_empty() || next.password().is_some())
+        && (cors_tainted || !same_origin_with_request)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, sync::Mutex};
@@ -592,5 +607,25 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
         assert_eq!(body.concat(), b"streamed");
+    }
+
+    #[test]
+    fn cors_redirect_to_credentialed_location_is_denied() {
+        let plain = Url::parse("http://remote.test/x").unwrap();
+        let both = Url::parse("http://user:password@remote.test/x").unwrap();
+        let user = Url::parse("http://user:@remote.test/x").unwrap();
+        let password = Url::parse("http://:password@remote.test/x").unwrap();
+        // No credentials: never denied by this rule.
+        assert!(!cors_redirect_credentials_denied(true, true, false, &plain));
+        for next in [&both, &user, &password] {
+            // Same origin to remote: the Location is cross-origin to the request origin.
+            assert!(cors_redirect_credentials_denied(true, false, false, next));
+            // Remote back to the request origin: the chain is already CORS-tainted.
+            assert!(cors_redirect_credentials_denied(true, true, true, next));
+            // Same-origin chain to a same-origin Location stays allowed.
+            assert!(!cors_redirect_credentials_denied(true, false, true, next));
+            // no-cors, same-origin and navigate requests are not subject to the rule.
+            assert!(!cors_redirect_credentials_denied(false, true, false, next));
+        }
     }
 }

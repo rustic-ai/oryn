@@ -395,6 +395,7 @@ pub(super) fn create_state(
         script_report_retirement: RefCell::new(None),
         native_support_custody: RefCell::new(None),
         meta_csp_policy: RefCell::new(None),
+        meta_csp_code_gate: RefCell::new(None),
         local_script_policy_capture: RefCell::new(None),
         local_inline_script_policy: RefCell::new(None),
         script_policy_capture: RefCell::new(None),

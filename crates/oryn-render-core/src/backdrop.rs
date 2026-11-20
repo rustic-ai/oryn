@@ -10,7 +10,17 @@ pub(crate) fn commands(
 ) -> Result<BTreeMap<u64, Vec<PaintCommand>>, RenderError> {
     let mut output = BTreeMap::new();
     for node in snapshot.nodes.iter().filter(|node| {
-        node.top_layer.is_some() && node.geometry.availability == GeometryAvailability::Available
+        // visibility:hidden keeps the originating element's box, so its
+        // ::backdrop still exists and paints when the pseudo-element itself
+        // is visible. Layout only attaches a backdrop snapshot to a hidden
+        // owner in that case; display:none owners have no box model.
+        node.top_layer.is_some()
+            && (node.geometry.availability == GeometryAvailability::Available
+                || (node.geometry.availability == GeometryAvailability::Hidden
+                    && node.geometry.box_model.is_some()
+                    && node.backdrop.as_ref().is_some_and(|backdrop| {
+                        backdrop.geometry.availability == GeometryAvailability::Available
+                    })))
     }) {
         let Some(style) = node
             .backdrop
@@ -171,5 +181,48 @@ mod tests {
         )));
         snapshot.nodes[0].backdrop = Some(Box::new(backdrop));
         assert!(commands(&snapshot, RenderOptions::default(), &mut diagnostics).is_err());
+    }
+    #[test]
+    fn visible_backdrop_of_visibility_hidden_owner_is_painted() {
+        let mut snapshot = crate::tests::empty_snapshot();
+        let rect = CssRect {
+            x: 0.,
+            y: 0.,
+            width: 2.,
+            height: 2.,
+        };
+        let mut owner = crate::tests::paint_node(2, None, "dialog", rect);
+        owner.top_layer = Some(0);
+        owner.geometry.availability = GeometryAvailability::Hidden;
+        let mut backdrop = crate::tests::paint_node(
+            99,
+            Some(2),
+            "oryn-native-backdrop",
+            CssRect {
+                x: 7.,
+                y: 11.,
+                width: 20.,
+                height: 25.,
+            },
+        );
+        backdrop
+            .style
+            .insert("background-color".into(), "rgb(0, 128, 0)".into());
+        owner.backdrop = Some(Box::new(backdrop.clone()));
+        snapshot.nodes.push(owner);
+        let mut diagnostics = Vec::new();
+        let result = commands(&snapshot, RenderOptions::default(), &mut diagnostics).unwrap();
+        assert!(!result[&2].is_empty());
+        // A hidden owner without a laid-out backdrop box (legacy style-only
+        // snapshot) keeps following the owner's availability.
+        snapshot.nodes[0].backdrop = None;
+        snapshot.nodes[0].backdrop_style = Some((*backdrop.style).clone());
+        let result = commands(&snapshot, RenderOptions::default(), &mut diagnostics).unwrap();
+        assert!(!result.contains_key(&2));
+        // display:none owners have no box model and never paint a backdrop.
+        snapshot.nodes[0].backdrop = Some(Box::new(backdrop));
+        snapshot.nodes[0].geometry.box_model = None;
+        let result = commands(&snapshot, RenderOptions::default(), &mut diagnostics).unwrap();
+        assert!(!result.contains_key(&2));
     }
 }

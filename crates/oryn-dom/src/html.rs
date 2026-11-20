@@ -83,6 +83,8 @@ pub fn classic_script_event_allowed(
 /// Resolve HTML's script block type before matching supported languages.
 /// Explicit empty type selects JavaScript; whitespace-only type is a data
 /// block. A language attribute is considered only when type is absent.
+/// Pass `DomRuntime::script_language_attribute` as `language`: the attribute
+/// belongs to HTML script elements only.
 pub fn script_block_type(type_attribute: Option<&str>, language: Option<&str>) -> String {
     match type_attribute {
         Some("") => "text/javascript".into(),
@@ -2024,10 +2026,7 @@ impl OrynTreeSink {
         }
         let script_type = script_block_type(
             node_record.attributes.get_null("type").map(String::as_str),
-            node_record
-                .attributes
-                .get_null("language")
-                .map(String::as_str),
+            dom.script_language_attribute(*node).ok().flatten(),
         );
         let scheduling = if script_type == "module" {
             ScriptScheduling::Module

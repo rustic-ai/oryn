@@ -1173,6 +1173,23 @@ pub enum ContextServiceRequest {
         source: String,
         nonce: Option<String>,
     },
+    /// A `javascript:` URL is about to run in a frame document (container
+    /// `src`, Location, hyperlink or form submission). The parent runs the
+    /// CSP pre-navigation check of the initiator and then of `target`, the
+    /// frame's active document. Decision and violation reports only.
+    AuthorizeJavascriptUrlNavigation {
+        page_id: PageId,
+        #[serde(default)]
+        target: Option<oryn_js::worker_wire::Creator>,
+        url: String,
+        #[serde(default)]
+        script_authority: Option<oryn_js::navigation::ScriptNavigationAuthority>,
+        #[serde(default)]
+        form_authority: Option<oryn_js::navigation::FormNavigationAuthority>,
+        /// Node document of the frame's container, for a `src` navigation.
+        #[serde(default)]
+        initiator: Option<oryn_js::worker_wire::Creator>,
+    },
     /// A script element is about to take a module script from its document's
     /// module map, or from another element's request, without a request of
     /// its own (for example after a modulepreload). The parent runs the
@@ -1557,6 +1574,7 @@ impl ContextServiceRequest {
             Self::AuthorizeTrustedTypes { .. } => "AuthorizeTrustedTypes",
             Self::AuthorizeInlineStyle { .. } => "AuthorizeInlineStyle",
             Self::AuthorizeInlineScript { .. } => "AuthorizeInlineScript",
+            Self::AuthorizeJavascriptUrlNavigation { .. } => "AuthorizeJavascriptUrlNavigation",
             Self::AuthorizeModuleScriptConsumer { .. } => "AuthorizeModuleScriptConsumer",
             Self::WebSocketOpen { .. } => "WebSocketOpen",
             Self::WebSocketSend { .. } => "WebSocketSend",
@@ -8888,6 +8906,42 @@ impl ParentContextService {
                 script_policy: script_policy.as_deref(),
                 speculation_rules,
             }),
+            ContextServiceRequest::AuthorizeJavascriptUrlNavigation {
+                page_id,
+                target,
+                url,
+                script_authority,
+                form_authority,
+                initiator,
+            } => {
+                self.validate_socket_owner(page_id)?;
+                if url.len() > MAX_PAGE_SCRIPT_BYTES {
+                    return Err(RuntimeError::ContextService(
+                        "javascript: URL authorization exceeds source capacity".into(),
+                    ));
+                }
+                Ok(
+                    if self
+                        .context_owner()?
+                        .authorize_frame_javascript_navigation(
+                            page_id,
+                            target.as_ref(),
+                            &url,
+                            script_authority.as_ref(),
+                            form_authority.as_ref(),
+                            initiator.as_ref(),
+                        )?
+                    {
+                        ContextServiceResponse::ScriptAuthorized
+                    } else {
+                        ContextServiceResponse::ScriptLoadFailed {
+                            failure: crate::script_load_failure::ScriptLoadFailure::Fetch(
+                                "javascript: URL blocked by Content-Security-Policy".into(),
+                            ),
+                        }
+                    },
+                )
+            }
             ContextServiceRequest::AuthorizeModuleScriptConsumer {
                 page_id,
                 creator,
@@ -9321,8 +9375,9 @@ impl ParentContextService {
                 });
                 target = upgraded;
             }
-            upgrade_mixed_image(
+            upgrade_mixed_image_inherited(
                 &source_origin,
+                &[page_url.as_str()],
                 &mut target,
                 request.upgrade_mixed_image
                     || destination == crate::csp::CspDestination::Media
@@ -9395,7 +9450,11 @@ impl ParentContextService {
                 for (index, url) in cached.hops.iter().enumerate().skip(1) {
                     let url = Url::parse(url)
                         .map_err(|error| RuntimeError::Network(error.to_string()))?;
-                    enforce_mixed_content(source.as_str(), &url)?;
+                    enforce_mixed_content_inherited(
+                        source.as_str(),
+                        &[source_origin.as_str(), page_url.as_str()],
+                        &url,
+                    )?;
                     let csp_request = crate::csp::CspRequest {
                         destination,
                         url: url.to_string(),
@@ -9546,7 +9605,11 @@ impl ParentContextService {
                     None,
                 );
             }
-            enforce_mixed_content(source.as_str(), &target)?;
+            enforce_mixed_content_inherited(
+                source.as_str(),
+                &[source_origin.as_str(), page_url.as_str()],
+                &target,
+            )?;
             let cross_origin = source_opaque
                 || opaque_redirect_origin
                 || target.origin().ascii_serialization() != source_origin;
@@ -10064,6 +10127,19 @@ impl ParentContextService {
                 let next = target
                     .join(location)
                     .map_err(|error| RuntimeError::Network(error.to_string()))?;
+                if oryn_net::fetch::cors_redirect_credentials_denied(
+                    request
+                        .fetch
+                        .as_ref()
+                        .map_or(cors_enabled, |fetch| fetch.mode == "cors"),
+                    cors_enabled && cross_origin,
+                    !source_opaque && next.origin().ascii_serialization() == source_origin,
+                    &next,
+                ) {
+                    return Err(RuntimeError::Network(
+                        "CORS redirect Location contains credentials".into(),
+                    ));
+                }
                 oryn_net::fetch::rewrite_redirect_request(
                     response_status,
                     &target,
@@ -11383,7 +11459,7 @@ impl ParentContextService {
             if let Some(trace) = trace.as_mut() {
                 trace.push(url.to_string());
             }
-            enforce_mixed_content(&source_origin, &url)
+            enforce_mixed_content_inherited(&source_origin, &[page_url.as_str()], &url)
                 .map_err(|error| ScriptLoadFailure::Fetch(error.to_string()))?;
             if !cors
                 && !matches!(url.scheme(), "data" | "blob")
@@ -12151,15 +12227,16 @@ impl ParentContextService {
                 trace.push(url.to_string());
             }
             fetch_metadata.observe(request_origin.as_deref(), &url);
-            enforce_mixed_content(&native_origin.serialized, &url).map_err(|error| {
-                if matches!(destination, "stylesheet" | "font") {
-                    RuntimeError::StylesheetFailure(
-                        crate::script_load_failure::ScriptLoadFailure::Fetch(error.to_string()),
-                    )
-                } else {
-                    error
-                }
-            })?;
+            enforce_mixed_content_inherited(&native_origin.serialized, &[page_url.as_str()], &url)
+                .map_err(|error| {
+                    if matches!(destination, "stylesheet" | "font") {
+                        RuntimeError::StylesheetFailure(
+                            crate::script_load_failure::ScriptLoadFailure::Fetch(error.to_string()),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
             if post
                 .as_ref()
                 .is_some_and(|resource| !resource.valid_for(&url))
@@ -13279,7 +13356,14 @@ impl ParentContextService {
                 "WebSocket blocked by Content-Security-Policy connect-src".into(),
             ));
         }
-        enforce_mixed_content(&native_policy.url, &url)?;
+        enforce_mixed_content_inherited(
+            &native_policy.url,
+            &[
+                native_origin.serialized.as_str(),
+                self.context_owner()?.page_url(page_id)?.as_str(),
+            ],
+            &url,
+        )?;
         let owner = self.context_owner()?;
         let handshake = SocketHandshakeLease::begin(
             self.socket_lifecycle.clone(),
@@ -14034,10 +14118,21 @@ fn read_bounded_line(
 /// input-image and imageset requests retain the blockable category. IP literals
 /// never gain an HTTPS rewrite; trustworthy loopback URLs need no rewrite.
 pub(crate) fn upgrade_mixed_image(source: &str, target: &mut Url, eligible: bool) {
+    upgrade_mixed_image_inherited(source, &[], target, eligible);
+}
+
+/// `upgrade_mixed_image` for a requester that may inherit the mixed-content
+/// prohibition (see `mixed_content::enforce_inherited`).
+pub(crate) fn upgrade_mixed_image_inherited(
+    source: &str,
+    inherited: &[&str],
+    target: &mut Url,
+    eligible: bool,
+) {
     if eligible
         && target.scheme() == "http"
         && matches!(target.host(), Some(url::Host::Domain(_)))
-        && enforce_mixed_content(source, target).is_err()
+        && enforce_mixed_content_inherited(source, inherited, target).is_err()
     {
         let _ = target.set_scheme("https");
     }
@@ -14046,6 +14141,17 @@ pub(crate) fn upgrade_mixed_image(source: &str, target: &mut Url, eligible: bool
 /// Active subresource mixed-content gate, after CSP URL upgrades at each hop.
 pub(crate) fn enforce_mixed_content(source_origin: &str, target: &Url) -> Result<(), RuntimeError> {
     crate::mixed_content::enforce(source_origin, target).map_err(RuntimeError::ContextService)
+}
+
+/// The gate for a data:, blob:, about: or opaque requester: `inherited` is its
+/// native origin and its top-level document URL.
+pub(crate) fn enforce_mixed_content_inherited(
+    source: &str,
+    inherited: &[&str],
+    target: &Url,
+) -> Result<(), RuntimeError> {
+    crate::mixed_content::enforce_inherited(source, inherited, target)
+        .map_err(RuntimeError::ContextService)
 }
 
 fn cors_origin_allowed(source_origin: &str, credentials: bool, response: &NetworkResponse) -> bool {
@@ -20614,6 +20720,23 @@ mod tests {
             )
             .is_ok()
         );
+        // A data: frame (opaque origin) under an https top-level document.
+        let insecure = Url::parse("http://api.example/data").unwrap();
+        assert!(enforce_mixed_content("null", &insecure).is_ok());
+        assert!(
+            enforce_mixed_content_inherited("null", &["https://app.example/"], &insecure).is_err()
+        );
+        assert!(
+            enforce_mixed_content_inherited("null", &["http://app.example/"], &insecure).is_ok()
+        );
+        let mut image = insecure.clone();
+        upgrade_mixed_image("null", &mut image, true);
+        assert_eq!(image.scheme(), "http");
+        upgrade_mixed_image_inherited("null", &["https://app.example/"], &mut image, true);
+        assert_eq!(image.as_str(), "https://api.example/data");
+        let mut literal = Url::parse("http://192.0.2.1/x").unwrap();
+        upgrade_mixed_image_inherited("null", &["https://app.example/"], &mut literal, true);
+        assert_eq!(literal.scheme(), "http");
     }
 }
 

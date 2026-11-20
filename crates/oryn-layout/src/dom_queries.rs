@@ -191,7 +191,20 @@ impl Element for DomElement<'_> {
         self.node().children.iter().find_map(|id| self.element(*id))
     }
     fn is_html_element_in_html_document(&self) -> bool {
+        // An HTML-namespace element of an XML document (`new Document()`,
+        // XHTML, XML) matches names and the legacy attribute values
+        // case-sensitively. A node without a document or without document
+        // metadata keeps the HTML behaviour.
         self.ns() == HTML
+            && self
+                .dom
+                .arena()
+                .node_document(self.id)
+                .ok()
+                .flatten()
+                .and_then(|document| self.dom.arena().get(document).ok())
+                .and_then(|document| document.document_metadata.as_ref())
+                .is_none_or(|metadata| metadata.is_html)
     }
     fn has_local_name(
         &self,
@@ -587,6 +600,45 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn legacy_attribute_values_and_names_fold_case_only_in_html_documents() {
+        let all = |dom: &DomRuntime, selector: &str| {
+            query(
+                dom,
+                dom.document(),
+                selector,
+                SelectorOperation::All,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let source = "<a id=a type=hey title=Hey></a>";
+        let html = oryn_dom::html::parse(source).into_runtime().unwrap();
+        let a = html.find_by_id("a").unwrap();
+        assert_eq!(all(&html, "[type=HEY]"), vec![a]);
+        assert_eq!(all(&html, "[TYPE=hey]"), vec![a]);
+        assert_eq!(all(&html, "A"), vec![a]);
+        // `title` is not in HTML's list of case-insensitive attributes.
+        assert!(all(&html, "[title=hey]").is_empty());
+
+        // The same tree owned by an XML document.
+        let mut xml = oryn_dom::html::parse(source).into_runtime().unwrap();
+        let document = xml.document();
+        xml.arena_mut()
+            .get_mut(document)
+            .unwrap()
+            .document_metadata
+            .get_or_insert_with(|| Box::new(oryn_dom::DocumentMetadata::html()))
+            .is_html = false;
+        let a = xml.find_by_id("a").unwrap();
+        assert!(all(&xml, "[type=HEY]").is_empty());
+        assert_eq!(all(&xml, "[type=hey]"), vec![a]);
+        assert_eq!(all(&xml, "[type=HEY i]"), vec![a]);
+        assert!(all(&xml, "[TYPE=hey]").is_empty());
+        assert!(all(&xml, "A").is_empty());
+        assert_eq!(all(&xml, "a"), vec![a]);
+    }
 
     #[test]
     fn modal_matches_fullscreen_and_dialog_but_not_other_top_layer_entries() {

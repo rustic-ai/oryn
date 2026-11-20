@@ -105,21 +105,24 @@ pub(super) fn place_outside(
             axes.x_reverse
         };
         let gap = 0.; // The marker suffix already supplies the typographic gap.
+        // An outside marker sits outside the list item's principal box: its
+        // inline position is taken from the item's border edge, so the item's
+        // own inline-start padding and border separate marker and content.
         let (mut x, mut y) = if vertical {
             (
                 parent.content_box.x,
                 if rtl {
-                    parent.content_box.bottom() + gap
+                    parent.border_box.bottom() + gap
                 } else {
-                    parent.content_box.y - model.border_box.height - gap
+                    parent.border_box.y - model.border_box.height - gap
                 },
             )
         } else {
             (
                 if rtl {
-                    parent.content_box.right() + gap
+                    parent.border_box.right() + gap
                 } else {
-                    parent.content_box.x - model.border_box.width - gap
+                    parent.border_box.x - model.border_box.width - gap
                 },
                 parent.content_box.y,
             )
@@ -185,5 +188,128 @@ pub(super) fn place_outside(
             text,
             engine,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn list_input(nodes: serde_json::Value, css: &str) -> LayoutInput {
+        serde_json::from_value(serde_json::json!({"nodes":nodes,"stylesheets":[css],"viewport":{"width":500,"height":300,"device_pixel_ratio":1},"scroll":ScrollState::default()}))
+        .unwrap()
+    }
+    fn marker_text(output: &LayoutOutput, owner: u64) -> String {
+        output
+            .generated_nodes
+            .iter()
+            .find(|node| node.parent_id == Some(owner) && node.tag == "::marker")
+            .map(|marker| marker.text.iter().map(|text| text.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+    #[test]
+    fn outside_marker_is_placed_from_the_item_border_edge() {
+        // Pinned Core grouping-li-reftest-002-ref.html: padding on the list
+        // item separates the outside marker from the item's content.
+        for (direction, css) in [
+            ("ltr", "padding-left:30px;border-left:4px solid"),
+            ("rtl", "padding-right:30px;border-right:4px solid"),
+        ] {
+            let input = list_input(
+                serde_json::json!([
+                    {"id":1,"parent":null,"children":[2],"tag":"div"},
+                    {"id":2,"parent":1,"tag":"li","text":"Body"}
+                ]),
+                &format!(
+                    "div{{margin:0 100px;direction:{direction}}}li{{display:list-item;list-style-position:outside;{css}}}"
+                ),
+            );
+            let output = compute(&input, &LayoutLimits::default()).unwrap();
+            let marker = output
+                .generated_nodes
+                .iter()
+                .find(|node| node.parent_id == Some(2) && node.tag == "::marker")
+                .unwrap();
+            let rect = marker.geometry.box_model.as_ref().unwrap().border_box;
+            let owner = output.geometry[&2].box_model.as_ref().unwrap();
+            assert!((owner.content_box.width - (owner.border_box.width - 34.)).abs() < 0.01);
+            if direction == "rtl" {
+                assert!((rect.x - owner.border_box.right()).abs() < 0.01);
+            } else {
+                assert!((rect.right() - owner.border_box.x).abs() < 0.01);
+            }
+        }
+    }
+    #[test]
+    fn ol_type_attribute_selects_the_marker_style_case_sensitively() {
+        // Pinned Core grouping-ol-type-reftest-002.html.
+        for (kind, expected) in [
+            ("a", ["aa. ", "ab. "]),
+            ("A", ["AA. ", "AB. "]),
+            ("1", ["27. ", "28. "]),
+            ("b", ["27. ", "28. "]),
+        ] {
+            let input = list_input(
+                serde_json::json!([
+                    {"id":1,"parent":null,"children":[2,3],"tag":"ol","attributes":{"type":kind,"start":"27"}},
+                    {"id":2,"parent":1,"tag":"li"},
+                    {"id":3,"parent":1,"tag":"li"}
+                ]),
+                "",
+            );
+            let output = compute(&input, &LayoutLimits::default()).unwrap();
+            assert_eq!(marker_text(&output, 2), expected[0], "type={kind}");
+            assert_eq!(marker_text(&output, 3), expected[1], "type={kind}");
+        }
+    }
+    #[test]
+    fn reversed_list_counts_only_its_own_items() {
+        // Pinned Core grouping-ol-rev-reftest-001.html: a list item that
+        // follows the reversed list as a sibling is not one of its items.
+        let input = list_input(
+            serde_json::json!([
+                {"id":1,"parent":null,"children":[2,3,7],"tag":"div"},
+                {"id":2,"parent":1,"tag":"p","text":"before"},
+                {"id":3,"parent":1,"children":[4,5,6],"tag":"ol","attributes":{"reversed":"reversed"}},
+                {"id":4,"parent":3,"tag":"li"},
+                {"id":5,"parent":3,"tag":"li"},
+                {"id":6,"parent":3,"tag":"li"},
+                {"id":7,"parent":1,"tag":"p","text":"after"}
+            ]),
+            "p{display:list-item}",
+        );
+        let output = compute(&input, &LayoutLimits::default()).unwrap();
+        for (owner, expected) in [(4, "3. "), (5, "2. "), (6, "1. ")] {
+            assert_eq!(marker_text(&output, owner), expected);
+        }
+    }
+    #[test]
+    fn li_without_list_ancestor_is_numbered_within_its_parent() {
+        // Pinned Core grouping-li-reftest-list-owner-parent.html.
+        let input = list_input(
+            serde_json::json!([
+                {"id":1,"parent":null,"children":[2,3,4,7,9],"tag":"div"},
+                {"id":2,"parent":1,"tag":"li","text":"A"},
+                {"id":3,"parent":1,"tag":"li","text":"B"},
+                {"id":4,"parent":1,"children":[5,6],"tag":"div"},
+                {"id":5,"parent":4,"tag":"li","text":"C"},
+                {"id":6,"parent":4,"children":[10],"tag":"span"},
+                {"id":10,"parent":6,"tag":"li","text":"D"},
+                {"id":7,"parent":1,"children":[8],"tag":"blockquote"},
+                {"id":8,"parent":7,"tag":"li","text":"E"},
+                {"id":9,"parent":1,"tag":"li","text":"F"}
+            ]),
+            "li{list-style-type:decimal;list-style-position:inside}",
+        );
+        let output = compute(&input, &LayoutLimits::default()).unwrap();
+        for (owner, expected) in [
+            (2, "1. "),
+            (3, "2. "),
+            (5, "1. "),
+            (10, "1. "),
+            (8, "1. "),
+            (9, "3. "),
+        ] {
+            assert_eq!(marker_text(&output, owner), expected, "li {owner}");
+        }
     }
 }

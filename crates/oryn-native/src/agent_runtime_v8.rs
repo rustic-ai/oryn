@@ -464,6 +464,16 @@ impl NativeAgentRuntime {
             .map_err(agent_error)?;
             graph.retain_document_authority();
             let backend = self.host.module_fetch_backend().map_err(agent_error)?;
+            // Static imports of a dedicated or shared worker's entry graph are
+            // fetched for the creator; the parent adds the creator's policy.
+            let backend = if matches!(
+                self.bootstrap.kind,
+                AgentKind::Dedicated | AgentKind::Shared
+            ) {
+                backend.worker_entry_graph()
+            } else {
+                backend
+            };
             self.startup = Some(PendingAgentStartup {
                 graph,
                 backend,
@@ -2822,6 +2832,78 @@ mod agent_runtime_tests {
     }
 
     #[test]
+    fn module_worker_marks_only_entry_graph_static_imports() {
+        struct Marked {
+            inner: Backend,
+            seen: Arc<Mutex<Vec<(String, bool)>>>,
+        }
+        impl WorkerTransport for Marked {
+            fn request(
+                &self,
+                request: AgentServiceRequest,
+            ) -> Result<AgentServiceResponse, WorkerError> {
+                match request {
+                    AgentServiceRequest::ImportModule {
+                        url,
+                        kind: ImportedModuleType::JavaScript,
+                        entry_graph,
+                        ..
+                    } => {
+                        self.seen.lock().unwrap().push((url.clone(), entry_graph));
+                        let source = match url.as_str() {
+                            "https://a.test/static.js" => {
+                                "import './nested.js';export const value=1;"
+                            }
+                            "https://a.test/dynamic.js" => {
+                                "import './leaf.js';export const value=41;"
+                            }
+                            "https://a.test/nested.js" | "https://a.test/leaf.js" => "export {};",
+                            _ => {
+                                return Err(WorkerError::new("NetworkError", "unexpected module"));
+                            }
+                        };
+                        Ok(AgentServiceResponse::Script {
+                            url,
+                            source: source.encode_utf16().collect(),
+                            referrer_policy: "no-referrer".into(),
+                        })
+                    }
+                    other => self.inner.request(other),
+                }
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(Marked {
+            inner: Backend {
+                blobs: Default::default(),
+                hub: Arc::new(Mutex::new(Default::default())),
+                scripts: BTreeMap::new(),
+            },
+            seen: seen.clone(),
+        });
+        let boot = bootstrap(
+            "import {value} from './static.js';const m=await import('./dynamic.js');postMessage(value+m.value===42);close()",
+            AgentKind::Dedicated,
+            ScriptType::Module,
+        );
+        let mut process =
+            AgentThreadProcess::spawn(boot, move |boot| NativeAgentRuntime::create(boot, backend))
+                .unwrap();
+        verify(message(&mut process), "received===true");
+        process.terminate().unwrap();
+        // The entry graph's static imports are marked; a dynamic import and
+        // the static imports of its own graph are not.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("https://a.test/static.js".to_string(), true),
+                ("https://a.test/nested.js".to_string(), true),
+                ("https://a.test/dynamic.js".to_string(), false),
+                ("https://a.test/leaf.js".to_string(), false),
+            ]
+        );
+    }
+    #[test]
     fn module_worker_waits_for_top_level_await_and_dynamic_import() {
         let mut scripts = BTreeMap::new();
         scripts.insert(
@@ -4168,6 +4250,7 @@ mod agent_runtime_tests {
                     kind,
                     referrer_source,
                     referrer_policy,
+                    ..
                 } = request
                 {
                     assert_eq!(url, "https://a.test/held.js");

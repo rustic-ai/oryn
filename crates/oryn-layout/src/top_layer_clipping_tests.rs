@@ -32,3 +32,54 @@ fn promoted_box_uses_initial_containing_block_and_keeps_only_its_own_clip() {
         }
     }
 }
+
+#[test]
+fn top_layer_element_under_a_boxless_ancestor_generates_no_box() {
+    // Pinned Core top-layer-display-none.html, top-layer-nesting.html,
+    // modal-dialog-in-table-column.html, modal-dialog-in-iframe.html,
+    // modal-dialog-in-replaced-renderer.html and popover-inside-display-none.html.
+    for (wrapper, style) in [
+        ("div", "display:none"),
+        ("div", "display:table-column"),
+        ("iframe", ""),
+        (
+            "div",
+            "content:url(data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=)",
+        ),
+    ] {
+        let mut input:LayoutInput=serde_json::from_value(serde_json::json!({"nodes":[
+   {"id":1,"parent":null,"children":[2,5],"tag":"body","attributes":{"style":"margin:0"}},
+   {"id":2,"parent":1,"children":[3],"tag":wrapper,"attributes":{"style":style}},
+   {"id":3,"parent":2,"children":[4],"tag":"dialog","attributes":{"open":"","style":"width:50px;height:50px"}},
+   {"id":4,"parent":3,"tag":"div","attributes":{"style":"width:10px;height:10px"}},
+   {"id":5,"parent":1,"tag":"dialog","attributes":{"open":"","style":"width:50px;height:50px"}}
+  ],"stylesheets":[],"viewport":{"width":500,"height":300,"device_pixel_ratio":1},"scroll":ScrollState::default()})).unwrap();
+        for node_id in [3, 5] {
+            input.top_layer.push(oryn_common::v4::TopLayerEntry {
+                node_id,
+                kind: oryn_common::v4::TopLayerKind::ModalDialog,
+                anchor_source: None,
+                picker: None,
+            });
+        }
+        let output = compute(&input, &LayoutLimits::default()).unwrap();
+        for id in [3, 4] {
+            assert_eq!(
+                output.geometry[&id].availability,
+                GeometryAvailability::Hidden,
+                "{wrapper} {style}"
+            );
+            assert!(
+                output.geometry[&id].box_model.is_none(),
+                "{wrapper} {style}"
+            );
+        }
+        assert!(!output.backdrops.contains_key(&3), "{wrapper} {style}");
+        // A top-layer element whose ancestors all generate boxes is unaffected.
+        assert_eq!(
+            output.geometry[&5].availability,
+            GeometryAvailability::Available
+        );
+        assert!(output.backdrops.contains_key(&5));
+    }
+}

@@ -1809,7 +1809,13 @@ impl<'a> TElement for BlitzNode<'a> {
                 }
             }
 
-            if *name == local_name!("hidden") {
+            // The hidden attribute is an HTML global attribute: only HTML
+            // elements are hidden by it (an SVG rect with a hidden attribute
+            // still renders), and only the attribute in no namespace counts.
+            if *name == local_name!("hidden")
+                && attr.name.ns.as_ref().is_empty()
+                && elem.name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            {
                 use style::values::specified::Display;
                 push_style(PropertyDeclaration::Display(Display::None));
             }

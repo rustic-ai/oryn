@@ -420,6 +420,11 @@ pub enum AgentServiceRequest {
         kind: ImportedModuleType,
         referrer_source: String,
         referrer_policy: String,
+        /// Set by the worker for static imports of its entry module graph,
+        /// which HTML fetches with the creator as fetch client. It only adds
+        /// the creator's policy to the parent's checks; it grants nothing.
+        #[serde(default)]
+        entry_graph: bool,
     },
     Message(crate::message_wire::MessageRequest),
     PlatformSubmit {
