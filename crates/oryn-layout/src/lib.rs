@@ -32,6 +32,14 @@ pub(crate) struct LayoutTreeProjectionInputs<'a> {
     pub(crate) diagnostics: &'a mut Vec<String>,
 }
 /// Inputs for shape paragraph.
+/// Bidi control codes implied by `unicode-bidi` on inline boxes, positioned in
+/// one shaping text. They never enter that text: the address range identifies
+/// the string (and its sub-slices) they belong to while it is being shaped.
+struct ActiveBidi {
+    base: usize,
+    len: usize,
+    controls: Vec<(usize, char)>,
+}
 pub(crate) struct ParagraphShapeInputs<'a> {
     pub(crate) text: &'a str,
     pub(crate) width: f64,
@@ -1476,6 +1484,10 @@ struct TextEngine {
     column_float_section_index: BTreeMap<u64, usize>,
     column_context: Option<(u64, f64)>,
     active_inline_boxes: Vec<parley::InlineBox>,
+    /// `unicode-bidi` control codes of the paragraph about to be shaped, keyed
+    /// by its boundary/atomic anchors. Consumed by the next `shape_source`.
+    inline_bidi: BTreeMap<u64, &'static str>,
+    active_bidi: Option<ActiveBidi>,
     measuring_nodes: BTreeSet<u64>,
     out_of_flow: Vec<(u64, FlowBox)>,
     table_rows: BTreeMap<u64, tables::RowPlan>,
@@ -1993,6 +2005,8 @@ impl TextEngine {
             column_float_section_index: BTreeMap::new(),
             column_context: None,
             active_inline_boxes: Vec::new(),
+            inline_bidi: BTreeMap::new(),
+            active_bidi: None,
             measuring_nodes: BTreeSet::new(),
             out_of_flow: Vec::new(),
             table_rows: BTreeMap::new(),
@@ -2067,6 +2081,9 @@ impl TextEngine {
         viewport: ViewportState,
         styles: &ComputedStyles,
     ) -> TextLayout {
+        // Boundary identities are local to one paragraph: take them so nested
+        // shaping of another source cannot resolve the same identities.
+        let inline_bidi = std::mem::take(&mut self.inline_bidi);
         let normalized = source.normalize(styles, style);
         let (source, pseudo_style) = text_pseudos::transform_source(
             self,
@@ -2130,6 +2147,21 @@ impl TextEngine {
             })
             .collect::<Vec<_>>();
         let previous_boxes = std::mem::replace(&mut self.active_inline_boxes, inline_boxes);
+        let controls = source
+            .spans
+            .iter()
+            .filter(|span| span.text_node.is_none() && span.bytes.is_empty())
+            .filter_map(|span| Some((span.bytes.start, *inline_bidi.get(&span.owner)?)))
+            .flat_map(|(byte, codes)| codes.chars().map(move |code| (byte, code)))
+            .collect::<Vec<_>>();
+        let previous_bidi = std::mem::replace(
+            &mut self.active_bidi,
+            (!controls.is_empty() && !source.text.is_empty()).then(|| ActiveBidi {
+                base: source.text.as_ptr() as usize,
+                len: source.text.len(),
+                controls,
+            }),
+        );
         let has_floats = self
             .active_inline_boxes
             .iter()
@@ -2153,6 +2185,7 @@ impl TextEngine {
             self.float_inline_insets = previous_float_insets;
         }
         self.active_inline_boxes = previous_boxes;
+        self.active_bidi = previous_bidi;
         if !writing_mode::Axes::new(style_value(style, "writing-mode", "horizontal-tb"), false)
             .vertical
         {
@@ -2364,6 +2397,50 @@ impl TextEngine {
         combined
     }
 
+    /// CSS Writing Modes 2.4.2 control codes for `text`, as (byte, code) pairs
+    /// that take part in bidi resolution without being text. A slice of the
+    /// registered paragraph (a preserved-newline bidi paragraph) reopens the
+    /// boxes that are still open where it starts; other strings get none.
+    fn bidi_controls(&self, text: &str, style: &BTreeMap<String, String>) -> Vec<(usize, char)> {
+        let mut controls = Vec::new();
+        // The override also applies to the root inline box of its block.
+        if matches!(
+            style_value(style, "unicode-bidi", "normal"),
+            "bidi-override" | "isolate-override"
+        ) {
+            let rtl = style_value(style, "direction", "ltr") == "rtl";
+            controls.push((0, if rtl { '\u{202e}' } else { '\u{202d}' }));
+        }
+        let Some(active) = &self.active_bidi else {
+            return controls;
+        };
+        let start = text.as_ptr() as usize;
+        if text.is_empty() || start < active.base || start + text.len() > active.base + active.len {
+            return controls;
+        }
+        let first = start - active.base;
+        let last = first + text.len();
+        let mut open = Vec::new();
+        let mut inside = Vec::new();
+        for (byte, code) in &active.controls {
+            if *byte < first {
+                match code {
+                    '\u{202a}' | '\u{202b}' | '\u{202d}' | '\u{202e}' | '\u{2066}' | '\u{2067}'
+                    | '\u{2068}' => open.push(*code),
+                    '\u{202c}' | '\u{2069}' => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            } else if *byte < last || (*byte == last && last == active.len) {
+                inside.push((*byte - first, *code));
+            }
+        }
+        controls.extend(open.into_iter().map(|code| (0, code)));
+        controls.extend(inside);
+        controls
+    }
+
     fn paragraph_layout(
         &mut self,
         text: &str,
@@ -2372,6 +2449,7 @@ impl TextEngine {
         viewport: ViewportState,
         ranges: &[StyledTextRange<'_>],
     ) -> Layout<TextBrush> {
+        let bidi_controls = self.bidi_controls(text, style);
         // Layout is in CSS pixels and is subsequently transformed/scaled by
         // the native paint owner. Device-pixel snapping here would round line
         // origins independently of their retained fractional flow advances.
@@ -2386,6 +2464,9 @@ impl TextEngine {
         } else {
             parley::BaseDirection::Ltr
         });
+        if !bidi_controls.is_empty() {
+            builder.set_bidi_controls(&bidi_controls);
+        }
         for item in &self.active_inline_boxes {
             builder.push_inline_box(item.clone());
         }
@@ -15234,6 +15315,99 @@ mod tests {
             engine.shape_styled("אב\u{2028}abc", 200., 16., &style, ViewportState::default());
         assert_eq!(same_paragraph.lines.len(), 2);
         assert!(same_paragraph.lines.iter().all(|line| line.4 > 0.));
+    }
+
+    #[test]
+    fn inline_unicode_bidi_controls_reorder_without_entering_text_or_offsets() {
+        let style = BTreeMap::from([("font-size".into(), "16px".into())]);
+        let styles = BTreeMap::from([(1, Arc::new(style.clone())), (2, Arc::new(style.clone()))]);
+        let x = |shaped: &TextLayout, byte: usize| {
+            shaped
+                .clusters
+                .iter()
+                .find(|cluster| cluster.bytes.start == byte)
+                .map(|cluster| cluster.rect.x)
+                .unwrap()
+        };
+        // A number after right-to-left text joins that run unless isolated.
+        let mut isolated = text_source::TextSource::default();
+        isolated.append(1, Some(20), "אב ");
+        isolated.append_boundary(100);
+        isolated.append(2, Some(21), "12");
+        isolated.append_boundary(101);
+        // An override reverses left-to-right letters.
+        let mut overridden = text_source::TextSource::default();
+        overridden.append(1, Some(20), "ab");
+        overridden.append_boundary(100);
+        overridden.append(2, Some(21), "cd");
+        overridden.append_boundary(101);
+        overridden.append(1, Some(22), "ef");
+        let mut engine = TextEngine::new(&[]);
+        let viewport = ViewportState::default();
+        let plain = engine.shape_source(&isolated, 400., 16., &style, viewport, &styles);
+        assert!(x(&plain, 5) < x(&plain, 0));
+        engine.inline_bidi = BTreeMap::from([(100, "\u{2066}"), (101, "\u{2069}")]);
+        let shaped = engine.shape_source(&isolated, 400., 16., &style, viewport, &styles);
+        assert!(engine.inline_bidi.is_empty() && engine.active_bidi.is_none());
+        assert!(x(&shaped, 5) > x(&shaped, 0));
+        assert!(x(&shaped, 5) < x(&shaped, 6));
+        assert_eq!(shaped.lines.len(), 1);
+        assert_eq!(shaped.lines[0].0, "אב 12");
+        assert!((shaped.lines[0].1 - plain.lines[0].1).abs() < 0.01);
+        assert_eq!(shaped.clusters.len(), plain.clusters.len());
+        assert!(
+            shaped
+                .source_clusters
+                .iter()
+                .any(|cluster| cluster.text_node == 21 && cluster.utf16.start == 0)
+        );
+        let plain = engine.shape_source(&overridden, 400., 16., &style, viewport, &styles);
+        assert!(x(&plain, 2) < x(&plain, 3));
+        engine.inline_bidi = BTreeMap::from([(100, "\u{202e}"), (101, "\u{202c}")]);
+        let shaped = engine.shape_source(&overridden, 400., 16., &style, viewport, &styles);
+        let order = [0, 1, 3, 2, 4, 5].map(|byte| x(&shaped, byte));
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+        assert_eq!(shaped.lines[0].0, "abcdef");
+        assert_eq!(shaped.clusters.len(), plain.clusters.len());
+        assert!(
+            shaped
+                .source_clusters
+                .iter()
+                .any(|cluster| cluster.text_node == 22 && cluster.utf16.start == 0)
+        );
+    }
+
+    #[test]
+    fn bidi_controls_follow_paragraph_slices_and_block_overrides() {
+        let mut engine = TextEngine::new(&[]);
+        let plain = BTreeMap::new();
+        let text = String::from("ab\ncd");
+        engine.active_bidi = Some(ActiveBidi {
+            base: text.as_ptr() as usize,
+            len: text.len(),
+            controls: vec![(1, '\u{202e}'), (4, '\u{202c}'), (5, '\u{fffc}')],
+        });
+        assert_eq!(
+            engine.bidi_controls(&text, &plain),
+            vec![(1, '\u{202e}'), (4, '\u{202c}'), (5, '\u{fffc}')]
+        );
+        assert_eq!(
+            engine.bidi_controls(&text[..3], &plain),
+            vec![(1, '\u{202e}')]
+        );
+        // The second bidi paragraph reopens the override that spans the break.
+        assert_eq!(
+            engine.bidi_controls(&text[3..], &plain),
+            vec![(0, '\u{202e}'), (1, '\u{202c}'), (2, '\u{fffc}')]
+        );
+        assert!(engine.bidi_controls("ab\ncd", &plain).is_empty());
+        engine.active_bidi = None;
+        let block = BTreeMap::from([
+            ("unicode-bidi".into(), "bidi-override".into()),
+            ("direction".into(), "rtl".into()),
+        ]);
+        assert_eq!(engine.bidi_controls(&text, &block), vec![(0, '\u{202e}')]);
+        assert!(engine.bidi_controls(&text, &plain).is_empty());
     }
 
     #[test]

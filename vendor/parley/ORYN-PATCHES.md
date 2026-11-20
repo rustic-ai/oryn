@@ -53,3 +53,11 @@ at unbounded and zero available widths. It restores natural justification,
 excludes break-word emergency opportunities and hanging space contributions, and
 preserves the caller's measured/positioned layout. Allocation/performance
 qualification remains deferred alongside the rest of the unbuilt generation.
+
+RangedBuilder::set_bidi_controls takes (byte index, character) pairs that take
+part in Unicode bidi resolution in front of the text character at that index
+(or after the last one) without being part of the text: CSS unicode-bidi inline
+box boundaries (LRI/RLI/FSI/PDI, LRE/RLE/LRO/RLO/PDF) and U+FFFC for atomic
+inlines. Their levels are removed after resolution, so levels, shaping runs,
+clusters and every text offset remain indexed by the unchanged text. Reset for
+each new builder.

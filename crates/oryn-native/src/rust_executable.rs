@@ -17456,15 +17456,51 @@ impl RustExecutableDocument {
                         .completed_frame_departures
                         .contains_key(&(parent_realm, frame))
                 {
-                    if navigation_context.is_none()
+                    let attribute_driven = navigation_context.is_none()
                         && parent_dom
                             .borrow()
                             .embedded_content_kind(frame)
-                            .is_some_and(|kind| kind.creates_initial_document())
-                        && replaced_realms.first().is_some_and(|realm| {
-                            !self.agent.host.realm_document_completely_loaded(*realm)
-                        })
-                    {
+                            .is_some_and(|kind| kind.creates_initial_document());
+                    // Replace only while the content document's load is still
+                    // delayed, not while an already admitted load waits for
+                    // this checkpoint (document_lifecycle_publication.rs).
+                    let load_delayed = replaced_realms
+                        .first()
+                        .is_some_and(|realm| self.frame_document_load_still_delayed(*realm));
+                    if let Some(previous) = replaced_realms.first().copied() {
+                        let srcdoc_attribute = parent_dom
+                            .borrow()
+                            .attribute(frame, "srcdoc")
+                            .is_ok_and(|value| value.is_some());
+                        // One record per navigation of an existing frame
+                        // document, when its job is first taken: whether the
+                        // navigation carries its own context and target, and
+                        // the inputs of the replace-before-load rule.
+                        // Booleans and a stage number: no URL disclosure.
+                        crate::native_timing::point(
+                            "frame_navigation_first_take",
+                            serde_json::json!({
+                                "parent_realm": parent_realm.0,
+                                "context": navigation_context.is_some(),
+                                "target": navigation_context
+                                    .as_ref()
+                                    .is_some_and(|context| context.target_url.is_some()),
+                                "context_replace": navigation_context
+                                    .as_ref()
+                                    .is_some_and(|context| context.replace),
+                                "srcdoc_attribute": srcdoc_attribute,
+                                "completely_loaded": self
+                                    .agent
+                                    .host
+                                    .realm_document_completely_loaded(previous),
+                                "load_stage": self.frame_attribute_navigation_load_stage(previous),
+                                "load_delayed": load_delayed,
+                                "attribute_replace": attribute_driven && load_delayed,
+                                "completion_inferred": false
+                            }),
+                        );
+                    }
+                    if attribute_driven && load_delayed {
                         self.frame_attribute_replacements
                             .insert((parent_realm, frame));
                     } else {
@@ -19972,29 +20008,44 @@ fn execute_javascript_url(
     // decoding (without BOM) of the percent-decoded URL after its scheme.
     let source = decode_javascript_navigation_source(&javascript_navigation_url(source))?;
     let source = source.trim();
-    let evaluation = if let Some(literal) = source
+    // The URL's script is a classic script of the frame document, evaluated
+    // like the top-level path does. It is not `eval`: the navigation's own
+    // inline check has already been made, and a document policy without
+    // 'unsafe-eval' must not stop it.
+    let completion = if let Some(literal) = source
         .strip_prefix('\'')
         .and_then(|literal| literal.strip_suffix('\''))
     {
-        let literal = literal
-            .replace("\\/", "/")
-            .replace("\\'", "'")
-            .replace("\\n", "\n")
-            .replace("\\r", "\r");
-        let literal = serde_json::to_string(&literal)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
-        format!("const __html={literal};")
+        Some(
+            literal
+                .replace("\\/", "/")
+                .replace("\\'", "'")
+                .replace("\\n", "\n")
+                .replace("\\r", "\r"),
+        )
     } else {
-        let source = serde_json::to_string(source)
-            .map_err(|error| HostError::Execution(error.to_string()))?;
-        format!("const __html=(0,eval)({source});")
+        let resource = host.location_url()?;
+        match host.execute_classic_script_completion(source, &resource, false) {
+            Ok(completion) => completion,
+            // An abrupt completion of the URL's script is reported and yields
+            // no document; it is not a failure of the frame or of the
+            // embedding navigation. Top-level javascript: navigation does the
+            // same.
+            Err(error @ HostError::Execution(_)) => {
+                diagnostics.push(script_diagnostic(error));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
     };
+    let Some(html) = completion else {
+        return Ok(());
+    };
+    let html =
+        serde_json::to_string(&html).map_err(|error| HostError::Execution(error.to_string()))?;
     match host.execute(&format!(
-        "{{{evaluation}if(typeof __html==='string'){{document.open();document.write(__html);document.close()}}}}"
+        "document.open();document.write({html});document.close()"
     )) {
-        // An abrupt completion of the URL's script is reported and yields no
-        // document; it is not a failure of the frame or of the embedding
-        // navigation. Top-level javascript: navigation does the same.
         Err(error @ HostError::Execution(_)) => {
             diagnostics.push(script_diagnostic(error));
             Ok(())

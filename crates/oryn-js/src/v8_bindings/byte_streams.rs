@@ -117,6 +117,14 @@ impl ViewKind {
 fn type_error(message: &str) -> V8BindingError {
     V8BindingError::Message(format!("TypeError: {message}"))
 }
+/// The length and offset checks the Streams Standard defines as RangeError.
+/// `throw_binding_error` turns this member name into a RangeError object.
+fn range_error() -> V8BindingError {
+    V8BindingError::Unsupported {
+        interface: "ReadableByteStreamController".into(),
+        member: "RangeError".into(),
+    }
+}
 pub(super) fn enabled(state: &V8BindingState, stream: u64) -> bool {
     matches!(state.platform_objects.borrow().get(&stream),Some(PlatformObjectRecord::ReadableStream(record)) if record.bytes.is_some())
 }
@@ -183,11 +191,12 @@ fn read_into<'s>(
             })
             .transpose()?
             .unwrap_or(1.0);
-        if !minimum.is_finite()
-            || minimum.trunc() < 1.0
-            || minimum.trunc() > length as f64 / kind.size() as f64
-        {
+        if !minimum.is_finite() || minimum.trunc() < 1.0 {
             return Err(type_error("invalid BYOB minimum"));
+        }
+        // min above the view's element count (byte length for a DataView).
+        if minimum.trunc() > length as f64 / kind.size() as f64 {
+            return Err(range_error());
         }
         if let Some(error) = readable_streams::stored_error(scope, state, stream)? {
             return readable_streams::reject(scope, error);
@@ -237,7 +246,14 @@ fn read_into<'s>(
         Ok(promise) => Ok(promise),
         Err(V8BindingError::JavaScriptException) => Err(V8BindingError::JavaScriptException),
         Err(error) => {
-            let error = readable_streams::type_error(scope, &error.to_string())?;
+            let error = if matches!(
+                &error,
+                V8BindingError::Unsupported { member, .. } if member == "RangeError"
+            ) {
+                dom_exception_value(scope, "RangeError")?
+            } else {
+                readable_streams::type_error(scope, &error.to_string())?
+            };
             readable_streams::reject(scope, error)
         }
     }
@@ -721,11 +737,11 @@ pub(super) fn respond(
             .and_then(|bytes| bytes.pending.front_mut())
             .filter(|descriptor| descriptor.request == Some(id))
             .ok_or_else(|| type_error("BYOB request is no longer active"))?;
-        if (closed && amount != 0)
-            || (!closed && amount == 0)
-            || amount > descriptor.length - descriptor.filled
-        {
+        if (closed && amount != 0) || (!closed && amount == 0) {
             return Err(type_error("invalid BYOB response length"));
+        }
+        if amount > descriptor.length - descriptor.filled {
+            return Err(range_error());
         }
         let old = stream_graph::local(scope, &descriptor.buffer);
         let buffer = if let Some(view) = replacement {
@@ -735,9 +751,7 @@ pub(super) fn respond(
             if view.byte_offset() != descriptor.offset + descriptor.filled
                 || buffer.byte_length() != descriptor.buffer_byte_length
             {
-                return Err(type_error(
-                    "replacement view does not match pull-into descriptor",
-                ));
+                return Err(range_error());
             }
             buffer
         } else {
@@ -1166,6 +1180,55 @@ mod tests {
           const first=await read;if(!(first.value instanceof Uint16Array)||first.value.byteOffset!==2||first.value.byteLength!==2||first.done)throw Error('typed result');
           const rest=await r.read(new Uint8Array(8));if(rest.value[0]!==3||rest.value.byteLength!==1)throw Error('alignment remainder');
           c.close();const end=await r.read(new DataView(new ArrayBuffer(4),1,2));if(!end.done||!(end.value instanceof DataView)||end.value.byteLength!==0||end.value.byteOffset!==1)throw Error('closed typed result');result='ok';})().catch(e=>failure=String(e));true"#,
+        );
+        for _ in 0..8 {
+            scope.perform_microtask_checkpoint();
+        }
+        assert_eq!(eval(scope, "failure||result"), "ok");
+        let _ = state;
+    }
+    #[test]
+    fn length_and_offset_violations_are_range_errors() {
+        fixture!(scope, state);
+        eval(
+            scope,
+            r#"globalThis.result='pending';globalThis.failure='';
+          (async()=>{let c;const s=new ReadableStream({type:'bytes',start(x){c=x}});const r=s.getReader({mode:'byob'});
+          const name=e=>e instanceof RangeError?'range':e instanceof TypeError?'type':'other';
+          const rejected=async p=>{try{await p}catch(e){return name(e)}return 'none'};
+          const thrown=f=>{try{f()}catch(e){return name(e)}return 'none'};
+          if(await rejected(r.read(new Uint8Array(1),{min:2}))!=='range')throw Error('min above byte length');
+          if(await rejected(r.read(new Uint16Array(1),{min:2}))!=='range')throw Error('min above element count');
+          if(await rejected(r.read(new DataView(new ArrayBuffer(1)),{min:2}))!=='range')throw Error('min above DataView length');
+          if(await rejected(r.read(new Uint8Array(1),{min:0}))!=='type')throw Error('zero min');
+          if(await rejected(r.read(new Uint8Array(1),{min:-1}))!=='type')throw Error('negative min');
+          const p=r.read(new Uint8Array(4));const q=c.byobRequest;
+          if(thrown(()=>q.respond(5))!=='range')throw Error('respond above capacity');
+          if(thrown(()=>q.respond(0))!=='type')throw Error('zero respond');
+          if(thrown(()=>q.respondWithNewView(new Uint8Array(new ArrayBuffer(8),1,1)))!=='range')throw Error('view offset');
+          if(thrown(()=>q.respondWithNewView(new Uint8Array(new ArrayBuffer(8),0,1)))!=='range')throw Error('view buffer length');
+          q.respond(1);if((await p).value.byteLength!==1)throw Error('respond after refused responses');
+          if(thrown(()=>new ReadableStream({type:'bytes'},{size(){return 1}}))!=='range')throw Error('size on byte stream');
+          result='ok';})().catch(e=>failure=String(e));true"#,
+        );
+        for _ in 0..16 {
+            scope.perform_microtask_checkpoint();
+        }
+        assert_eq!(eval(scope, "failure||result"), "ok");
+        let _ = state;
+    }
+    #[test]
+    fn default_controller_close_throws_once_closed_errored_or_cancelled() {
+        fixture!(scope, state);
+        eval(
+            scope,
+            r#"globalThis.result='pending';globalThis.failure='';
+          (async()=>{const thrown=f=>{try{f()}catch(e){return e instanceof TypeError?'type':'other'}return 'none'};
+          let a;new ReadableStream({start(x){a=x}});if(thrown(()=>a.close())!=='none')throw Error('first close');if(thrown(()=>a.close())!=='type')throw Error('second close');
+          let b;new ReadableStream({start(x){b=x}});b.enqueue(1);if(thrown(()=>b.close())!=='none')throw Error('close with queue');if(thrown(()=>b.close())!=='type')throw Error('close while close requested');
+          let d;new ReadableStream({start(x){d=x}});d.error(new Error('e'));if(thrown(()=>d.close())!=='type')throw Error('close after error');
+          let f;const s=new ReadableStream({start(x){f=x}});await s.cancel();if(thrown(()=>f.close())!=='type')throw Error('close after cancel');
+          result='ok';})().catch(e=>failure=String(e));true"#,
         );
         for _ in 0..8 {
             scope.perform_microtask_checkpoint();

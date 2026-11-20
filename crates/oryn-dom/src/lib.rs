@@ -65,7 +65,7 @@ pub use numeric_controls::parse_html_floating_point;
 mod insertion;
 mod selected_content;
 mod top_layer;
-pub use top_layer::{TopLayerEntry, TopLayerKind};
+pub use top_layer::{TopLayerEntry, TopLayerKind, popover_state};
 mod file_picker;
 mod pattern_controls;
 mod temporal_edit;
@@ -1782,6 +1782,7 @@ pub struct DomRuntime {
     control_locales: BTreeMap<String, ControlLocale>,
     top_layer: Vec<TopLayerEntry>,
     popover_transitions: BTreeSet<NodeId>,
+    popover_attribute_hides: Vec<NodeId>,
     popover_pointer_down: Option<Option<NodeId>>,
     selected_content_updating: bool,
     slot_elements: BTreeSet<NodeId>,
@@ -1869,6 +1870,7 @@ impl DomRuntime {
         self.pending_slot_changes.clear();
         self.top_layer.clear();
         self.popover_transitions.clear();
+        self.popover_attribute_hides.clear();
         self.popover_pointer_down = None;
         self.selected_content_updating = false;
         self.manual_slot_nodes.clear();
@@ -3684,6 +3686,9 @@ impl DomRuntime {
             .attributes
             .insert(data.clone())
             .map(|entry| entry.value.clone());
+        if key.namespace.is_none() && key.local_name == "popover" {
+            self.popover_attribute_changed(node, old_value.as_deref(), Some(value.as_str()));
+        }
         if old_value.as_deref() != Some(value.as_str()) {
             self.invalidate_stylesheet_attribute(node, namespace.as_deref(), &data.local_name)?;
         }
@@ -3808,8 +3813,11 @@ impl DomRuntime {
         }
         let old_value = Some(entry.value.clone());
         let namespace = entry.namespace.clone();
-        if namespace.is_none() && matches!(entry.local_name.as_str(), "open" | "popover") {
+        if namespace.is_none() && entry.local_name == "open" {
             self.remove_from_top_layer(node);
+        }
+        if namespace.is_none() && entry.local_name == "popover" {
+            self.popover_attribute_changed(node, old_value.as_deref(), None);
         }
         self.invalidate_stylesheet_attribute(node, namespace.as_deref(), &entry.local_name)?;
         if namespace.is_none() {

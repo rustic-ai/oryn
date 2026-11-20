@@ -540,7 +540,45 @@ pub(crate) fn analyze_text<B: Brush>(
         crate::BaseDirection::Ltr => Some(0),
         crate::BaseDirection::Rtl => Some(1),
     };
-    if needs_bidi_resolution || base_level.is_some() {
+    if !lcx.bidi_controls.is_empty() {
+        // Virtual bidi characters (CSS `unicode-bidi` box boundaries) take
+        // part in resolution in front of the character at their byte index.
+        // They own no text, so their levels are dropped again afterwards and
+        // `levels` stays indexed by the characters of `text`.
+        lcx.bidi_controls.sort_by_key(|control| control.0);
+        let mut merged = Vec::with_capacity(lcx.info.len() + lcx.bidi_controls.len());
+        let mut virtual_indices = Vec::with_capacity(lcx.bidi_controls.len());
+        let mut next = 0;
+        for ((byte_index, ch), info) in text.char_indices().zip(lcx.info.iter()) {
+            while let Some(&(index, control)) = lcx.bidi_controls.get(next) {
+                if index > byte_index {
+                    break;
+                }
+                virtual_indices.push(merged.len());
+                merged.push((
+                    control,
+                    (
+                        lcx.analysis_data_sources.properties(control).bidi_class(),
+                        lcx.analysis_data_sources.brackets().get(control),
+                    ),
+                ));
+                next += 1;
+            }
+            merged.push((ch, (info.0.bidi_class, info.0.bracket)));
+        }
+        for &(_, control) in &lcx.bidi_controls[next..] {
+            virtual_indices.push(merged.len());
+            merged.push((
+                control,
+                (
+                    lcx.analysis_data_sources.properties(control).bidi_class(),
+                    lcx.analysis_data_sources.brackets().get(control),
+                ),
+            ));
+        }
+        lcx.bidi.resolve(merged.into_iter(), base_level);
+        lcx.bidi.remove_levels(&virtual_indices);
+    } else if needs_bidi_resolution || base_level.is_some() {
         lcx.bidi.resolve(
             text.chars().zip(
                 lcx.info

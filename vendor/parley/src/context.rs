@@ -27,6 +27,9 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     pub(crate) inline_boxes: Vec<InlineBox>,
     pub(crate) bidi: BidiResolver,
     pub(crate) base_direction: crate::BaseDirection,
+    /// Bidi characters that take part in resolution at a text byte index
+    /// without being part of the text (CSS `unicode-bidi` box boundaries).
+    pub(crate) bidi_controls: Vec<(usize, char)>,
 
     // Reusable style builders (to amortise allocations)
     pub(crate) ranged_style_builder: RangedStyleBuilder<B>,
@@ -49,6 +52,7 @@ impl<B: Brush> LayoutContext<B> {
             inline_boxes: vec![],
             bidi: BidiResolver::new(),
             base_direction: crate::BaseDirection::Auto,
+            bidi_controls: vec![],
             ranged_style_builder: RangedStyleBuilder::default(),
             tree_style_builder: TreeStyleBuilder::default(),
             info: vec![],
@@ -190,6 +194,7 @@ impl<B: Brush> LayoutContext<B> {
         self.info.clear();
         self.bidi.clear();
         self.base_direction = crate::BaseDirection::Auto;
+        self.bidi_controls.clear();
     }
 }
 

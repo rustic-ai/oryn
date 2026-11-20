@@ -15506,9 +15506,10 @@ fn initialize_platform_constructor<'s>(
         if byte_source
             && option_value(scope, args.get(1), "size").is_some_and(|value| !value.is_undefined())
         {
-            return Err(V8BindingError::Message(
-                "RangeError: byte streams cannot use a size algorithm".into(),
-            ));
+            return Err(V8BindingError::Unsupported {
+                interface: "ReadableStream".into(),
+                member: "RangeError".into(),
+            });
         }
         let (high_water_mark, sizing) = if byte_source {
             (
@@ -31787,6 +31788,27 @@ fn call_platform_operation<'s>(
         }
         ("ReadableStreamDefaultController", "close")
         | ("ReadableByteStreamController", "close") => {
+            // ReadableStreamDefaultControllerCanCloseOrEnqueue: author close()
+            // throws once the stream is closed, close-requested or errored.
+            // Internal closes call `readable_close` directly and keep the silent
+            // return; the byte controller makes its own check.
+            let finished = match &*platform_object(state, id)? {
+                PlatformObjectRecord::ReadableController { stream_id } => {
+                    match &*platform_object(state, *stream_id)? {
+                        PlatformObjectRecord::ReadableStream(stream) => {
+                            stream.bytes.is_none() && (stream.closed || stream.error.is_some())
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if finished {
+                return Err(V8BindingError::Unsupported {
+                    interface: "ReadableStreamDefaultController".into(),
+                    member: "TypeError".into(),
+                });
+            }
             readable_close(scope, state, id)?;
             return Ok(None);
         }
@@ -34085,6 +34107,7 @@ fn collect_slot_notifications(scope: &mut v8::PinScope) -> Result<(), V8BindingE
     }
     for source in &states {
         top_layer::collect_details_mutations(scope, source)?;
+        top_layer::collect_popover_attribute_changes(scope, source)?;
         loop {
             let Some(node) = source.dom.borrow().pending_slot_change() else {
                 break;
@@ -38497,19 +38520,13 @@ fn get_attribute_value<'s>(
             }
             _ => return Err(DomError::StaleNode(node).into()),
         },
-        ("HTMLElement", "popover") => match dom.attribute_in_null_namespace(node, "popover")? {
-            None => v8::null(scope).into(),
-            Some(value) => v8_string(
-                scope,
-                if value.eq_ignore_ascii_case("manual") {
-                    "manual"
-                } else if value.eq_ignore_ascii_case("hint") {
-                    "hint"
-                } else {
-                    "auto"
-                },
-            )?,
-        },
+        ("HTMLElement", "popover") => {
+            // Limited to known values: an invalid value reflects as "manual".
+            match oryn_dom::popover_state(dom.attribute_in_null_namespace(node, "popover")?) {
+                None => v8::null(scope).into(),
+                Some(value) => v8_string(scope, value)?,
+            }
+        }
         ("HTMLElement", "draggable") => {
             let value = dom.attribute_in_null_namespace(node, "draggable")?;
             let enabled = if value.is_some_and(|value| value.eq_ignore_ascii_case("true")) {

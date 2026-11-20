@@ -22,7 +22,66 @@ pub struct TopLayerEntry {
     pub source: Option<NodeId>,
 }
 
+/// State of the HTML `popover` attribute; `None` is the No Popover state. The
+/// empty value is Auto and any other unknown value is Manual.
+pub fn popover_state(value: Option<&str>) -> Option<&'static str> {
+    value.map(|value| {
+        if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+            "auto"
+        } else if value.eq_ignore_ascii_case("hint") {
+            "hint"
+        } else {
+            "manual"
+        }
+    })
+}
+
 impl DomRuntime {
+    /// HTML attribute change steps for `popover`: a showing popover whose
+    /// attribute moves to a different state is hidden. Hiding fires events, so
+    /// the script owner of the element's document takes the request at its
+    /// next binding boundary; until then the popover stays in the top layer.
+    pub(crate) fn popover_attribute_changed(
+        &mut self,
+        node: NodeId,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        let showing = |dom: &Self, node: NodeId| {
+            dom.top_layer
+                .iter()
+                .any(|entry| entry.node == node && entry.kind == TopLayerKind::Popover)
+        };
+        if popover_state(old) == popover_state(new)
+            || !showing(self, node)
+            || self.popover_attribute_hides.contains(&node)
+        {
+            return;
+        }
+        if self.popover_attribute_hides.len() >= 64 {
+            let pending = std::mem::take(&mut self.popover_attribute_hides);
+            self.popover_attribute_hides = pending
+                .into_iter()
+                .filter(|node| showing(self, *node))
+                .collect();
+        }
+        if self.popover_attribute_hides.len() >= 64
+            || self.popover_attribute_hides.try_reserve(1).is_err()
+        {
+            // No owner is taking requests: hide without events.
+            self.remove_from_top_layer(node);
+            return;
+        }
+        self.popover_attribute_hides.push(node);
+    }
+    /// Next showing popover of `document` whose attribute changed state.
+    pub fn take_popover_attribute_hide(&mut self, document: NodeId) -> Option<NodeId> {
+        let index = self
+            .popover_attribute_hides
+            .iter()
+            .position(|node| self.node_document(*node).ok().flatten() == Some(document))?;
+        Some(self.popover_attribute_hides.remove(index))
+    }
     pub fn reserve_top_layer(&mut self, additional: usize) -> Result<(), DomError> {
         self.top_layer
             .try_reserve(additional)
@@ -195,6 +254,38 @@ impl DomRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn popover_attribute_state_change_requests_hide_of_showing_popover() {
+        assert_eq!(popover_state(None), None);
+        assert_eq!(popover_state(Some("")), Some("auto"));
+        assert_eq!(popover_state(Some("AUTO")), Some("auto"));
+        assert_eq!(popover_state(Some("Hint")), Some("hint"));
+        assert_eq!(popover_state(Some("manual")), Some("manual"));
+        assert_eq!(popover_state(Some("invalid")), Some("manual"));
+        let mut dom = DomRuntime::new();
+        let popover = dom.create_element("div");
+        dom.append_child(dom.document(), popover).unwrap();
+        let document = dom.document();
+        dom.set_attribute(popover, "popover", "").unwrap();
+        // A hidden popover has nothing to hide.
+        dom.set_attribute(popover, "popover", "manual").unwrap();
+        assert_eq!(dom.take_popover_attribute_hide(document), None);
+        dom.add_to_top_layer(popover, TopLayerKind::Popover)
+            .unwrap();
+        // Manual and an invalid value are the same state.
+        dom.set_attribute(popover, "popover", "invalid").unwrap();
+        assert_eq!(dom.take_popover_attribute_hide(document), None);
+        dom.set_attribute(popover, "popover", "auto").unwrap();
+        dom.set_attribute(popover, "popover", "hint").unwrap();
+        // The popover is still showing while its owner fires beforetoggle.
+        assert!(dom.is_popover_open(popover));
+        assert_eq!(dom.take_popover_attribute_hide(popover), None);
+        assert_eq!(dom.take_popover_attribute_hide(document), Some(popover));
+        assert_eq!(dom.take_popover_attribute_hide(document), None);
+        dom.remove_attribute_ns(popover, None, "popover").unwrap();
+        assert!(dom.is_popover_open(popover));
+        assert_eq!(dom.take_popover_attribute_hide(document), Some(popover));
+    }
     #[test]
     fn ordered_native_state_cannot_be_created_by_attributes_and_retires_on_removal() {
         let mut dom = DomRuntime::new();

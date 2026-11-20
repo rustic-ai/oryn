@@ -271,6 +271,28 @@ impl Job {
                         return Ok(false);
                     }
                     self.focus = None;
+                    // HTML dialog focusing steps, after focusing: empty the
+                    // top-level document's autofocus candidates and set its
+                    // autofocus processed flag, so `autofocus` processing
+                    // of the document does not move focus afterwards. Only
+                    // a dialog of the top-level document itself is handled.
+                    if opening
+                        && self.owner.binding_global == BindingGlobal::Window
+                        && self.document == self.owner.document_root()
+                        && self
+                            .owner
+                            .global_object
+                            .to_local(scope)
+                            .is_some_and(|window| {
+                                window_document::native_parent(scope, window)
+                                    .strict_equals(window.into())
+                            })
+                    {
+                        self.owner
+                            .dom
+                            .borrow_mut()
+                            .set_autofocus_processed(self.document);
+                    }
                     self.phase = 5;
                 }
                 5 => {
@@ -467,6 +489,44 @@ mod tests {
         assert!(job.poll(scope).unwrap());
         assert!(job.poll(scope).unwrap());
         assert!(eval(scope,"!d.open&&d.returnValue==='native'&&d.getAttribute('data-oryn-return-value')==='forged'&&log.join()==='first,second,beforetoggle'").is_true());
+    }
+    #[test]
+    fn showing_a_dialog_ends_autofocus_processing_of_its_document() {
+        // Pinned Core dialog-autofocus-just-once.html and
+        // dialog-focusing-steps-prevent-autofocus.html.
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(
+                "<body><dialog id=d><input id=a><input id=b autofocus></dialog></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let document = state.document_root();
+        assert!(state.dom.borrow().has_autofocus_candidates(document));
+        assert!(!state.dom.borrow().autofocus_processed(document));
+        let node = state
+            .dom
+            .borrow()
+            .get_element_by_id(document, "d")
+            .unwrap()
+            .unwrap();
+        let mut job = Job::new(&state, node, Action::Show, None, None).unwrap();
+        assert!(job.poll(scope).unwrap());
+        assert!(eval(scope, "document.getElementById('d').open").is_true());
+        assert!(state.dom.borrow().autofocus_processed(document));
+        assert!(!state.dom.borrow().has_autofocus_candidates(document));
+        // An element inserted afterwards is no candidate.
+        eval(
+            scope,
+            "const late=document.createElement('input');late.autofocus=true;document.body.append(late)",
+        );
+        assert!(!state.dom.borrow().has_autofocus_candidates(document));
     }
     #[test]
     fn argument_conversion_can_mutate_dialog_before_shared_close() {

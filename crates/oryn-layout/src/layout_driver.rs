@@ -2457,6 +2457,7 @@ impl InlineFlowFrame {
             if !self.combined.lines.is_empty() || self.has_blocks {
                 paragraph_style.remove(text_pseudos::KEY);
             }
+            engine.inline_bidi = inline_formatting::bidi_controls(paragraph, styles);
             engine.shape_source(
                 &paragraph.source,
                 self.inline.max(1.),

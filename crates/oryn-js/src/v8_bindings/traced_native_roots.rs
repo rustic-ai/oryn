@@ -6,9 +6,20 @@ pub(super) struct Snapshot {
     owned: BTreeMap<oryn_dom::ArenaId, BTreeMap<NodeId, u32>>,
     live_documents: BTreeMap<oryn_dom::ArenaId, BTreeSet<NodeId>>,
     leases: BTreeSet<usize>,
+    /// When set, only leases of these arenas are recorded. A retention proof
+    /// reads the ledger of the arena it runs in and no other, so a snapshot
+    /// taken for some arenas need not count the native roots of the rest.
+    arenas: Option<BTreeSet<oryn_dom::ArenaId>>,
 }
 impl Snapshot {
     pub(super) fn add_ref(&mut self, node: oryn_dom::NodeRef) -> Result<(), V8BindingError> {
+        if self
+            .arenas
+            .as_ref()
+            .is_some_and(|arenas| !arenas.contains(&node.arena))
+        {
+            return Ok(());
+        }
         let count = self
             .owned
             .entry(node.arena)
@@ -37,7 +48,17 @@ impl Snapshot {
         Ok(())
     }
     pub(super) fn capture(states: &[Rc<V8BindingState>]) -> Result<Self, V8BindingError> {
-        let mut roots = Self::default();
+        Self::capture_scoped(states, None)
+    }
+    /// As `capture`, recording only the given arenas when `arenas` is set.
+    pub(super) fn capture_scoped(
+        states: &[Rc<V8BindingState>],
+        arenas: Option<BTreeSet<oryn_dom::ArenaId>>,
+    ) -> Result<Self, V8BindingError> {
+        let mut roots = Self {
+            arenas,
+            ..Self::default()
+        };
         let mut ranges = BTreeSet::new();
         let mut statics = BTreeSet::new();
         let mut iterators = BTreeSet::new();

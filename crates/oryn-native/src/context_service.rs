@@ -11713,6 +11713,16 @@ impl ParentContextService {
                 let next = url
                     .join(location)
                     .map_err(|error| ScriptLoadFailure::Fetch(error.to_string()))?;
+                if oryn_net::fetch::cors_redirect_credentials_denied(
+                    cors,
+                    cross_origin_module,
+                    !source_opaque && next.origin().ascii_serialization() == source_origin,
+                    &next,
+                ) {
+                    return Err(ScriptLoadFailure::Fetch(
+                        "CORS script redirect contains credentials".into(),
+                    ));
+                }
                 if cors && url.origin() != next.origin() && url.origin() != source.origin() {
                     request_origin = "null".into();
                     opaque_redirect_origin = true;
@@ -16472,6 +16482,103 @@ mod tests {
                     .map(|(_, value)| value.as_str());
                 assert_eq!(actual, expected, "{url} with response policy {policy}");
             }
+        }
+    }
+
+    #[test]
+    fn cors_script_redirect_to_credentialed_location_is_refused() {
+        struct Redirect {
+            requests: Arc<Mutex<Vec<NetworkRequest>>>,
+            location: &'static str,
+        }
+        impl NetworkBroker for Redirect {
+            fn send(&self, request: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+                self.requests.lock().unwrap().push(request.clone());
+                let first = request.url.ends_with("/start.js");
+                let mut headers = vec![
+                    ("content-type".into(), "text/javascript".into()),
+                    ("access-control-allow-origin".into(), "*".into()),
+                ];
+                if first {
+                    headers.push(("location".into(), self.location.into()));
+                }
+                Ok(NetworkResponse {
+                    response_policy: None,
+                    timing: None,
+                    request_id: request.request_id,
+                    status: if first { 302 } else { 200 },
+                    headers,
+                    body: b"export{}".to_vec(),
+                })
+            }
+        }
+        // (requested URL, module (= "cors" mode), Location, followed)
+        for (url, module, location, followed) in [
+            // Same-origin hop to a cross-origin credentialed Location.
+            (
+                "/start.js",
+                true,
+                "https://user:pw@cdn.example/end.js",
+                false,
+            ),
+            ("/start.js", true, "https://user@cdn.example/end.js", false),
+            // Cross-origin hop (CORS-tainted) back to the request origin.
+            (
+                "https://cdn.example/start.js",
+                true,
+                "https://user:pw@example.test/end.js",
+                false,
+            ),
+            // Same-origin chain to a same-origin credentialed Location stays allowed.
+            (
+                "/start.js",
+                true,
+                "https://user:pw@example.test/end.js",
+                true,
+            ),
+            // No credentials: unaffected.
+            ("/start.js", true, "https://cdn.example/end.js", true),
+            // A classic script without crossorigin is a "no-cors" request.
+            (
+                "/start.js",
+                false,
+                "https://user:pw@cdn.example/end.js",
+                true,
+            ),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let context = Browser::new().new_context();
+            let page = context.new_page();
+            context
+                .commit_page_url(page.page_id(), "https://example.test/page".into())
+                .unwrap();
+            context
+                .install_document_security(page.page_id(), "https://example.test/page".into(), &[])
+                .unwrap();
+            context
+                .handle_message_wire(
+                    page.page_id(),
+                    oryn_js::message_wire::MessageRequest::RegisterRootDocument {
+                        document_generation: 1,
+                        stream_epoch: 0,
+                    },
+                )
+                .unwrap();
+            let service = ParentContextService::new_with_network(
+                context,
+                page.page_id(),
+                Some(SharedNetworkBroker::new(Redirect {
+                    requests: requests.clone(),
+                    location,
+                })),
+            );
+            let result = service.load_page_script(page.page_id(), url, module, None, None, None);
+            assert_eq!(result.is_ok(), followed, "{url} -> {location}");
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                if followed { 2 } else { 1 },
+                "{url} -> {location}"
+            );
         }
     }
 

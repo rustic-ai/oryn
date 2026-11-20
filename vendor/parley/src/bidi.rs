@@ -50,6 +50,21 @@ impl BidiResolver {
         &self.levels
     }
 
+    /// Drops the levels at the given ascending character indices. Used for
+    /// characters that took part in resolution without being part of the text.
+    pub(crate) fn remove_levels(&mut self, indices: &[usize]) {
+        let mut next = 0;
+        let mut position = 0;
+        self.levels.retain(|_| {
+            let remove = indices.get(next) == Some(&position);
+            if remove {
+                next += 1;
+            }
+            position += 1;
+            !remove
+        });
+    }
+
     /// Clears the resolver state.
     pub(crate) fn clear(&mut self) {
         self.initial_types.clear();

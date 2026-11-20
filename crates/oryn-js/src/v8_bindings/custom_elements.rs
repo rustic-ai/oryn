@@ -282,6 +282,9 @@ pub(super) fn refresh_native_registry_roots(
 ) -> Result<(), V8BindingError> {
     // Graph observation handles must end with this refresh, not the caller task.
     v8::scope!(let scope, scope);
+    // Diagnostic only: this runs after every generated operation, outside
+    // `dom.lifecycle_checkpoint`. None without an embedder timing hook.
+    let _stage = native_binding_stage(scope, "dom.registry_roots");
     // Native migration may have committed while fallible wrapper publication
     // still owns the suffix. Preserve previous registry roots until it settles.
     if node_migration::has_publications(scope) {
@@ -327,27 +330,46 @@ pub(super) fn refresh_native_registry_roots(
         return Ok(());
     }
     // The traced-root snapshot is read only to prove that a registry no live
-    // document roots is still retained by a node. It costs one entry per
-    // native root (every node of every live NodeList), so it is not built
-    // when no such proof can be asked for: no node is associated with an
-    // unrooted registry and no binding holds a custom element.
-    let proof_possible = states.iter().any(|state| {
-        !state.custom_elements.elements.borrow().is_empty()
-            || state.dom.try_borrow().map_or(true, |dom| {
-                registries.iter().any(|registry| {
-                    let id = registry.id.get();
-                    !ids.contains(&id) && !dom.arena().custom_registry_nodes(id).is_empty()
-                })
+    // document roots is still retained by a node, and a proof reads only the
+    // ledger of the arena it runs in. A full snapshot costs one entry per
+    // native root (every node of every live NodeList), on every generated
+    // operation, so it is taken only for the arenas where a proof can be
+    // asked for: those with a node associated with an unrooted registry, or
+    // whose binding holds a custom element. A retired initial document keeps
+    // its registry pooled until its wrapper is collected; without this scope
+    // that alone made every operation of the page that replaced it pay for
+    // the page's own native roots.
+    let mut proof_arenas = BTreeSet::new();
+    for state in &states {
+        let dom = state.dom.borrow();
+        if !state.custom_elements.elements.borrow().is_empty()
+            || registries.iter().any(|registry| {
+                let id = registry.id.get();
+                !ids.contains(&id) && !dom.arena().custom_registry_nodes(id).is_empty()
             })
-    });
+        {
+            proof_arenas.insert(dom.arena().id());
+        }
+    }
     let mut runtimes: BTreeMap<usize, (SharedDomRuntime, Vec<Rc<V8BindingState>>)> =
         BTreeMap::new();
-    let roots = if proof_possible {
-        traced_native_roots::Snapshot::capture(&states)?
+    // Diagnostic only: the time spent proving retention for a registry that
+    // no live document roots (snapshot, ledger validation and the walk). The
+    // stage exists only in refreshes that build the snapshot.
+    let _proof_stage = if proof_arenas.is_empty() {
+        None
     } else {
-        traced_native_roots::Snapshot::default()
+        native_binding_stage(scope, "custom.registry.root_proof")
     };
-    for state in states.into_iter().filter(|_| proof_possible) {
+    let roots = if proof_arenas.is_empty() {
+        traced_native_roots::Snapshot::default()
+    } else {
+        traced_native_roots::Snapshot::capture_scoped(&states, Some(proof_arenas.clone()))?
+    };
+    for state in states {
+        if !proof_arenas.contains(&state.dom.borrow().arena().id()) {
+            continue;
+        }
         runtimes
             .entry(Rc::as_ptr(&state.dom) as usize)
             .or_insert_with(|| (state.dom.clone(), Vec::new()))
@@ -5024,6 +5046,54 @@ mod form_associated_regressions {
             .unwrap();
         b.retire_execution();
         assert!(!live_document_registry_ids(&states).contains(&id));
+    }
+
+    // The trigger of the cycle 82 slowdown: a root document that was retired
+    // (the first driver navigation now replaces the initial about:blank entry,
+    // which evicts that document instead of parking it) leaves its global
+    // registry in the pool while V8 still holds the retired window. No live
+    // document roots that registry, so every refresh takes the slow path. It
+    // must neither be pinned by a native root (that would keep the retired
+    // realm alive for good) nor leave the pool while its object is reachable.
+    #[test]
+    fn retired_document_registry_is_unrooted_but_stays_pooled_until_collected() {
+        super::super::tests::initialize_v8();
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let (departed_dom, current_dom) = (runtime(), runtime());
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom, RealmId(811), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom, RealmId(812), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        assert_ne!(departed_id, current_id);
+        departed.retire_execution();
+        let states = vec![departed.clone(), current.clone()];
+        let live = live_document_registry_ids(&states);
+        assert!(live.contains(&current_id) && !live.contains(&departed_id));
+        let scope = &mut v8::ContextScope::new(scope, second);
+        refresh_native_registry_roots(scope).unwrap();
+        let pool = scope.get_slot::<RegistryPool>().unwrap();
+        assert_eq!(
+            pool.native_roots.keys().copied().collect::<Vec<_>>(),
+            vec![current_id]
+        );
+        assert!(pool.scopes.contains_key(&departed_id));
+        assert!(pool.scopes.contains_key(&current_id));
     }
 
     #[test]

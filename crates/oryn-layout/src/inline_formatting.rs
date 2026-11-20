@@ -100,6 +100,55 @@ pub(super) fn paragraph_forms_line(
         })
     })
 }
+/// CSS Writing Modes 2.4.2: the bidi control codes `unicode-bidi` injects at
+/// the start and end of each inline box, keyed by the paragraph's boundary
+/// anchors. Atomic inlines count as U+FFFC once any box needs resolution. The
+/// codes are handed to bidi resolution only; they never become paragraph text.
+pub(super) fn bidi_controls(
+    paragraph: &Paragraph,
+    styles: &ComputedStyles,
+) -> BTreeMap<u64, &'static str> {
+    let mut controls = BTreeMap::new();
+    for (boundary, (owner, start)) in &paragraph.boundaries {
+        let Some(style) = styles.get(owner) else {
+            continue;
+        };
+        if style_value(style, "display", "inline") == "contents" {
+            continue;
+        }
+        let rtl = style_value(style, "direction", "ltr") == "rtl";
+        let codes = match (style_value(style, "unicode-bidi", "normal"), *start, rtl) {
+            ("embed", true, false) => "\u{202a}",
+            ("embed", true, true) => "\u{202b}",
+            ("isolate", true, false) => "\u{2066}",
+            ("isolate", true, true) => "\u{2067}",
+            ("bidi-override", true, false) => "\u{202d}",
+            ("bidi-override", true, true) => "\u{202e}",
+            ("isolate-override", true, false) => "\u{2068}\u{202d}",
+            ("isolate-override", true, true) => "\u{2068}\u{202e}",
+            ("plaintext", true, _) => "\u{2068}",
+            ("embed" | "bidi-override", false, _) => "\u{202c}",
+            ("isolate" | "plaintext", false, _) => "\u{2069}",
+            ("isolate-override", false, _) => "\u{202c}\u{2069}",
+            _ => continue,
+        };
+        controls.insert(*boundary, codes);
+    }
+    if !controls.is_empty() {
+        for id in &paragraph.atomic {
+            if styles.get(id).is_some_and(|style| {
+                style_value(style, "float", "none") == "none"
+                    && !matches!(
+                        style_value(style, "position", "static"),
+                        "absolute" | "fixed"
+                    )
+            }) {
+                controls.insert(*id, "\u{fffc}");
+            }
+        }
+    }
+    controls
+}
 fn content(node: &LayoutNode) -> Vec<LayoutContent> {
     node.content.clone().unwrap_or_else(|| {
         let mut content = vec![LayoutContent::StyledText {
@@ -311,6 +360,64 @@ mod tests {
         assert_eq!(paragraph.boundaries.len(), 2);
         assert!(paragraph.boundaries.keys().all(|id| *id < u64::MAX - 1));
         assert_eq!(paragraph.source.text, "text");
+    }
+
+    #[test]
+    fn unicode_bidi_inline_boxes_map_to_boundary_control_codes() {
+        let mut root = node(1, None, "div", "");
+        root.children = vec![2, 3, 4];
+        let isolate = node(2, Some(1), "span", "x");
+        let replaced = node(3, Some(1), "img", "");
+        let overridden = node(4, Some(1), "bdo", "y");
+        let nodes = BTreeMap::from([(1, &root), (2, &isolate), (3, &replaced), (4, &overridden)]);
+        let style = |pairs: &[(&str, &str)]| {
+            Arc::new(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        };
+        let mut styles = BTreeMap::from([
+            (1, style(&[("display", "block")])),
+            (2, style(&[("display", "inline")])),
+            (3, style(&[("display", "inline-block")])),
+            (4, style(&[("display", "inline")])),
+        ]);
+        let flow = collect(&root, &nodes, &styles);
+        let FlowItem::Paragraph(paragraph) = &flow[0] else {
+            panic!("paragraph")
+        };
+        assert_eq!(paragraph.source.text, "xy");
+        assert!(bidi_controls(paragraph, &styles).is_empty());
+        styles.insert(
+            2,
+            style(&[
+                ("display", "inline"),
+                ("unicode-bidi", "isolate"),
+                ("direction", "rtl"),
+            ]),
+        );
+        styles.insert(
+            4,
+            style(&[("display", "inline"), ("unicode-bidi", "isolate-override")]),
+        );
+        let controls = bidi_controls(paragraph, &styles);
+        let code = |owner: u64, start: bool| {
+            paragraph
+                .boundaries
+                .iter()
+                .find(|(_, value)| **value == (owner, start))
+                .map(|(boundary, _)| controls[boundary])
+                .unwrap()
+        };
+        assert_eq!(code(2, true), "\u{2067}");
+        assert_eq!(code(2, false), "\u{2069}");
+        assert_eq!(code(4, true), "\u{2068}\u{202d}");
+        assert_eq!(code(4, false), "\u{202c}\u{2069}");
+        assert_eq!(controls[&3], "\u{fffc}");
+        assert_eq!(controls.len(), 5);
+        assert_eq!(paragraph.source.text, "xy");
     }
 
     #[test]
@@ -1701,6 +1808,7 @@ pub(super) fn layout_flow(params: InlineFlowInputs<'_>) -> (Paragraph, TextLayou
                         if !combined.lines.is_empty() || has_blocks {
                             paragraph_style.remove(text_pseudos::KEY);
                         }
+                        engine.inline_bidi = bidi_controls(&paragraph, styles);
                         engine.shape_source(
                             &paragraph.source,
                             inline.max(1.),

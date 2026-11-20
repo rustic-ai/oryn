@@ -31,17 +31,8 @@ pub(super) fn event<'s>(
 
 fn mode(state: &V8BindingState, node: NodeId) -> Result<String, V8BindingError> {
     let dom = state.dom.borrow();
-    dom.attribute_in_null_namespace(node, "popover")?
-        .map(|value| {
-            if value.eq_ignore_ascii_case("manual") {
-                "manual"
-            } else if value.eq_ignore_ascii_case("hint") {
-                "hint"
-            } else {
-                "auto"
-            }
-            .into()
-        })
+    oryn_dom::popover_state(dom.attribute_in_null_namespace(node, "popover")?)
+        .map(String::from)
         .ok_or_else(|| V8BindingError::Unsupported {
             interface: "HTMLElement".into(),
             member: "NotSupportedError".into(),
@@ -343,6 +334,64 @@ pub(super) fn collect_details_mutations(
     }
     Ok(())
 }
+/// HTML attribute change steps for `popover`, run at the binding boundary that
+/// follows the attribute mutation: hide (with beforetoggle and toggle) each
+/// showing popover of this realm's document whose attribute changed state.
+pub(super) fn collect_popover_attribute_changes(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<(), V8BindingError> {
+    if state.execution_retired() {
+        return Ok(());
+    }
+    loop {
+        let Some(node) = state
+            .dom
+            .borrow_mut()
+            .take_popover_attribute_hide(state.document_root())
+        else {
+            return Ok(());
+        };
+        if !state.dom.borrow().is_popover_open(node) {
+            continue;
+        }
+        let context = state
+            .global_object
+            .to_local(scope)
+            .and_then(|global| global.get_creation_context(scope))
+            .ok_or(V8BindingError::Allocation(
+                "popover attribute owner context",
+            ))?;
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _allocation = state.enter_retained_allocation(scope)?;
+        let admitted = {
+            let mut registry = state.popover_publications.borrow_mut();
+            registry.queue.len() < 4096 && registry.queue.try_reserve(1).is_ok()
+        };
+        let pending = if admitted {
+            PendingToggle::new(state, node, Some(false), None)
+        } else {
+            Err(V8BindingError::Allocation("popover publication limit"))
+        };
+        let mut pending = match pending {
+            Ok(pending) => pending,
+            Err(error) => {
+                // The request cannot be retained: hide without events.
+                state.dom.borrow_mut().remove_from_top_layer(node);
+                state.layout_cache_key.borrow_mut().take();
+                return Err(error);
+            }
+        };
+        pending.attribute_change = true;
+        let result = pending.resume(scope, state);
+        if !matches!(result, Ok(true)) && pending.stage < 9 {
+            let mut registry = state.popover_publications.borrow_mut();
+            registry.queue.push_back(pending);
+            registry.retry = Some(Instant::now() + Duration::from_millis(25));
+        }
+        result?;
+    }
+}
 pub(super) fn dispatch_toggle(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
@@ -448,11 +497,11 @@ pub(super) fn escape(
                             | oryn_dom::TopLayerKind::TemporalPicker
                     )
                     || (entry.kind == oryn_dom::TopLayerKind::Popover
-                        && !dom
-                            .attribute_in_null_namespace(entry.node, "popover")
-                            .ok()
-                            .flatten()
-                            .is_some_and(|v| v.eq_ignore_ascii_case("manual")))
+                        && oryn_dom::popover_state(
+                            dom.attribute_in_null_namespace(entry.node, "popover")
+                                .ok()
+                                .flatten(),
+                        ) != Some("manual"))
             })
             .last()
     };
@@ -497,6 +546,52 @@ pub(super) fn escape(
             stream_epoch: Some(state.document_stream_epoch()),
         });
     Ok(true)
+}
+
+/// The open auto or hint popover that `node` declares itself an invoker of:
+/// a button or input `popovertarget`, or a button `commandfor` whose command
+/// is a popover command. HTML's "nearest inclusive target popover" asks this
+/// of the element's declared target, whichever way the popover was shown, so
+/// a pointer press on the invoker of a popover opened by `showPopover()`
+/// belongs to that popover for light dismiss.
+fn declared_invoker_popover(dom: &DomRuntime, node: NodeId) -> Result<Option<NodeId>, DomError> {
+    let button = dom.is_element(node, "http://www.w3.org/1999/xhtml", "button");
+    if !button && !dom.is_element(node, "http://www.w3.org/1999/xhtml", "input") {
+        return Ok(None);
+    }
+    if dom.control_disabled(node)? {
+        return Ok(None);
+    }
+    let declared = if validation::is_submit_button(dom, node)? && dom.form_owner(node)?.is_some() {
+        None
+    } else {
+        dom.popover_target_element(node)?
+    };
+    let commanded = if button
+        && dom
+            .attribute_in_null_namespace(node, "command")?
+            .is_some_and(|command| {
+                ["toggle-popover", "show-popover", "hide-popover"]
+                    .iter()
+                    .any(|keyword| command.eq_ignore_ascii_case(keyword))
+            }) {
+        dom.command_for_element(node)?
+    } else {
+        None
+    };
+    for target in [declared, commanded].into_iter().flatten() {
+        let Some(target) = dom.resolve_shadow_reference_target(target)? else {
+            continue;
+        };
+        if dom.is_popover_open(target)
+            && !dom
+                .attribute_in_null_namespace(target, "popover")?
+                .is_some_and(|value| value.eq_ignore_ascii_case("manual"))
+        {
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) struct Pointer {
@@ -584,6 +679,10 @@ impl Pointer {
                         found = Some(entry.node);
                         break;
                     }
+                    if let Some(popover) = declared_invoker_popover(&dom, node)? {
+                        found = Some(popover);
+                        break;
+                    }
                     current = dom.flat_tree_parent(node)?;
                 }
                 found
@@ -610,11 +709,11 @@ impl Pointer {
                             && entry.kind == oryn_dom::TopLayerKind::Popover
                             && dom.node_document(entry.node).ok().flatten()
                                 == Some(state.document_root())
-                            && !dom
-                                .attribute_in_null_namespace(entry.node, "popover")
-                                .ok()
-                                .flatten()
-                                .is_some_and(|value| value.eq_ignore_ascii_case("manual")))
+                            && oryn_dom::popover_state(
+                                dom.attribute_in_null_namespace(entry.node, "popover")
+                                    .ok()
+                                    .flatten(),
+                            ) != Some("manual"))
                         .then_some(entry.node)
                     })
                     .collect::<Vec<_>>()
@@ -722,6 +821,10 @@ pub(super) struct PendingToggle {
     mode: Option<String>,
     was: bool,
     show: bool,
+    /// Hide requested by the `popover` attribute change steps. The attribute
+    /// already has its new value, so the element's current popover state and
+    /// connectedness are not conditions of this hide ("ignore DOM state").
+    attribute_change: bool,
     stage: u8,
     epoch: (NodeId, u64, u64),
     event: Option<native_platform::publication::Notification>,
@@ -762,6 +865,7 @@ impl PendingToggle {
             mode: None,
             was: false,
             show: false,
+            attribute_change: false,
             stage: 0,
             epoch: (
                 state.document_root(),
@@ -827,17 +931,22 @@ impl PendingToggle {
             }
             match self.stage {
                 0 => {
-                    let current_mode = mode(state, self.node)?;
+                    let current_mode = if self.attribute_change {
+                        None
+                    } else {
+                        Some(mode(state, self.node)?)
+                    };
                     self.was = state.dom.borrow().is_popover_open(self.node);
                     self.show = self.force.unwrap_or(!self.was);
                     if self.show == self.was {
                         self.stage = 9;
                         return Ok(true);
                     }
-                    if !state.dom.borrow().is_connected(self.node)?
-                        || state.dom.borrow().node_document(self.node)?
-                            != Some(state.document_root())
-                        || state.dom.borrow().is_modal_dialog(self.node)
+                    if !self.attribute_change
+                        && (!state.dom.borrow().is_connected(self.node)?
+                            || state.dom.borrow().node_document(self.node)?
+                                != Some(state.document_root())
+                            || state.dom.borrow().is_modal_dialog(self.node))
                     {
                         return Err(V8BindingError::Unsupported {
                             interface: "HTMLElement".into(),
@@ -845,10 +954,17 @@ impl PendingToggle {
                         });
                     }
                     if !state.dom.borrow_mut().begin_popover_transition(self.node) {
+                        if self.attribute_change {
+                            // The attribute changed inside this popover's own
+                            // show/hide events: a nested hide fires no events
+                            // and the outer transition sees the popover gone.
+                            state.dom.borrow_mut().remove_from_top_layer(self.node);
+                            state.layout_cache_key.borrow_mut().take();
+                        }
                         self.stage = 9;
                         return Ok(true);
                     }
-                    self.mode = Some(current_mode);
+                    self.mode = current_mode;
                     self.stage = 1;
                 }
                 1 => {
@@ -893,8 +1009,9 @@ impl PendingToggle {
                     self.stage = 2;
                 }
                 2 => {
-                    if !state.dom.borrow().is_connected(self.node).unwrap_or(false)
-                        || mode(state, self.node).ok() != self.mode
+                    if (!self.attribute_change
+                        && (!state.dom.borrow().is_connected(self.node).unwrap_or(false)
+                            || mode(state, self.node).ok() != self.mode))
                         || state.dom.borrow().is_popover_open(self.node) != self.was
                     {
                         self.release(state);
@@ -917,14 +1034,15 @@ impl PendingToggle {
                                         == Some(state.document_root())
                             })
                             .filter(|entry| {
-                                dom.attribute_in_null_namespace(entry.node, "popover")
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|value| {
-                                        !value.eq_ignore_ascii_case("manual")
-                                            && (self.mode.as_deref() == Some("auto")
-                                                || value.eq_ignore_ascii_case("hint"))
-                                    })
+                                oryn_dom::popover_state(
+                                    dom.attribute_in_null_namespace(entry.node, "popover")
+                                        .ok()
+                                        .flatten(),
+                                )
+                                .is_some_and(|value| {
+                                    value != "manual"
+                                        && (self.mode.as_deref() == Some("auto") || value == "hint")
+                                })
                             })
                             .map(|entry| entry.node)
                             .collect::<Vec<_>>()
@@ -963,8 +1081,9 @@ impl PendingToggle {
                     self.stage = 7;
                 }
                 7 => {
-                    if !state.dom.borrow().is_connected(self.node).unwrap_or(false)
-                        || mode(state, self.node).ok() != self.mode
+                    if (!self.attribute_change
+                        && (!state.dom.borrow().is_connected(self.node).unwrap_or(false)
+                            || mode(state, self.node).ok() != self.mode))
                         || state.dom.borrow().is_popover_open(self.node) != self.was
                     {
                         self.release(state);
@@ -1171,6 +1290,50 @@ mod tests {
         let document = state.dom.borrow().node_document(node).unwrap().unwrap();
         register_inert_document(scope, state, document).unwrap();
         node
+    }
+
+    #[test]
+    fn declared_invoker_names_its_open_popover_however_it_was_shown() {
+        // Pinned Core popover-light-dismiss-command.html, popover 30: the
+        // popover is shown by script, the press lands on its invoker.
+        let mut dom = html::parse(
+            "<body><button id=a popovertarget=p>a</button>\
+             <input id=i type=button popovertarget=p>\
+             <button id=c commandfor=p command=Show-Popover>c</button>\
+             <button id=d commandfor=p command=--custom>d</button>\
+             <button id=e popovertarget=p disabled>e</button>\
+             <button id=f popovertarget=m>f</button>\
+             <span id=s>s</span>\
+             <div id=p popover>p</div><div id=m popover=manual>m</div></body>",
+        )
+        .into_runtime()
+        .unwrap();
+        let find = |dom: &DomRuntime, selector: &str| {
+            dom.query_selector(dom.document(), selector)
+                .unwrap()
+                .unwrap()
+        };
+        let [a, i, c, d, e, f, s, p, m] =
+            ["#a", "#i", "#c", "#d", "#e", "#f", "#s", "#p", "#m"].map(|id| find(&dom, id));
+        for node in [a, i, c, d, e, f, s] {
+            assert_eq!(declared_invoker_popover(&dom, node).unwrap(), None);
+        }
+        assert!(
+            dom.add_to_top_layer(p, oryn_dom::TopLayerKind::Popover)
+                .unwrap()
+        );
+        assert!(
+            dom.add_to_top_layer(m, oryn_dom::TopLayerKind::Popover)
+                .unwrap()
+        );
+        for node in [a, i, c] {
+            assert_eq!(declared_invoker_popover(&dom, node).unwrap(), Some(p));
+        }
+        // A custom command, a disabled control, a manual popover and an
+        // element that is no invoker name nothing.
+        for node in [d, e, f, s] {
+            assert_eq!(declared_invoker_popover(&dom, node).unwrap(), None);
+        }
     }
 
     #[test]
@@ -1551,6 +1714,47 @@ mod tests {
         assert!(invoke(scope, &state, node).unwrap());
         let source = v8::String::new(scope, "document.getElementById('p').matches(':popover-open')").unwrap();
         assert!(v8::Script::compile(scope, source, None).unwrap().run(scope).unwrap().is_true());
+    }
+    #[test]
+    fn popover_attribute_state_change_hides_with_events_and_invalid_reflects_manual() {
+        super::super::tests::initialize_v8();
+        let parsed = html::parse("<body><div id='p' popover></div></body>");
+        let dom = Rc::new(RefCell::new(parsed.into_runtime().unwrap()));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let source=v8::String::new(scope,r#"
+            const p=document.getElementById('p');
+            globalThis.records=[];
+            p.addEventListener('beforetoggle',e=>records.push(e.oldState+'>'+e.newState+':'+p.matches(':popover-open')));
+            if(p.popover!=='auto')throw Error('empty value is auto');
+            p.showPopover();
+            p.setAttribute('popover','manual');
+            if(p.matches(':popover-open'))throw Error('a different state hides');
+            if(records.join()!=='closed>open:false,open>closed:true')throw Error(records.join());
+            p.showPopover();
+            p.setAttribute('popover','invalid');
+            if(!p.matches(':popover-open'))throw Error('manual to invalid keeps the state');
+            if(p.popover!=='manual')throw Error('invalid value reflects manual');
+            p.addEventListener('beforetoggle',e=>{if(e.newState==='closed')p.popover='hint';},{once:true});
+            p.popover='auto';
+            if(p.matches(':popover-open'))throw Error('change during beforetoggle still hides');
+            if(p.getAttribute('popover')!=='hint'||p.popover!=='hint')throw Error('value set in beforetoggle wins');
+            p.showPopover();
+            p.removeAttribute('popover');
+            if(p.matches(':popover-open'))throw Error('removal hides');
+            if(p.popover!==null)throw Error('missing value is null');
+            true
+        "#).unwrap();
+        assert!(
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .boolean_value(scope)
+        );
     }
     #[test]
     fn popover_native_state_reentrancy_and_coalesced_toggle_payload() {

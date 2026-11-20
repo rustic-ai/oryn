@@ -29,6 +29,16 @@ impl PendingDocumentPublication {
         }
     }
 }
+/// Stage of a live load publication (see `resume_document_publication`):
+/// 0-1 DOMContentLoaded, 2 waiting for the load barrier, 3-4 window load
+/// admitted and dispatching, 5-6 container load, 7 delivered.
+fn load_still_delayed(stage: Option<u8>, barrier: impl FnOnce() -> bool) -> bool {
+    match stage {
+        None | Some(0 | 1) => true,
+        Some(2) => barrier(),
+        Some(_) => false,
+    }
+}
 impl RustExecutableDocument {
     pub(super) fn settle_frame_navigation_executions(&mut self) {
         let settled = self
@@ -129,6 +139,29 @@ impl RustExecutableDocument {
                     .map(|retry| retry.saturating_duration_since(Instant::now()))
             })
             .min()
+    }
+    /// HTML "process the iframe attributes" / "navigate an iframe or frame":
+    /// a navigation started by the container's attributes replaces the entry
+    /// while the content document is not completely loaded. The answer is
+    /// sampled when the frame job is first taken, which is before this
+    /// checkpoint flushes document loads, and a document's load is dispatched
+    /// one or more page tasks after nothing delays it any more. A task that
+    /// was queued behind that load (a message relayed from a descendant's
+    /// load handler) therefore ran first here and saw an unloaded document.
+    /// The document counts as loaded for this rule once its load event is
+    /// admitted or nothing delays it; `None` and the DOMContentLoaded stages
+    /// are a document that is still being parsed.
+    pub(super) fn frame_attribute_navigation_load_stage(&self, realm: RealmId) -> Option<u8> {
+        self.document_publications
+            .get(&realm)
+            .filter(|pending| self.document_publication_live(realm, pending))
+            .map(|pending| pending.stage.get())
+    }
+    pub(super) fn frame_document_load_still_delayed(&self, realm: RealmId) -> bool {
+        !self.agent.host.realm_document_completely_loaded(realm)
+            && load_still_delayed(self.frame_attribute_navigation_load_stage(realm), || {
+                self.document_load_barrier(realm)
+            })
     }
     pub(super) fn queue_document_load(&mut self, realm: RealmId) -> Result<(), HostError> {
         if self.agent.host.realm_document_load_stopped(realm) {
@@ -690,6 +723,24 @@ fn lifecycle_failure(point: LifecycleFailure) -> Result<(), HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attribute_navigation_replaces_only_while_the_load_is_delayed() {
+        // No load publication yet, or DOMContentLoaded still being delivered.
+        for stage in [None, Some(0), Some(1)] {
+            assert!(load_still_delayed(stage, || false), "{stage:?}");
+        }
+        // Waiting at the load barrier: delayed exactly while it holds.
+        assert!(load_still_delayed(Some(2), || true));
+        assert!(!load_still_delayed(Some(2), || false));
+        // Load admitted, dispatching, container load, delivered: the barrier
+        // is not consulted again.
+        for stage in 3..=7 {
+            assert!(
+                !load_still_delayed(Some(stage), || panic!("barrier consulted")),
+                "{stage}"
+            );
+        }
+    }
     fn reset(page: &mut RustExecutableDocument, realm: RealmId) {
         page.pending_document_loads.remove(&realm);
         page.document_publications.remove(&realm);

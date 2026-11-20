@@ -59,6 +59,17 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
         self.lcx.base_direction = direction;
     }
 
+    /// Add bidi characters that are resolved as if they preceded the text
+    /// character at each byte index, without becoming part of the text.
+    ///
+    /// Entries at one index keep their order. They receive no glyph, cluster
+    /// or text offset; only the levels of the real characters are affected.
+    /// This setting belongs to this layout; subsequent builders start empty.
+    pub fn set_bidi_controls(&mut self, controls: &[(usize, char)]) {
+        self.lcx.bidi_controls.clear();
+        self.lcx.bidi_controls.extend_from_slice(controls);
+    }
+
     /// Set the callback which will be called as a first provider of line breaking decisions.
     ///
     /// See [`LineBreakOverrideFn`] for more details.
