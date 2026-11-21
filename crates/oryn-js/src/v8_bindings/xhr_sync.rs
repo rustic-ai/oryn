@@ -162,6 +162,9 @@ pub(super) fn request(
 /// A complete response collected through the caller's existing native authority.
 pub(super) struct Response {
     pub status: u16,
+    /// Status message: the reason phrase of a network response, `OK` for
+    /// data: and blob: URLs.
+    pub status_text: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -211,6 +214,7 @@ pub(super) fn fetch_request(
         None,
     )?;
     let PlatformHostResult::HttpStarted {
+        status_text,
         stream_id,
         status,
         url,
@@ -220,6 +224,7 @@ pub(super) fn fetch_request(
     else {
         return Err(exception("NetworkError"));
     };
+    let status_text = started_status_text(&url, status_text.as_deref());
     let mut body = Vec::new();
     loop {
         let chunk = custody.wait(
@@ -248,6 +253,7 @@ pub(super) fn fetch_request(
     }
     Ok(Response {
         status,
+        status_text,
         url,
         headers,
         body,
@@ -286,6 +292,7 @@ pub(super) fn send(
             let headers = vec![("content-type".into(), blob.media_type.clone())];
             return Ok(Response {
                 status: 200,
+                status_text: "OK".into(),
                 url: request.url,
                 headers,
                 body: blob.bytes.clone(),
@@ -310,16 +317,13 @@ pub(super) fn send(
         match result {
             Ok(Response {
                 status,
+                status_text,
                 url,
                 headers,
                 body,
             }) => {
                 xhr.status = status;
-                xhr.status_text = if url.starts_with("blob:") {
-                    "OK".into()
-                } else {
-                    String::new()
-                };
+                xhr.status_text = status_text;
                 xhr.response_url = url;
                 xhr.response_total = headers
                     .iter()
@@ -384,6 +388,7 @@ mod tests {
                         Ok(PlatformHostResult::HttpStarted {
                             timing: None,
                             internal_response: None,
+                            status_text: None,
                             response_type: None,
                             upload: None,
                             cors_filtered: false,

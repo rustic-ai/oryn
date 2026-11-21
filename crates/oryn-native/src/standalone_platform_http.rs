@@ -990,6 +990,9 @@ impl Engine {
             );
             return Ok(PlatformHostResult::HttpStarted {
                 timing: Some(Box::new(timing)),
+                // This adapter runs inside the page worker over the broker
+                // IPC, which never carries a status message.
+                status_text: None,
                 internal_response,
                 response_type,
                 upload: upload.map(|upload| PlatformUploadProgress {

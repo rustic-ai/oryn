@@ -7610,7 +7610,12 @@ for(const name of ['Blob','File','FormData','Headers','AbortSignal','AbortContro
 const __oryn_time_origin=__oryn_performance_time_origin;
 const __oryn_now=__oryn_performance_now;
 // Performance and its resource timeline are installed by native bindings.
-globalThis.navigator=Object.freeze(Object.assign(globalThis.navigator||{},{userAgent:'Oryn/0.1',appVersion:'Oryn/0.1',platform:'MacIntel',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,cookieEnabled:true,hardwareConcurrency:1,maxTouchPoints:0}));
+// NavigatorID. userAgent is oryn_common::http_headers::DEFAULT_USER_AGENT (the
+// value of the default User-Agent request header) and appVersion is derived
+// from it; a unit test keeps both equal to the Rust constant. The value selects
+// the Gecko navigator compatibility mode: productSub "20100101", vendor "",
+// plus taintEnabled() and oscpu (the empty string is allowed).
+globalThis.navigator=Object.freeze(Object.assign(globalThis.navigator||{},{userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Oryn/0.1',appVersion:'5.0 (Macintosh; Intel Mac OS X 10_15_7) Oryn/0.1',appCodeName:'Mozilla',appName:'Netscape',product:'Gecko',productSub:'20100101',vendor:'',vendorSub:'',oscpu:'',taintEnabled(){return false},platform:'MacIntel',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,cookieEnabled:true,hardwareConcurrency:1,maxTouchPoints:0}));
 // queueMicrotask is native (host.rs); this only covers a realm without it.
 if(typeof globalThis.queueMicrotask!=='function')globalThis.queueMicrotask=callback=>Promise.resolve().then(callback);
 globalThis.__oryn_console=[];
@@ -7737,6 +7742,18 @@ mod native_idb_bootstrap_controls {
         assert!(!RUST_RUNTIME_GLOBALS.contains("indexedDB.open="));
         assert!(!RUST_RUNTIME_GLOBALS.contains("indexedDB.cmp="));
         assert!(RUST_RUNTIME_GLOBALS.contains("'fetch','indexedDB']"));
+    }
+
+    #[test]
+    fn window_navigator_identity_is_the_default_user_agent_in_gecko_mode() {
+        let user_agent = oryn_common::http_headers::DEFAULT_USER_AGENT;
+        let app_version = oryn_common::http_headers::navigator_app_version(user_agent);
+        assert!(app_version.starts_with("5.0 ("));
+        let identity = format!(
+            "{{userAgent:'{user_agent}',appVersion:'{app_version}',appCodeName:'Mozilla',appName:'Netscape',product:'Gecko',productSub:'20100101',vendor:'',vendorSub:'',oscpu:'',taintEnabled(){{return false}},platform:'MacIntel',"
+        );
+        assert!(RUST_RUNTIME_GLOBALS.contains(&identity), "{identity}");
+        assert_eq!(RUST_RUNTIME_GLOBALS.matches("userAgent:").count(), 1);
     }
 }
 
@@ -29034,6 +29051,22 @@ mod tests {
             )
             .unwrap(),
             "onetwo|onetwo|true|2|true|0|right"
+        );
+    }
+
+    #[test]
+    fn navigator_identity_is_the_default_user_agent_in_gecko_compatibility_mode() {
+        let mut page = RustExecutableDocument::load("<main></main>").unwrap();
+        let user_agent = oryn_common::http_headers::DEFAULT_USER_AGENT;
+        assert_eq!(
+            page.evaluate(
+                "[navigator.userAgent,navigator.appVersion,navigator.appCodeName,navigator.appName,navigator.product,navigator.productSub,navigator.vendor,navigator.vendorSub,navigator.oscpu,String(navigator.taintEnabled()),navigator.platform].join('|')"
+            )
+            .unwrap(),
+            format!(
+                "{user_agent}|{}|Mozilla|Netscape|Gecko|20100101||||false|MacIntel",
+                oryn_common::http_headers::navigator_app_version(user_agent)
+            )
         );
     }
 

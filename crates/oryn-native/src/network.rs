@@ -1135,6 +1135,21 @@ impl<B> CookieBroker<B> {
 
     fn prepare(&self, mut request: NetworkRequest) -> Result<(NetworkRequest, Url), NetworkError> {
         crate::fetch_metadata::apply(&mut request)?;
+        // Fetch "HTTP-network-or-cache fetch": a request without `User-Agent`
+        // gets the default value, after the Fetch metadata headers and above
+        // the HTTP cache, so `Vary: User-Agent` sees the value that is sent.
+        // A value set by script is kept. Not an author header: CORS preflight
+        // decisions are made before this adapter.
+        if !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        {
+            request.headers.push((
+                "user-agent".into(),
+                oryn_common::http_headers::DEFAULT_USER_AGENT.into(),
+            ));
+        }
         let url = Url::parse(&request.url)
             .map_err(|error| NetworkError::InvalidUrl(error.to_string()))?;
         let mut context = request.security.clone();
@@ -1341,6 +1356,7 @@ impl<B> MemoryCachingBroker<B> {
             timing: Some(oryn_net::TransportTiming {
                 encoded_body_size: entry.encoded_body_size,
                 delivery: oryn_common::transport_timing::ResponseDelivery::LocalCache,
+                reason_phrase: entry.reason_phrase.clone(),
                 ..Default::default()
             }),
             request_id: request.request_id,
@@ -1377,6 +1393,7 @@ impl<B> MemoryCachingBroker<B> {
             self.key(request),
             CacheEntry {
                 encoded_body_size: None,
+                reason_phrase: None,
                 status,
                 headers: cache_representation_headers(headers),
                 body,
@@ -1399,6 +1416,10 @@ impl<B> MemoryCachingBroker<B> {
                 .timing
                 .as_ref()
                 .and_then(|timing| timing.encoded_body_size);
+            entry.reason_phrase = response
+                .timing
+                .as_ref()
+                .and_then(|timing| timing.reason_phrase.clone());
             cache.insert(key, entry);
         }
     }
@@ -1734,6 +1755,7 @@ impl<B> PersistentCachingBroker<B> {
             timing: Some(oryn_net::TransportTiming {
                 encoded_body_size: entry.encoded_body_size,
                 delivery: oryn_common::transport_timing::ResponseDelivery::LocalCache,
+                reason_phrase: entry.reason_phrase.clone(),
                 ..Default::default()
             }),
             request_id: request.request_id,
@@ -1768,6 +1790,7 @@ impl<B> PersistentCachingBroker<B> {
             self.key(request),
             CacheEntry {
                 encoded_body_size: None,
+                reason_phrase: None,
                 status,
                 headers: cache_representation_headers(headers),
                 body,
@@ -2147,13 +2170,7 @@ impl<B: NetworkBroker> NetworkBroker for MemoryCachingBroker<B> {
         {
             let timing = response.timing.take();
             response = revalidated_response(request.request_id, entry, &response.headers);
-            response.timing = validated_cache_timing_with_size(
-                timing,
-                response
-                    .timing
-                    .as_ref()
-                    .and_then(|timing| timing.encoded_body_size),
-            );
+            response.timing = revalidated_cache_timing(timing, response.timing.as_ref());
         }
         self.store(&request, &response);
         Ok(response)
@@ -2198,13 +2215,7 @@ impl<B: NetworkBroker> NetworkBroker for MemoryCachingBroker<B> {
                     .as_ref()
                     .and_then(|timing| timing.encoded_body_size)
                     .map(|bytes| Arc::new(std::sync::atomic::AtomicU64::new(bytes))),
-                timing: validated_cache_timing_with_size(
-                    response.timing.take(),
-                    merged
-                        .timing
-                        .as_ref()
-                        .and_then(|timing| timing.encoded_body_size),
-                ),
+                timing: revalidated_cache_timing(response.timing.take(), merged.timing.as_ref()),
                 request_id: merged.request_id,
                 status: merged.status,
                 headers: merged.headers,
@@ -2220,7 +2231,13 @@ impl<B: NetworkBroker> NetworkBroker for MemoryCachingBroker<B> {
                     .content_length
                     .is_none_or(|length| length <= self.max_entry_bytes)
             });
-        let (key, entry) = candidate.unzip();
+        let (key, mut entry) = candidate.unzip();
+        if let Some(entry) = entry.as_mut() {
+            entry.reason_phrase = response
+                .timing
+                .as_ref()
+                .and_then(|timing| timing.reason_phrase.clone());
+        }
         Ok(NetworkStreamResponse {
             response_policy: response.response_policy,
             encoded_bytes: response.encoded_bytes.clone(),
@@ -2268,6 +2285,7 @@ impl<B: NetworkBroker> NetworkBroker for MemoryCachingBroker<B> {
             while let Some(event) = operation.next_event().await {
                 match &event {
                     NetworkEvent::Headers {
+                        timing,
                         status,
                         headers,
                         content_length,
@@ -2282,6 +2300,9 @@ impl<B: NetworkBroker> NetworkBroker for MemoryCachingBroker<B> {
                                 cache_freshness_ms(headers).and_then(|freshness_lifetime_ms| {
                                     cache_vary(headers, &request_headers).map(|vary| CacheEntry {
                                         encoded_body_size: None,
+                                        reason_phrase: timing
+                                            .as_ref()
+                                            .and_then(|timing| timing.reason_phrase.clone()),
                                         status: *status,
                                         headers: cache_representation_headers(headers),
                                         body: Vec::new(),
@@ -2357,13 +2378,7 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
         {
             let timing = response.timing.take();
             response = revalidated_response(request.request_id, entry, &response.headers);
-            response.timing = validated_cache_timing_with_size(
-                timing,
-                response
-                    .timing
-                    .as_ref()
-                    .and_then(|timing| timing.encoded_body_size),
-            );
+            response.timing = revalidated_cache_timing(timing, response.timing.as_ref());
         }
         if let Some((key, mut entry)) = self.entry(
             &request,
@@ -2375,6 +2390,10 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
                 .timing
                 .as_ref()
                 .and_then(|timing| timing.encoded_body_size);
+            entry.reason_phrase = response
+                .timing
+                .as_ref()
+                .and_then(|timing| timing.reason_phrase.clone());
             self.store.insert(key, entry)?;
         }
         Ok(response)
@@ -2421,13 +2440,7 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
                     .as_ref()
                     .and_then(|timing| timing.encoded_body_size)
                     .map(|bytes| Arc::new(std::sync::atomic::AtomicU64::new(bytes))),
-                timing: validated_cache_timing_with_size(
-                    response.timing.take(),
-                    merged
-                        .timing
-                        .as_ref()
-                        .and_then(|timing| timing.encoded_body_size),
-                ),
+                timing: revalidated_cache_timing(response.timing.take(), merged.timing.as_ref()),
                 request_id: merged.request_id,
                 status: merged.status,
                 headers: merged.headers,
@@ -2443,7 +2456,13 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
                     .content_length
                     .is_none_or(|length| length <= self.store.max_entry_bytes)
             });
-        let (key, entry) = candidate.unzip();
+        let (key, mut entry) = candidate.unzip();
+        if let Some(entry) = entry.as_mut() {
+            entry.reason_phrase = response
+                .timing
+                .as_ref()
+                .and_then(|timing| timing.reason_phrase.clone());
+        }
         Ok(NetworkStreamResponse {
             response_policy: response.response_policy,
             encoded_bytes: response.encoded_bytes.clone(),
@@ -2491,6 +2510,7 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
             while let Some(event) = operation.next_event().await {
                 match &event {
                     NetworkEvent::Headers {
+                        timing,
                         status,
                         headers,
                         content_length,
@@ -2504,6 +2524,9 @@ impl<B: NetworkBroker> NetworkBroker for PersistentCachingBroker<B> {
                                 cache_freshness_ms(headers).and_then(|freshness_lifetime_ms| {
                                     cache_vary(headers, &request_headers).map(|vary| CacheEntry {
                                         encoded_body_size: None,
+                                        reason_phrase: timing
+                                            .as_ref()
+                                            .and_then(|timing| timing.reason_phrase.clone()),
                                         status: *status,
                                         headers: cache_representation_headers(headers),
                                         body: Vec::new(),
@@ -2857,6 +2880,34 @@ fn validated_cache_timing_with_size(
     timing.encoded_body_size = encoded_body_size;
     validated_cache_timing(Some(timing))
 }
+/// Takes the status message out of a transport snapshot that is about to be
+/// attached to a response head for a worker, and returns it only when the head
+/// is a fetch()/XHR response the requester may read (`readable`: not filtered
+/// opaque or opaque-redirect, not another kind of resource load). The snapshot
+/// never keeps it. The bound and grammar are checked again on the way out.
+pub(crate) fn take_readable_status_message(
+    transport: &mut Option<oryn_net::TransportTiming>,
+    readable: bool,
+) -> Option<String> {
+    transport
+        .as_mut()
+        .and_then(|timing| timing.reason_phrase.take())
+        .filter(|reason| readable && oryn_common::transport_timing::valid_reason_phrase(reason))
+}
+/// Timing of a stored response served after a 304: the transport phases of the
+/// conditional request, with the size and status message of the stored
+/// response (the 304's own reason phrase does not describe it).
+fn revalidated_cache_timing(
+    network: Option<oryn_net::TransportTiming>,
+    stored: Option<&oryn_net::TransportTiming>,
+) -> Option<oryn_net::TransportTiming> {
+    let mut timing = validated_cache_timing_with_size(
+        network,
+        stored.and_then(|timing| timing.encoded_body_size),
+    )?;
+    timing.reason_phrase = stored.and_then(|timing| timing.reason_phrase.clone());
+    Some(timing)
+}
 fn validated_cache_timing(
     timing: Option<oryn_net::TransportTiming>,
 ) -> Option<oryn_net::TransportTiming> {
@@ -2893,6 +2944,7 @@ fn revalidated_response(
         response_policy: None,
         timing: validated_cache_timing(Some(oryn_net::TransportTiming {
             encoded_body_size: entry.encoded_body_size,
+            reason_phrase: entry.reason_phrase.clone(),
             ..Default::default()
         })),
         request_id,
@@ -2921,7 +2973,7 @@ fn revalidation_operation(
                     Some(NetworkEvent::Failed{request_id,error})=>{let _=sender.send(NetworkEvent::Failed{request_id,error}).await;return},
                     _=>{let _=sender.send(NetworkEvent::Failed{request_id,error:"invalid conditional response body".into()}).await;return},
                 }}
-                let mut response=revalidated_response(request_id,entry,&headers);response.timing=validated_cache_timing_with_size(timing.map(|timing|*timing),response.timing.as_ref().and_then(|timing|timing.encoded_body_size));operation=operation_from_response(response);
+                let mut response=revalidated_response(request_id,entry,&headers);response.timing=revalidated_cache_timing(timing.map(|timing|*timing),response.timing.as_ref());operation=operation_from_response(response);
             }
             other=>{if sender.send(other).await.is_err(){return}}
         }
@@ -4404,7 +4456,12 @@ fn encode_network_event(event: NetworkEvent) -> EncodedNetworkEvent {
             upload,
         } => EncodedNetworkEvent::Headers {
             response_policy: response_policy.map(|token| token.as_str().to_owned()),
-            timing,
+            // This encoder writes to a page worker for every kind of request
+            // it makes. The status message stays in the parent.
+            timing: timing.map(|mut timing| {
+                timing.reason_phrase = None;
+                timing
+            }),
             request_id,
             status,
             headers: sanitize_parent_response_headers(headers),
@@ -5399,6 +5456,68 @@ mod tests {
     }
 
     #[test]
+    fn default_user_agent_is_appended_above_the_cache_unless_the_request_has_one() {
+        struct Fixture {
+            seen: Arc<Mutex<Vec<NetworkRequest>>>,
+        }
+        impl NetworkBroker for Fixture {
+            fn send(&self, request: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+                self.seen.lock().unwrap().push(request.clone());
+                Ok(NetworkResponse {
+                    response_policy: None,
+                    timing: None,
+                    request_id: request.request_id,
+                    status: 200,
+                    headers: vec![
+                        ("cache-control".into(), "public, max-age=60".into()),
+                        ("vary".into(), "User-Agent".into()),
+                    ],
+                    body: b"cached".to_vec(),
+                })
+            }
+        }
+        fn agents(request: &NetworkRequest) -> Vec<&str> {
+            request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let broker = CookieBroker::new(
+            MemoryCachingBroker::new(Fixture { seen: seen.clone() }, "context-ua", 8, 1024, 512),
+            ContextCookieStore::memory(),
+        );
+        // No User-Agent on the request: the default value is sent, once.
+        assert_eq!(
+            broker
+                .send(request("https://example.test/agent"))
+                .unwrap()
+                .body,
+            b"cached"
+        );
+        // The same request again is served by the cache: the variant stored
+        // under `Vary: User-Agent` was keyed with the default value.
+        let mut again = request("https://example.test/agent");
+        again.request_id = 2;
+        assert_eq!(broker.send(again).unwrap().request_id, 2);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // A value set by script is kept, not duplicated, and is another variant.
+        let mut authored = request("https://example.test/agent");
+        authored.request_id = 3;
+        authored.headers.push(("User-Agent".into(), "TEST".into()));
+        broker.send(authored).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            agents(&seen[0]),
+            vec![oryn_common::http_headers::DEFAULT_USER_AGENT]
+        );
+        assert_eq!(agents(&seen[1]), vec!["TEST"]);
+    }
+
+    #[test]
     fn cookie_broker_applies_same_site_before_transport_and_hides_set_cookie() {
         struct CookieFixture {
             requests: Arc<Mutex<Vec<NetworkRequest>>>,
@@ -5947,6 +6066,7 @@ mod tests {
     fn conditional_cache_merge_preserves_repeated_policy_headers_and_cookie_custody() {
         let entry = CacheEntry {
             encoded_body_size: None,
+            reason_phrase: None,
             status: 200,
             headers: vec![
                 ("set-cookie".into(), "old=1".into()),
@@ -6136,6 +6256,189 @@ mod tests {
         broker.send(input.clone()).unwrap();
         input.security.fetch_cache = Mode::OnlyIfCached;
         assert!(broker.send(input).is_err());
+    }
+    #[test]
+    fn status_message_reaches_a_worker_only_on_a_readable_head() {
+        let snapshot = |reason: &str| {
+            Some(oryn_net::TransportTiming {
+                reason_phrase: Some(reason.into()),
+                next_hop_protocol: "http/1.1".into(),
+                ..Default::default()
+            })
+        };
+        // Readable fetch/XHR head: the phrase moves from the snapshot to the head.
+        let mut transport = snapshot("UNICORNSWIN");
+        assert_eq!(
+            take_readable_status_message(&mut transport, true).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        assert_eq!(transport.as_ref().unwrap().reason_phrase, None);
+        assert_eq!(transport.as_ref().unwrap().next_hop_protocol, "http/1.1");
+        // Filtered response or another kind of load: dropped, and not kept.
+        let mut transport = snapshot("UNICORNSWIN");
+        assert_eq!(take_readable_status_message(&mut transport, false), None);
+        assert_eq!(transport.as_ref().unwrap().reason_phrase, None);
+        // Outside the grammar or over the bound: dropped even when readable.
+        for reason in [
+            "a\r\nb".to_owned(),
+            "\u{100}".to_owned(),
+            "a".repeat(oryn_common::transport_timing::MAX_REASON_PHRASE_BYTES + 1),
+        ] {
+            let mut transport = snapshot(&reason);
+            assert_eq!(take_readable_status_message(&mut transport, true), None);
+            assert_eq!(transport.as_ref().unwrap().reason_phrase, None);
+        }
+        // HTTP/2 and non-network deliveries have none.
+        let mut transport = Some(oryn_net::TransportTiming::default());
+        assert_eq!(take_readable_status_message(&mut transport, true), None);
+        assert_eq!(take_readable_status_message(&mut None, true), None);
+
+        // The broker IPC to a page worker never carries it, for any request.
+        let encoded = encode_network_event(NetworkEvent::Headers {
+            response_policy: None,
+            timing: snapshot("UNICORNSWIN").map(Box::new),
+            request_id: 27,
+            status: 200,
+            headers: Vec::new(),
+            content_length: Some(0),
+            upload: None,
+        });
+        let wire = serde_json::to_string(&encoded).unwrap();
+        assert!(!wire.contains("UNICORNSWIN"), "{wire}");
+        let EncodedNetworkEvent::Headers {
+            timing: Some(timing),
+            ..
+        } = encoded
+        else {
+            panic!("headers event");
+        };
+        assert_eq!(timing.reason_phrase, None);
+        assert_eq!(timing.next_hop_protocol, "http/1.1");
+
+        // Timing metadata serialized for a worker never carries it either.
+        let metadata = oryn_js::platform::ResourceTimingMetadata {
+            server_timing: Vec::new(),
+            response_end_micros: None,
+            navigation_phases: None,
+            producer_clock_micros: None,
+            decoded_body_size: None,
+            origin: String::new(),
+            hops: Vec::new(),
+            transport: snapshot("UNICORNSWIN"),
+            allow_details: true,
+            response_status: 200,
+            response_start_micros: 0,
+            encoded_body_size: None,
+            content_type: String::new(),
+        };
+        let wire = serde_json::to_string(&metadata).unwrap();
+        assert!(!wire.contains("UNICORNSWIN"), "{wire}");
+        let decoded: oryn_js::platform::ResourceTimingMetadata =
+            serde_json::from_str(&wire).unwrap();
+        let transport = decoded.transport.unwrap();
+        assert_eq!(transport.reason_phrase, None);
+        assert_eq!(transport.next_hop_protocol, "http/1.1");
+    }
+    #[test]
+    fn cached_and_revalidated_responses_keep_the_stored_reason_phrase() {
+        use oryn_js::platform::FetchCacheMode as Mode;
+        struct ReasonFixture;
+        impl NetworkBroker for ReasonFixture {
+            fn send(&self, request: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+                let conditional =
+                    response_header(&request.headers, "if-none-match") == Some("\"native\"");
+                Ok(NetworkResponse {
+                    response_policy: None,
+                    timing: Some(oryn_net::TransportTiming {
+                        reason_phrase: Some(
+                            if conditional {
+                                "Not Modified"
+                            } else {
+                                "UNICORNSWIN"
+                            }
+                            .into(),
+                        ),
+                        ..Default::default()
+                    }),
+                    request_id: request.request_id,
+                    status: if conditional { 304 } else { 200 },
+                    headers: vec![
+                        ("cache-control".into(), "max-age=0".into()),
+                        ("etag".into(), "\"native\"".into()),
+                    ],
+                    body: if conditional {
+                        Vec::new()
+                    } else {
+                        b"representation".to_vec()
+                    },
+                })
+            }
+        }
+        let reason = |timing: Option<&oryn_net::TransportTiming>| {
+            timing.and_then(|timing| timing.reason_phrase.clone())
+        };
+        let broker = MemoryCachingBroker::new(ReasonFixture, "reason-phrase", 8, 8192, 1024);
+        // Collected response: network, then local cache, then 304 revalidation.
+        let mut input = request("https://example.test/reason");
+        let network = broker.send(input.clone()).unwrap();
+        assert_eq!(
+            reason(network.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        input.security.fetch_cache = Mode::ForceCache;
+        let cached = broker.send(input.clone()).unwrap();
+        assert_eq!(
+            cached.timing.as_ref().unwrap().delivery,
+            oryn_common::transport_timing::ResponseDelivery::LocalCache
+        );
+        assert_eq!(
+            reason(cached.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        let cached = broker.start_stream(input.clone()).unwrap();
+        assert_eq!(
+            reason(cached.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        input.security.fetch_cache = Mode::NoCache;
+        let revalidated = broker.send(input.clone()).unwrap();
+        assert_eq!(revalidated.status, 200);
+        assert_eq!(
+            revalidated.timing.as_ref().unwrap().delivery,
+            oryn_common::transport_timing::ResponseDelivery::ValidatedCache
+        );
+        assert_eq!(
+            reason(revalidated.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        let revalidated =
+            collect_operation_bounded(&broker, input.clone(), Duration::from_secs(2), 1024)
+                .unwrap();
+        assert_eq!(revalidated.status, 200);
+        assert_eq!(
+            reason(revalidated.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        // A response stored while it is streamed keeps its reason phrase too.
+        let mut input = request("https://example.test/reason-stream");
+        let mut stream = broker.start_stream(input.clone()).unwrap();
+        assert_eq!(
+            reason(stream.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
+        let mut body = Vec::new();
+        stream.body.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"representation");
+        input.security.fetch_cache = Mode::ForceCache;
+        let cached = broker.send(input).unwrap();
+        assert_eq!(
+            cached.timing.as_ref().unwrap().delivery,
+            oryn_common::transport_timing::ResponseDelivery::LocalCache
+        );
+        assert_eq!(
+            reason(cached.timing.as_ref()).as_deref(),
+            Some("UNICORNSWIN")
+        );
     }
     #[test]
     fn persistent_native_cache_revalidation_preserves_representation() {
@@ -6962,6 +7265,7 @@ mod stale_revalidation_tests {
         let now = unix_time_ms();
         let mut entry = CacheEntry {
             encoded_body_size: None,
+            reason_phrase: None,
             status: 200,
             headers: vec![
                 (
@@ -8030,6 +8334,7 @@ mod encoded_timing_tests {
         };
         let entry = CacheEntry {
             encoded_body_size: None,
+            reason_phrase: None,
             status: 200,
             headers: Vec::new(),
             body: b"partial".to_vec(),
@@ -8068,6 +8373,7 @@ mod encoded_timing_tests {
         };
         let entry = CacheEntry {
             encoded_body_size: None,
+            reason_phrase: None,
             status: 200,
             headers: Vec::new(),
             body: Vec::new(),

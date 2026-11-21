@@ -1854,6 +1854,9 @@ pub enum ContextServiceResponse {
         status: u16,
         headers: Vec<(String, String)>,
         total_bytes: Option<usize>,
+        /// See `PlatformHostResult::HttpStarted::status_text`.
+        #[serde(default)]
+        status_text: Option<String>,
     },
     HttpStreamChunk {
         encoded_body_size: Option<u64>,
@@ -2998,6 +3001,9 @@ impl ContextLocalNavigationLease {
 pub(crate) struct ContextFrameResponseLease {
     ticket: script_cleanup_custody::Ticket,
     page: PageId,
+    // Worker-side owner kept exactly as long as the response stream: dropped
+    // at end of body, at cancellation, or with the lease.
+    held: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 #[cfg(any(test, feature = "v8-host"))]
 impl ContextFrameResponseLease {
@@ -3009,15 +3015,36 @@ impl ContextFrameResponseLease {
                 policy: policy.into(),
             });
     }
+    /// Keep `owner` until this response stream is released. One owner per
+    /// lease, given before the lease is shared with the stream's reader.
+    pub(crate) fn hold_until_released(&self, owner: Box<dyn std::any::Any + Send>) {
+        let replaced = self
+            .held
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(owner);
+        drop(replaced);
+    }
+    fn release_held(&self) {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(held);
+    }
     pub(crate) fn cancel(&self) {
         self.ticket.cancel();
+        self.release_held();
     }
     pub(crate) fn finish(&self) {
         self.ticket.finish_if_not_cancelled();
+        self.release_held();
     }
     /// Selected EOF ends IO activity but keeps original Document cancellation.
     pub(crate) fn finish_support_network_activity(&self) {
         self.ticket.finish_network_activity();
+        self.release_held();
     }
 }
 #[cfg(any(test, feature = "v8-host"))]
@@ -3289,7 +3316,11 @@ impl SharedContextClient {
         ticket
             .track_network_activity()
             .map_err(RuntimeError::ContextService)?;
-        Ok(Arc::new(ContextFrameResponseLease { ticket, page }))
+        Ok(Arc::new(ContextFrameResponseLease {
+            ticket,
+            page,
+            held: Mutex::new(None),
+        }))
     }
     #[cfg(feature = "v8-host")]
     pub(crate) fn reserve_http_cancellation(
@@ -7940,7 +7971,8 @@ impl ParentContextService {
                     ));
                 }
                 // A refusal is not an error: the caller's focus() returns
-                // without raising the page and without a focus event.
+                // without raising the page. Only the active opener of the
+                // target raises it (focus_authority.rs).
                 if !self.context_owner()?.activate_page_from_creator(
                     source_page_id,
                     &creator,
@@ -7948,7 +7980,7 @@ impl ParentContextService {
                     expected,
                 )? {
                     return Ok(ContextServiceResponse::PageDenied {
-                        reason: "page is not the active page".into(),
+                        reason: "script may not raise this page".into(),
                     });
                 }
                 Ok(ContextServiceResponse::PageActivated {
@@ -10275,6 +10307,16 @@ impl ParentContextService {
         } else {
             None
         };
+        // The status message leaves the transport snapshot here. Only a
+        // fetch()/XHR response the requester may read carries it, on its head.
+        let status_text = crate::network::take_readable_status_message(
+            &mut transport_timing,
+            response_type.is_none()
+                && !service_handled
+                && !preload
+                && !xslt
+                && destination == crate::csp::CspDestination::Connect,
+        );
         let retained_encoded_body_size = transport_timing
             .as_ref()
             .and_then(|timing| timing.encoded_body_size);
@@ -10362,6 +10404,7 @@ impl ParentContextService {
         target.set_fragment(None);
         Ok(ContextServiceResponse::HttpStreamStarted {
             timing,
+            status_text,
             internal_response,
             response_type,
             upload: request_upload,
@@ -13463,6 +13506,13 @@ impl ParentContextService {
             origin
                 .parse()
                 .map_err(|error| RuntimeError::Network(format!("invalid Origin: {error}")))?,
+        );
+        // The handshake is a Fetch request and carries the default User-Agent.
+        request.headers_mut().insert(
+            "user-agent",
+            oryn_common::http_headers::DEFAULT_USER_AGENT
+                .parse()
+                .map_err(|error| RuntimeError::Network(format!("invalid User-Agent: {error}")))?,
         );
         if let Some(cookie) = self.context_owner()?.cookie_header_for_creator(
             page_id,

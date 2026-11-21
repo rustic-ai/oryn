@@ -370,6 +370,26 @@ fn encode_header_fields(
     }
     Ok(headers)
 }
+/// Status message of a received response. HTTP/1 carries a reason phrase:
+/// hyper keeps the received bytes only when they differ from the canonical
+/// phrase of the status code, so their absence means the canonical phrase was
+/// sent. Later protocol versions have no reason phrase.
+fn response_reason_phrase(
+    version: reqwest::Version,
+    status: reqwest::StatusCode,
+    received: Option<&[u8]>,
+) -> Option<String> {
+    if !matches!(
+        version,
+        reqwest::Version::HTTP_09 | reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11
+    ) {
+        return None;
+    }
+    match received {
+        Some(bytes) => oryn_common::transport_timing::decode_reason_phrase(bytes),
+        None => status.canonical_reason().map(str::to_owned),
+    }
+}
 fn decode_header_fields(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -559,6 +579,11 @@ impl HttpTransport for RustlsTransport {
                 _ => "",
             }
             .into(),
+            reason_phrase: response_reason_phrase(
+                response.version(),
+                response.status(),
+                response.reason_phrase(),
+            ),
         };
         let status = response.status().as_u16();
         let headers = decode_header_fields(response.headers());
@@ -2374,6 +2399,101 @@ mod tests {
             request.contains("\r\nconnection: keep-alive\r\n"),
             "request did not carry the HTTP/1 connection header:\n{request}"
         );
+    }
+
+    #[test]
+    fn reason_phrase_follows_the_protocol_version_and_the_received_bytes() {
+        use reqwest::{StatusCode, Version};
+        // hyper records nothing when the canonical phrase was received.
+        assert_eq!(
+            response_reason_phrase(Version::HTTP_11, StatusCode::OK, None).as_deref(),
+            Some("OK")
+        );
+        assert_eq!(
+            response_reason_phrase(Version::HTTP_10, StatusCode::NOT_MODIFIED, None).as_deref(),
+            Some("Not Modified")
+        );
+        assert_eq!(
+            response_reason_phrase(
+                Version::HTTP_11,
+                StatusCode::OK,
+                Some(b"UNICORNSWIN".as_slice())
+            )
+            .as_deref(),
+            Some("UNICORNSWIN")
+        );
+        assert_eq!(
+            response_reason_phrase(Version::HTTP_11, StatusCode::OK, Some(b"".as_slice()))
+                .as_deref(),
+            Some("")
+        );
+        // A status code without a canonical phrase and nothing recorded.
+        assert_eq!(
+            response_reason_phrase(Version::HTTP_11, StatusCode::from_u16(299).unwrap(), None),
+            None
+        );
+        // Bytes outside the reason-phrase grammar and over-long phrases are dropped.
+        assert_eq!(
+            response_reason_phrase(Version::HTTP_11, StatusCode::OK, Some(b"a\rb".as_slice())),
+            None
+        );
+        assert_eq!(
+            response_reason_phrase(
+                Version::HTTP_11,
+                StatusCode::OK,
+                Some([b'a'; 1025].as_slice())
+            ),
+            None
+        );
+        // HTTP/2 and HTTP/3 have no reason phrase.
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            assert_eq!(response_reason_phrase(version, StatusCode::OK, None), None);
+            assert_eq!(
+                response_reason_phrase(version, StatusCode::OK, Some(b"OK".as_slice())),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_transport_reports_the_received_reason_phrase() {
+        for (status_line, expected) in [
+            ("HTTP/1.1 200 OK", "OK"),
+            ("HTTP/1.1 200 UNICORNSWIN", "UNICORNSWIN"),
+            ("HTTP/1.1 404 Not Found", "Not Found"),
+            ("HTTP/1.1 200 ", ""),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = [0_u8; 4096];
+                let _ = stream.read(&mut bytes).unwrap();
+                stream
+                    .write_all(format!("{status_line}\r\ncontent-length: 0\r\n\r\n").as_bytes())
+                    .unwrap();
+            });
+            let transport = RustlsTransport::new(Duration::from_secs(2), 1024).unwrap();
+            let response = transport
+                .start(HttpRequest {
+                    dns_timing: None,
+                    operation_id: 1,
+                    method: "GET".into(),
+                    url: format!("http://{address}/status"),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    resolved_addrs: vec![address],
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                response.timing.reason_phrase.as_deref(),
+                Some(expected),
+                "{status_line:?}"
+            );
+            assert!(response.timing.valid_snapshot());
+            server.join().unwrap();
+        }
     }
 }
 

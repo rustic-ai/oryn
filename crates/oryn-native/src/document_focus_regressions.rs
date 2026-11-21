@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-async fn document_has_focus_tracks_foreground_visibility_and_script_activation() {
+async fn document_has_focus_tracks_foreground_visibility_and_refuses_script_self_raise() {
     let context = Browser::native_test_with_config(BrowserConfig::default()).new_context();
     let first = context.new_page();
     let second = context.new_page();
@@ -38,17 +38,24 @@ async fn document_has_focus_tracks_foreground_visibility_and_script_activation()
             .unwrap(),
         "true"
     );
+    // A root document cannot raise its own page over the active one.
     first.evaluate("window.focus()").await.unwrap();
+    assert_eq!(context.active_page().unwrap().page_id(), second.page_id());
     assert_eq!(
         first.evaluate("String(document.hasFocus())").await.unwrap(),
-        "true"
+        "false"
     );
     assert_eq!(
         second
             .evaluate("String(document.hasFocus())")
             .await
             .unwrap(),
-        "false"
+        "true"
+    );
+    context.activate_page(first.page_id()).unwrap();
+    assert_eq!(
+        first.evaluate("String(document.hasFocus())").await.unwrap(),
+        "true"
     );
     context
         .webdriver_set_visibility(first.page_id(), true)

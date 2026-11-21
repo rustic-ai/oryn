@@ -3800,10 +3800,13 @@ mod raw_v8 {
                     creator,
                     expected: None,
                 });
-            // A frame may not raise its own inactive page, but that refusal
-            // does not stop it from moving focus to a frame window inside
-            // the page. The page's root window is not focused this way, so
-            // the page gets no focus event while another page is active.
+            // PageActivated: the target's page is the active page (it was
+            // already, or its active opener raised it) and the window is
+            // focused below. PageDenied: the active page did not change. A
+            // document of the same page may still move focus to a frame
+            // window of that page. The root window of a page that is not
+            // active is left alone: focusing it would only dispatch a
+            // focus event on a Window the user is not in.
             let within_page = matches!(admitted, Ok(ContextServiceResponse::PageDenied { .. }))
                 && endpoint.page_id == source_endpoint.page_id
                 && context.get_slot::<FrameLifetime>().is_some();
@@ -17184,9 +17187,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                         stream_id,
                         status,
                         headers,
+                        status_text,
                         ..
                     } => Ok(PlatformHostResult::HttpStarted {
                         timing: timing.map(Box::new),
+                        status_text,
                         internal_response,
                         response_type,
                         upload: upload.map(|value| oryn_js::platform::PlatformUploadProgress {

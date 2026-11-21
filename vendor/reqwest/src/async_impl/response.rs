@@ -63,6 +63,15 @@ impl Response {
         self.res.version()
     }
 
+    /// Oryn: the HTTP/1 reason phrase bytes as received, when the server sent
+    /// one that differs from the canonical phrase of the status code (hyper
+    /// records nothing for the canonical phrase, and HTTP/2 and HTTP/3 have none).
+    pub fn reason_phrase(&self) -> Option<&[u8]> {
+        self.extensions()
+            .get::<hyper::ext::ReasonPhrase>()
+            .map(|reason| reason.as_bytes())
+    }
+
     /// Get the `Headers` of this `Response`.
     #[inline]
     pub fn headers(&self) -> &HeaderMap {

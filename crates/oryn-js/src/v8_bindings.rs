@@ -2964,6 +2964,7 @@ pub struct V8BindingState {
     control_modify_goal: RefCell<Option<ControlCaretGoal>>,
     control_event_tasks: RefCell<VecDeque<(NodeId, v8::Global<v8::Object>)>>,
     stylesheet_event_tasks: RefCell<VecDeque<stylesheet_event_task::Task>>,
+    style_block_updates: RefCell<stylesheet_event_task::Updates>,
     window_messages: RefCell<window_messages::Queue>,
     control_tasks_retired: ExecutionRetirement,
     execution_suspended: Cell<bool>,
@@ -5341,6 +5342,7 @@ impl V8BindingState {
                     status,
                     url,
                     headers,
+                    status_text,
                 }),
             ) => {
                 let publication = (|| -> Result<(), V8BindingError> {
@@ -5416,6 +5418,7 @@ impl V8BindingState {
                         );
                         Some(stream_object_id)
                     };
+                    let status_text = started_status_text(&url, status_text.as_deref());
                     let response_id = register_platform_object(
                         self,
                         PlatformObjectRecord::Response(ResponseRecord {
@@ -5426,7 +5429,7 @@ impl V8BindingState {
                                 if cors_filtered { "cors" } else { "basic" },
                                 crate::platform::FetchResponseType::as_str,
                             ),
-                            status_text: fetched_status_text(&url).into(),
+                            status_text,
                             redirected,
                             status,
                             url,
@@ -5508,6 +5511,7 @@ impl V8BindingState {
             (
                 PendingPlatformOperation::XhrStart { xhr_id, generation },
                 Ok(PlatformHostResult::HttpStarted {
+                    status_text,
                     upload,
                     stream_id,
                     status,
@@ -5542,6 +5546,7 @@ impl V8BindingState {
                     };
                     xhr.ready_state = 2;
                     xhr.status = status;
+                    xhr.status_text = started_status_text(&url, status_text.as_deref());
                     xhr.response_url = url;
                     xhr.response_total = headers
                         .iter()
@@ -16340,6 +16345,22 @@ fn fetched_status_text(url: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Status message of a response whose head the parent delivered: the data:
+/// URL rule, else the status message the parent put on the head (the HTTP/1
+/// reason phrase of the final response; absent for HTTP/2 and for service
+/// worker and other non-network deliveries). A filtered response arrives
+/// without a URL and has no status message. The bound and the reason-phrase
+/// grammar are checked again here, on the consumer side.
+fn started_status_text(url: &str, head: Option<&str>) -> String {
+    let local = fetched_status_text(url);
+    if !local.is_empty() || url.is_empty() {
+        return local.into();
+    }
+    head.filter(|reason| oryn_common::transport_timing::valid_reason_phrase(reason))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn visible_response_headers(mut headers: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -34565,7 +34586,8 @@ fn queue_control_select(
     Ok(())
 }
 
-/// Deliver a native stylesheet completion for the still-current owner revision.
+/// Queue a native stylesheet completion if the owner still has that source
+/// revision; once queued, the task is delivered even if the source changes.
 /// No author constructor or dispatchEvent property participates.
 pub fn queue_stylesheet_event(
     scope: &mut v8::PinScope,
@@ -34581,6 +34603,9 @@ pub fn queue_stylesheet_event(
         return Err(V8BindingError::Allocation("stylesheet event queue limit"));
     }
     let task = stylesheet_event_task::Task::new(state, node, revision, success)?;
+    if !task.admit(state, node) {
+        return Ok(());
+    }
     let mut queue = state.stylesheet_event_tasks.borrow_mut();
     queue
         .try_reserve(1)
@@ -48072,6 +48097,7 @@ fn prepare_dynamic_stylesheet_subtree(
                 .pending_dynamic_stylesheets
                 .borrow_mut()
                 .push_back(stylesheet);
+            stylesheet_event_task::style_block_updated(state, stylesheet, revision)?;
         }
     }
     Ok(())
@@ -53836,6 +53862,7 @@ fn owned_schema_publication_rejects_wrong_owner_before_any_mutation() {
                     PlatformHostResult::HttpStarted {
                         timing: None,
                         internal_response: None,
+                        status_text: None,
                         response_type: None,
                         upload: self.upload,
                         cors_filtered: self.cors_filtered,
@@ -56697,6 +56724,7 @@ fn owned_schema_publication_rejects_wrong_owner_before_any_mutation() {
                 result: Ok(PlatformHostResult::HttpStarted {
                     timing: None,
                     internal_response: None,
+                    status_text: None,
                     response_type: None,
                     upload: None,
                     cors_filtered: false,
@@ -56952,6 +56980,7 @@ fn owned_schema_publication_rejects_wrong_owner_before_any_mutation() {
                     result: Ok(PlatformHostResult::HttpStarted {
                         timing: None,
                         internal_response: None,
+                        status_text: None,
                         response_type: None,
                         upload: None,
                         cors_filtered: false,
@@ -64699,6 +64728,27 @@ target.srcdoc='raw';
         for url in ["", "data", "https://a.test/data:", "blob:https://a.test/id"] {
             assert_eq!(fetched_status_text(url), "", "{url}");
         }
+    }
+
+    #[test]
+    fn started_response_status_text_is_the_status_message_of_the_head() {
+        let url = "https://a.test/resource";
+        // No status message on the head: HTTP/2, service worker, other loads.
+        assert_eq!(started_status_text(url, None), "");
+        assert_eq!(started_status_text(url, Some("OK")), "OK");
+        // A non-canonical phrase is exposed as received.
+        assert_eq!(started_status_text(url, Some("UNICORNSWIN")), "UNICORNSWIN");
+        assert_eq!(started_status_text(url, Some("")), "");
+        // Not a ByteString reason phrase, or over the bound: dropped.
+        let long = "a".repeat(oryn_common::transport_timing::MAX_REASON_PHRASE_BYTES + 1);
+        for reason in ["a\r\nb", "\u{100}", long.as_str()] {
+            assert_eq!(started_status_text(url, Some(reason)), "");
+        }
+        let bound = "a".repeat(oryn_common::transport_timing::MAX_REASON_PHRASE_BYTES);
+        assert_eq!(started_status_text(url, Some(bound.as_str())), bound);
+        // A filtered response has no URL and no status message; data: is local.
+        assert_eq!(started_status_text("", Some("OK")), "");
+        assert_eq!(started_status_text("data:,x", Some("Created")), "OK");
     }
 
     #[test]

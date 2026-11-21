@@ -1,0 +1,14 @@
+{
+  "crate": "url",
+  "version": "2.5.8",
+  "registry": "crates.io",
+  "archive": "https://crates.io/api/v1/crates/url/2.5.8/download",
+  "sha256": "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed",
+  "upstream_vcs": {
+    "git": {
+      "sha1": "d6ea13c5f8e7e6e627f6390161b3e185bda5e5ce"
+    },
+    "path_in_vcs": "url"
+  },
+  "purpose": "URL Standard domain to ASCII for ASCII domains: lower-case only, no UTS 46 validation of xn-- labels. No other parser change."
+}

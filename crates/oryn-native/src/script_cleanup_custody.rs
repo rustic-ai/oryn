@@ -1051,6 +1051,56 @@ mod tests {
         assert!(changed.is_some_and(|at| at >= acknowledged));
     }
 
+    // The frame document gate's place travels with the lease: every way a
+    // response stream ends must drop it, and none may keep it.
+    #[test]
+    fn frame_lease_drops_its_held_owner_at_every_stream_release() {
+        struct Service;
+        impl ContextTransport for Service {
+            fn request(
+                &self,
+                _request: ContextServiceRequest,
+            ) -> Result<ContextServiceResponse, crate::RuntimeError> {
+                Ok(ContextServiceResponse::NetworkResultReleased)
+            }
+        }
+        let client = SharedContextClient(
+            Arc::new(Service),
+            None,
+            Default::default(),
+            Default::default(),
+            #[cfg(feature = "v8-host")]
+            None,
+        );
+        for release in 0..4 {
+            let owner = Arc::new(());
+            let lease = client
+                .reserve_frame_response(oryn_common::v3::PageId(72))
+                .unwrap();
+            lease.attach(18 + release, "prepared-frame-policy");
+            lease.hold_until_released(Box::new(owner.clone()));
+            assert_eq!(Arc::strong_count(&owner), 2);
+            match release {
+                // End of body.
+                0 => lease.finish(),
+                // Read error, deadline, abort, frame removal, retirement.
+                1 => lease.cancel(),
+                // End of body of a document kept by its native owner.
+                2 => lease.finish_support_network_activity(),
+                // The last owner of an undelivered response goes away.
+                _ => {}
+            }
+            if release < 3 {
+                assert_eq!(Arc::strong_count(&owner), 1);
+            }
+            drop(lease);
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
+        client
+            .drain_resource_teardown(Duration::from_secs(2))
+            .unwrap();
+    }
+
     #[test]
     fn abandoned_navigation_keeps_exact_stop_until_terminal_parent_ack() {
         use crate::navigation_control::{NavigationEvent, NavigationId, NavigationStop};

@@ -384,6 +384,13 @@ impl NativeAgentRuntime {
         let url = serde_json::to_string(&self.bootstrap.script_url).map_err(agent_error)?;
         let origin =
             serde_json::to_string(&self.bootstrap.origin.serialized).map_err(agent_error)?;
+        // navigator.userAgent is the default User-Agent request header value;
+        // appVersion is derived from it (HTML). Both are JSON string literals.
+        let user_agent = oryn_common::http_headers::DEFAULT_USER_AGENT;
+        let app_version =
+            serde_json::to_string(oryn_common::http_headers::navigator_app_version(user_agent))
+                .map_err(agent_error)?;
+        let user_agent = serde_json::to_string(user_agent).map_err(agent_error)?;
         let scope_name = match self.bootstrap.kind {
             AgentKind::Dedicated => "DedicatedWorkerGlobalScope",
             AgentKind::Shared => "SharedWorkerGlobalScope",
@@ -427,7 +434,7 @@ impl NativeAgentRuntime {
             globalThis.setInterval=(fn,delay=0,...args)=>{{fn=handler(fn,true);return fn===null?0:schedule(fn,delay,true,args)}};
             // NavigatorID / NavigatorLanguage / NavigatorOnLine /
             // NavigatorConcurrentHardware values, matching the Window bootstrap.
-            const identity={{appCodeName:'Mozilla',appName:'Netscape',appVersion:'Oryn/0.1',platform:'MacIntel',product:'Gecko',userAgent:'Oryn/0.1',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,hardwareConcurrency:1}};
+            const identity={{appCodeName:'Mozilla',appName:'Netscape',appVersion:{app_version},platform:'MacIntel',product:'Gecko',userAgent:{user_agent},language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,hardwareConcurrency:1}};
             const navigator=globalThis.navigator;
             for(const key of Object.keys(identity))Object.defineProperty(WorkerNavigator.prototype,key,{{get(){{if(this!==navigator)throw new TypeError('WorkerNavigator receiver');return identity[key]}},enumerable:true,configurable:true}});
             globalThis.clearTimeout=globalThis.clearInterval=id=>cancel(Number(id));
@@ -3349,6 +3356,21 @@ mod agent_runtime_tests {
                 runtime.host.evaluate_string("probe").unwrap(),
                 "replaced|function|1|string|Netscape|Gecko|false"
             );
+            // Same identity as the Window and as the User-Agent request header;
+            // the Window-only compatibility members are not exposed.
+            let user_agent = oryn_common::http_headers::DEFAULT_USER_AGENT;
+            assert_eq!(
+                runtime
+                    .host
+                    .evaluate_string(
+                        "[navigator.userAgent,navigator.appVersion,navigator.appCodeName,navigator.platform,'productSub' in navigator,'vendorSub' in navigator,'taintEnabled' in navigator,'oscpu' in navigator].join('|')"
+                    )
+                    .unwrap(),
+                format!(
+                    "{user_agent}|{}|Mozilla|MacIntel|false|false|false|false",
+                    oryn_common::http_headers::navigator_app_version(user_agent)
+                )
+            );
         }
         let mut service = inline(
             AgentKind::Service,
@@ -4189,6 +4211,7 @@ attempt(setInterval,()=>{});"#;
                             Ok(PlatformHostResult::HttpStarted {
                                 timing: None,
                                 internal_response: None,
+                                status_text: None,
                                 response_type: None,
                                 upload: None,
                                 cors_filtered: false,

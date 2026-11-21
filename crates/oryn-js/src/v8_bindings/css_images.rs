@@ -692,6 +692,7 @@ mod tests {
         Ok(PlatformHostResult::HttpStarted {
             timing: None,
             internal_response: None,
+            status_text: None,
             response_type: None,
             upload: None,
             cors_filtered: false,

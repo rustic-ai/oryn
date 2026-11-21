@@ -284,6 +284,7 @@ pub(super) fn create_state(
         control_modify_goal: RefCell::new(None),
         control_event_tasks: RefCell::new(VecDeque::new()),
         stylesheet_event_tasks: RefCell::new(VecDeque::new()),
+        style_block_updates: RefCell::default(),
         window_messages: RefCell::new(window_messages::Queue::new(context)),
         control_tasks_retired: ExecutionRetirement::default(),
         execution_suspended: Cell::new(false),

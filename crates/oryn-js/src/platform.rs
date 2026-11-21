@@ -430,7 +430,7 @@ pub struct ResourceTimingMetadata {
     pub origin: String,
     #[serde(default)]
     pub hops: Vec<TimingHop>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_transport_without_status_message")]
     pub transport: Option<oryn_common::transport_timing::TransportTiming>,
     pub allow_details: bool,
     pub response_status: u16,
@@ -444,6 +444,23 @@ pub struct NavigationTimingPhases {
     pub fetch_start_micros: u64,
     pub redirect_start_micros: Option<u64>,
     pub redirect_end_micros: Option<u64>,
+}
+/// Timing metadata is forwarded for every kind of resource, including
+/// responses the requester may not read. The status message of a response is
+/// not timing data: it never leaves the parent inside a snapshot, whichever
+/// path built the metadata (see `PlatformHostResult::HttpStarted::status_text`).
+fn serialize_transport_without_status_message<S: serde::Serializer>(
+    transport: &Option<oryn_common::transport_timing::TransportTiming>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match transport {
+        Some(timing) if timing.reason_phrase.is_some() => {
+            let mut timing = timing.clone();
+            timing.reason_phrase = None;
+            Some(timing).serialize(serializer)
+        }
+        transport => transport.serialize(serializer),
+    }
 }
 impl NavigationTimingPhases {
     pub fn valid(&self, response_start: u64) -> bool {
@@ -520,6 +537,12 @@ pub enum PlatformHostResult {
         status: u16,
         url: String,
         headers: Vec<(String, String)>,
+        /// Status message (HTTP/1 reason phrase, isomorphic decoded) of a
+        /// fetch()/XMLHttpRequest response the requester may read. `None` for
+        /// filtered (opaque, opaque-redirect) responses, for every other kind
+        /// of resource load, and when the protocol or the delivery has none.
+        #[serde(default)]
+        status_text: Option<String>,
     },
     HttpChunk {
         encoded_body_size: Option<u64>,
@@ -652,4 +675,70 @@ pub struct XsltRequest {
 pub struct XsltResult {
     pub valid: bool,
     pub output: Option<(String, i32)>,
+}
+
+#[cfg(test)]
+mod status_message_wire_tests {
+    use super::*;
+
+    #[test]
+    fn response_head_status_message_is_optional_and_separate_from_timing() {
+        // A head written before the field existed decodes without one.
+        let old: PlatformHostResult = serde_json::from_str(
+            r#"{"result":"http_started","upload":null,"cors_filtered":false,"redirected":false,"stream_id":1,"status":200,"url":"https://a.test/","headers":[]}"#,
+        )
+        .unwrap();
+        let PlatformHostResult::HttpStarted { status_text, .. } = &old else {
+            panic!("response head");
+        };
+        assert_eq!(*status_text, None);
+
+        // The head keeps its own status message, while the timing metadata
+        // beside it is serialized without the one in its transport snapshot.
+        let head = PlatformHostResult::HttpStarted {
+            timing: Some(Box::new(ResourceTimingMetadata {
+                server_timing: Vec::new(),
+                response_end_micros: None,
+                navigation_phases: None,
+                producer_clock_micros: None,
+                decoded_body_size: None,
+                origin: String::new(),
+                hops: Vec::new(),
+                transport: Some(oryn_common::transport_timing::TransportTiming {
+                    reason_phrase: Some("SNAPSHOT".into()),
+                    next_hop_protocol: "http/1.1".into(),
+                    ..Default::default()
+                }),
+                allow_details: true,
+                response_status: 200,
+                response_start_micros: 0,
+                encoded_body_size: None,
+                content_type: String::new(),
+            })),
+            status_text: Some("UNICORNSWIN".into()),
+            internal_response: None,
+            response_type: None,
+            upload: None,
+            cors_filtered: false,
+            redirected: false,
+            stream_id: 1,
+            status: 200,
+            url: "https://a.test/".into(),
+            headers: Vec::new(),
+        };
+        let wire = serde_json::to_string(&head).unwrap();
+        assert!(!wire.contains("SNAPSHOT"), "{wire}");
+        let PlatformHostResult::HttpStarted {
+            timing: Some(timing),
+            status_text,
+            ..
+        } = serde_json::from_str::<PlatformHostResult>(&wire).unwrap()
+        else {
+            panic!("response head");
+        };
+        assert_eq!(status_text.as_deref(), Some("UNICORNSWIN"));
+        let transport = timing.transport.unwrap();
+        assert_eq!(transport.reason_phrase, None);
+        assert_eq!(transport.next_hop_protocol, "http/1.1");
+    }
 }

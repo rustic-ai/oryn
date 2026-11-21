@@ -1141,6 +1141,11 @@ struct CachedDocumentSecurity {
     /// Storage events for this parked document stopped being journaled, so
     /// it missed events and must be fetched again instead of restored.
     storage_events_dropped: bool,
+    /// Another live top-level page was in this root document's browsing
+    /// context group when it was parked (its opener, or a window it opened).
+    /// Such a page can hold references into the document, so the document is
+    /// fetched again instead of restored.
+    parked_in_shared_group: bool,
     worker_owners: Vec<crate::agent_registry::AgentOwner>,
     worker_authorities: BTreeMap<
         crate::agent_registry::AgentOwner,
@@ -1563,9 +1568,19 @@ impl ContextGroup {
         } = params;
 
         let page_id = PageId(handle.id);
-        if activate {
-            *self.active.lock().expect("active page lock") = Some(page_id);
-        }
+        let mut pages = self.pages.lock().expect("page group lock");
+        // A page created by web content takes the foreground only from the
+        // page that created it, and only while that page is the live active
+        // page. Otherwise it registers inactive, as a background page's
+        // popup always has.
+        let activate = activate
+            && creator.as_ref().is_none_or(|(source, _, _)| {
+                let active = *self.active.lock().expect("active page lock");
+                active == Some(*source)
+                    && pages
+                        .get(source)
+                        .is_some_and(|record| record.is_live() && !record.hidden_prerender)
+            });
         let descriptor = PageDescriptor {
             page: PageInfo {
                 page_id,
@@ -1575,14 +1590,13 @@ impl ContextGroup {
                 document_generation,
             },
             active: activate,
-            status: if attention_required {
+            status: if attention_required && !activate {
                 PageStatus::AttentionRequired
             } else {
                 PageStatus::Open
             },
             revision: Revision(0),
         };
-        let mut pages = self.pages.lock().expect("page group lock");
         if let Some((opener, creator, expected_origin)) = creator {
             if !pages.get(&opener).is_some_and(|record| record.is_live()) {
                 return Err(RuntimeError::PageNotFound(opener));
@@ -1646,6 +1660,7 @@ impl ContextGroup {
             for record in pages.values_mut() {
                 record.descriptor.active = false;
             }
+            *self.active.lock().expect("active page lock") = Some(page_id);
         }
         pages.insert(
             page_id,
@@ -1834,6 +1849,7 @@ impl ContextGroup {
         record.descriptor.status = PageStatus::Closed;
         record.descriptor.active = false;
         let hidden = record.hidden_prerender;
+        let opener = record.descriptor.page.opener_page_id;
         retire_initial_navigation_grants(&mut pages, page_id);
         let should_replace_active = self
             .active
@@ -1841,15 +1857,30 @@ impl ContextGroup {
             .expect("active page lock")
             .is_some_and(|active| active == page_id);
         if should_replace_active {
-            let replacement = pages
-                .values_mut()
-                .find(|record| {
-                    !record.hidden_prerender && record.descriptor.status == PageStatus::Open
-                })
-                .map(|record| {
-                    record.descriptor.active = true;
-                    record.descriptor.page.page_id
-                });
+            // The foreground goes back to the page that opened this one
+            // while that page is live; otherwise to the first open page.
+            let returned = match opener {
+                Some(opener) => pages
+                    .get_mut(&opener)
+                    .filter(|record| record.is_live() && !record.hidden_prerender)
+                    .map(|record| {
+                        record.descriptor.active = true;
+                        record.descriptor.status = PageStatus::Open;
+                        record.descriptor.page.page_id
+                    }),
+                None => None,
+            };
+            let replacement = returned.or_else(|| {
+                pages
+                    .values_mut()
+                    .find(|record| {
+                        !record.hidden_prerender && record.descriptor.status == PageStatus::Open
+                    })
+                    .map(|record| {
+                        record.descriptor.active = true;
+                        record.descriptor.page.page_id
+                    })
+            });
             *self.active.lock().expect("active page lock") = replacement;
         }
         drop(pages);
@@ -8353,6 +8384,12 @@ impl BrowserContext {
                     page: source,
                     evicted: false,
                     storage_events_dropped: false,
+                    parked_in_shared_group: pages.iter().any(|(page, record)| {
+                        *page != source
+                            && record.is_live()
+                            && !record.hidden_prerender
+                            && groups.related(source, *page, None)
+                    }),
                     worker_authorities: retained_authorities,
                     browsing_group: groups
                         .snapshot(source)
@@ -8483,6 +8520,7 @@ impl BrowserContext {
                     page: source,
                     evicted: false,
                     storage_events_dropped: false,
+                    parked_in_shared_group: false,
                     worker_owners: retained_authorities.keys().cloned().collect(),
                     worker_authorities: retained_authorities,
                     browsing_group: groups.snapshot(source).ok_or("history group missing")?,
@@ -8696,8 +8734,9 @@ impl BrowserContext {
         } = &request
         {
             // Read-only, and only about the caller's own parked root: false
-            // when it stopped receiving storage events and must be fetched
-            // again. No token is taken or consumed.
+            // when it stopped receiving storage events, or was parked while
+            // another live top-level page shared its browsing context group,
+            // and must be fetched again. No token is taken or consumed.
             let refused = self
                 .inner
                 .cached_document_security
@@ -8706,7 +8745,7 @@ impl BrowserContext {
                 .values()
                 .any(|snapshot| {
                     snapshot.page == source
-                        && snapshot.storage_events_dropped
+                        && (snapshot.storage_events_dropped || snapshot.parked_in_shared_group)
                         && snapshot.worker_authorities.keys().any(|owner| {
                             matches!(
                                 owner,
@@ -11583,7 +11622,13 @@ impl BrowserContext {
         policy: Option<InitialPopupPolicy>,
     ) -> Result<PageHandle, RuntimeError> {
         let page_id = PageId(NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed));
-        let page = self.create_page_with_policy(page_id, opener_page_id, false, true, policy)?;
+        // Registration grants the foreground only when the creating page
+        // named by the policy is the live active page; in every other case
+        // the popup is inactive and attention-required. Without a creator
+        // policy nothing is asked for.
+        let foreground = policy.is_some();
+        let page =
+            self.create_page_with_policy(page_id, opener_page_id, foreground, true, policy)?;
         #[cfg(unix)]
         if let Some(descriptor) = self
             .pages()
@@ -17243,6 +17288,12 @@ impl PageState {
     /// is suspended, not retired, so that other end would never get its
     /// close event). The last three are user-agent choices which HTML
     /// permits; such an entry is fetched again when it is revisited.
+    ///
+    /// One rule is not decided here because the page does not know it: a
+    /// root document parked while another live top-level page was in its
+    /// browsing context group. The parent records that when it parks the
+    /// document and answers it in `cached_document_restorable`, which evicts
+    /// the entry before any traversal restores it.
     #[cfg(feature = "v8-host")]
     fn root_document_traversal_eligible(&self) -> bool {
         let Some(executable) = self.executable.as_ref() else {
@@ -31446,6 +31497,123 @@ mod tests {
         );
     }
 
+    // Back/forward cache and browsing context groups: a root document parked
+    // while its opener, or a window it opened, is live is fetched again.
+    #[cfg(unix)]
+    #[test]
+    fn root_parked_beside_a_live_page_of_its_group_is_not_restorable() {
+        use oryn_js::message_wire::{MessageRequest, MessageResponse};
+        let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+        let document = |page: PageId, url: &str, document_generation: u64| {
+            context
+                .install_document_security(page, url.into(), &[])
+                .unwrap();
+            context
+                .handle_message_wire(
+                    page,
+                    MessageRequest::RegisterRootDocument {
+                        document_generation,
+                        stream_epoch: 0,
+                    },
+                )
+                .unwrap();
+        };
+        let park = |page: PageId, document_generation: u64| {
+            let MessageResponse::DocumentParked(token) = context
+                .handle_message_wire(
+                    page,
+                    MessageRequest::ParkDocument {
+                        document_generation,
+                        stream_epoch: 0,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            token
+        };
+        let restorable = |page: PageId, document_generation: u64| match context.handle_message_wire(
+            page,
+            MessageRequest::ParkedDocumentStatus {
+                document_generation,
+            },
+        ) {
+            Ok(MessageResponse::WindowLive(restorable)) => restorable,
+            other => panic!("{other:?}"),
+        };
+        let close = |page: PageId| {
+            context
+                .inner
+                .group
+                .pages
+                .lock()
+                .unwrap()
+                .get_mut(&page)
+                .unwrap()
+                .descriptor
+                .status = PageStatus::Closed;
+        };
+        let shared = |token: &oryn_js::message_wire::ParkedDocumentToken| {
+            context.inner.cached_document_security.lock().unwrap()[token].parked_in_shared_group
+        };
+
+        // An unrelated page in another group, live for the whole test.
+        let unrelated = context.new_page().page_id();
+        document(unrelated, "https://other.test/", 1);
+
+        // A popup with a live opener.
+        let opener = context.new_page().page_id();
+        document(opener, "https://group.test/opener", 1);
+        let popup = context.new_popup(opener, None).page_id();
+        document(popup, "https://group.test/popup", 1);
+        let token = park(popup, 1);
+        assert!(shared(&token));
+        assert!(!restorable(popup, 1));
+        assert!(
+            restorable(popup, 2),
+            "only the exact parked root is refused"
+        );
+        assert!(
+            restorable(opener, 1),
+            "the opener's own document is not named"
+        );
+
+        // A page with a live popup: the same rule in the other direction.
+        document(popup, "https://group.test/popup-next", 2);
+        let token = park(opener, 1);
+        assert!(shared(&token));
+        assert!(!restorable(opener, 1));
+
+        // After the popup closed, the next document the page leaves is kept.
+        // The one parked while the popup was live stays refused.
+        close(popup);
+        document(opener, "https://group.test/opener-next", 2);
+        let token = park(opener, 2);
+        assert!(!shared(&token));
+        assert!(restorable(opener, 2));
+        assert!(!restorable(opener, 1));
+
+        // A window opened with noopener is in another group, as is any
+        // unrelated page: neither affects the page which opened it.
+        let source = context.new_page().page_id();
+        document(source, "https://group.test/source", 1);
+        let noopener = context
+            .new_popup_with_policy(None, None, None)
+            .unwrap()
+            .page_id();
+        document(noopener, "https://group.test/noopener", 1);
+        let token = park(source, 1);
+        assert!(!shared(&token));
+        assert!(restorable(source, 1));
+        let token = park(noopener, 1);
+        assert!(!shared(&token));
+        assert!(restorable(noopener, 1));
+        let token = park(unrelated, 1);
+        assert!(!shared(&token));
+        assert!(restorable(unrelated, 1));
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_storage_recipient_keeps_its_admission_failure() {
@@ -41571,10 +41739,22 @@ async fn formatting_font_size_uses_native_hint_equivalence_and_keeps_selection()
             .filter(|page| page.page.opener_page_id == Some(opener.page_id()))
             .collect::<Vec<_>>();
         assert_eq!(popups.len(), 2);
-        assert!(
+        // The opener was the active page for the first click, so that popup
+        // took the foreground. The opener was then no longer active, so the
+        // second popup waits for attention.
+        assert_eq!(
             popups
                 .iter()
-                .all(|page| page.status == PageStatus::AttentionRequired)
+                .filter(|page| page.active && page.status == PageStatus::Open)
+                .count(),
+            1
+        );
+        assert_eq!(
+            popups
+                .iter()
+                .filter(|page| !page.active && page.status == PageStatus::AttentionRequired)
+                .count(),
+            1
         );
     }
 

@@ -164,6 +164,34 @@ impl V8BindingState {
         }
         self.reconcile_inline_style_policy()
     }
+    /// The retained decision for the style element source at `revision`:
+    /// `None` when the last reconcile walk did not decide that revision.
+    /// Without a policy every source is admitted.
+    pub(super) fn inline_stylesheet_decision(
+        &self,
+        node: NodeId,
+        revision: u64,
+    ) -> Result<Option<bool>, V8BindingError> {
+        let allowed = self
+            .dom
+            .borrow()
+            .arena()
+            .get(node)?
+            .stylesheet_policy_allowed;
+        if self.inline_style_policy.borrow().is_none() {
+            return Ok(Some(allowed));
+        }
+        Ok(self
+            .inline_style_checks
+            .borrow()
+            .get(&(node, false))
+            .filter(|check| {
+                check.revision == revision
+                    && check.document == self.document_root()
+                    && check.epoch == self.document_stream_epoch()
+            })
+            .map(|_| allowed))
+    }
     pub fn reconcile_inline_style_policy(&self) -> Result<(), V8BindingError> {
         if self.execution_retired() {
             return Ok(());
@@ -334,15 +362,17 @@ impl V8BindingState {
                 // creates no sheet. Report that to the element as a failed
                 // load, as other engines do (HTML names no event here). One
                 // task per refused source revision: the decision above is
-                // retained until the source changes, and the task is bound to
-                // this revision, so a later edit cancels it. Admission of the
-                // style is not affected by a full queue.
+                // retained until the source changes. Like any queued
+                // stylesheet task it is delivered even if the source is
+                // edited before it runs. Admission of the style is not
+                // affected by a full queue.
                 if let Some(revision) = refused_sheet
                     && self.dom.borrow().arena().is_css_stylesheet_owner(node)?
                     && self.stylesheet_event_tasks.borrow().len() < 1024
                     && let Ok(task) = stylesheet_event_task::Task::new(self, node, revision, false)
                 {
                     self.stylesheet_event_tasks.borrow_mut().push_back(task);
+                    stylesheet_event_task::event_queued(self, node, revision);
                 }
             }
         }

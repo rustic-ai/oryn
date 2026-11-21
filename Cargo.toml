@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["fuzz", "vendor/stylo", "vendor/stylo_atoms", "vendor/blitz-dom", "vendor/stylo_taffy", "vendor/xml", "vendor/usvg", "vendor/resvg", "vendor/html5ever", "vendor/markup5ever", "vendor/reqwest", "vendor/chardetng", "vendor/rusty-v8"]
+exclude = ["fuzz", "vendor/stylo", "vendor/stylo_atoms", "vendor/blitz-dom", "vendor/stylo_taffy", "vendor/xml", "vendor/usvg", "vendor/resvg", "vendor/html5ever", "vendor/markup5ever", "vendor/reqwest", "vendor/chardetng", "vendor/rusty-v8", "vendor/url"]
 members = [
     "crates/oryn-common",
     "crates/oryn-core",
@@ -45,6 +45,7 @@ codegen-units = 16
 [patch.crates-io]
 v8 = { path = "vendor/rusty-v8" }
 reqwest = { path = "vendor/reqwest" }
+url = { path = "vendor/url" }
 html5ever = { path = "vendor/html5ever" }
 markup5ever = { path = "vendor/markup5ever" }
 parley = { path = "vendor/parley" }

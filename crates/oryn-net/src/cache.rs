@@ -16,6 +16,10 @@ pub struct CacheKey {
 pub struct CacheEntry {
     #[serde(default)]
     pub encoded_body_size: Option<u64>,
+    /// Status message the response was stored with (see
+    /// `TransportTiming::reason_phrase`); entries stored before it existed have none.
+    #[serde(default)]
+    pub reason_phrase: Option<String>,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -195,6 +199,7 @@ mod tests {
     fn entry(body: &[u8]) -> CacheEntry {
         CacheEntry {
             encoded_body_size: None,
+            reason_phrase: None,
             status: 200,
             headers: vec![],
             body: body.into(),

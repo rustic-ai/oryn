@@ -1203,6 +1203,7 @@ mod tests {
                         encoded_body_size: Some(3),
                         content_type: "image/png".into(),
                     })),
+                    status_text: None,
                     internal_response: Some(crate::platform::InternalResponseMetadata {
                         status: 200,
                         headers: Vec::new(),

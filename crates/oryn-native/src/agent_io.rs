@@ -1042,6 +1042,13 @@ impl AgentIo {
                     ),
                 );
             }
+            // The status message leaves the transport snapshot here. Only a
+            // fetch()/XHR response the requester may read carries it, on its head.
+            let mut hop_timing = hop_timing;
+            let status_text = crate::network::take_readable_status_message(
+                &mut hop_timing,
+                response_type.is_none() && !service_handled && !image,
+            );
             let retained_encoded_body_size = hop_timing
                 .as_ref()
                 .and_then(|timing| timing.encoded_body_size);
@@ -1092,6 +1099,7 @@ impl AgentIo {
             };
             return Ok(PlatformHostResult::HttpStarted {
                 timing: timing.map(Box::new),
+                status_text,
                 internal_response,
                 response_type,
                 upload: upload.map(|upload| PlatformUploadProgress {
@@ -1246,6 +1254,7 @@ impl AgentIo {
             return Ok(PlatformHostResult::HttpStarted {
                 timing: None,
                 internal_response: None,
+                status_text: None,
                 response_type: None,
                 upload: None,
                 cors_filtered: false,
@@ -1494,6 +1503,13 @@ impl AgentIo {
                 .serialized
                 .parse()
                 .map_err(|error| format!("invalid agent origin: {error}"))?,
+        );
+        // The handshake is a Fetch request and carries the default User-Agent.
+        request.headers_mut().insert(
+            "user-agent",
+            oryn_common::http_headers::DEFAULT_USER_AGENT
+                .parse()
+                .map_err(|error| format!("invalid agent User-Agent: {error}"))?,
         );
         let mut cookie_url = url.clone();
         let _ = cookie_url.set_scheme(if url.scheme() == "wss" {
@@ -2447,7 +2463,17 @@ mod live_redirect_authority_regressions {
                 }
                 Ok(NetworkResponse {
                     response_policy: None,
-                    timing: None,
+                    timing: Some(oryn_net::TransportTiming {
+                        reason_phrase: Some(
+                            if redirect {
+                                "REDIRECTING"
+                            } else {
+                                "UNICORNSWIN"
+                            }
+                            .into(),
+                        ),
+                        ..Default::default()
+                    }),
                     request_id: request.request_id,
                     status: if redirect { 302 } else { 200 },
                     headers,
@@ -2571,6 +2597,8 @@ mod live_redirect_authority_regressions {
             assert_eq!(requests.lock().unwrap().len(), hops);
             if let Ok(result) = result {
                 if let PlatformHostResult::HttpStarted {
+                    timing,
+                    status_text,
                     internal_response,
                     stream_id,
                     response_type,
@@ -2581,6 +2609,21 @@ mod live_redirect_authority_regressions {
                 } = &result
                 {
                     assert_eq!(*response_type, filter);
+                    // The status message of the final network response is on
+                    // the head of a readable response only (not opaque, not
+                    // opaque-redirect, not data:), and never in the snapshot.
+                    assert_eq!(
+                        status_text.as_deref(),
+                        (filter.is_none() && !url.starts_with("data:")).then_some("UNICORNSWIN"),
+                        "{mode}/{redirect}/{url}"
+                    );
+                    assert!(
+                        timing
+                            .as_deref()
+                            .and_then(|timing| timing.transport.as_ref())
+                            .is_none_or(|transport| transport.reason_phrase.is_none()),
+                        "{mode}/{redirect}/{url}"
+                    );
                     if filter.is_some() {
                         assert_eq!(*status, 0);
                         assert!(url.is_empty());

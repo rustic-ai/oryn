@@ -141,7 +141,10 @@ pub fn negotiate(
         candidate.insert("platformName".into(), json!(identity.platform));
         candidate.insert("acceptInsecureCerts".into(), json!(false));
         candidate.insert("setWindowRect".into(), json!(true));
-        candidate.insert("userAgent".into(), json!("Oryn/0.1"));
+        candidate.insert(
+            "userAgent".into(),
+            json!(oryn_common::http_headers::DEFAULT_USER_AGENT),
+        );
         candidate.entry("proxy").or_insert(json!({}));
         let timeouts = match candidate.get("timeouts") {
             Some(value) => Timeouts::default().updated(value)?,
@@ -244,7 +247,10 @@ mod tests {
         let defaults = run(json!({"capabilities":{}})).unwrap();
         assert_eq!(defaults["proxy"], json!({}));
         assert_eq!(defaults["setWindowRect"], true);
-        assert_eq!(defaults["userAgent"], "Oryn/0.1");
+        assert_eq!(
+            defaults["userAgent"],
+            oryn_common::http_headers::DEFAULT_USER_AGENT
+        );
         for extension in [
             Value::Null,
             json!(false),

@@ -25,6 +25,9 @@ use super::*;
 #[cfg(unix)]
 use crate::context_service::{ContextServiceRequest, ContextServiceResponse as ParentResponse};
 use crate::frame_resource_response::FrameResourceResponse;
+#[cfg(unix)]
+#[path = "frame_document_gate.rs"]
+mod frame_document_gate;
 #[cfg(test)]
 thread_local! {pub(super) static FAIL_EMBEDDED_ACTIVATION:Cell<bool>=const{Cell::new(false)};}
 #[cfg(test)]
@@ -108,6 +111,10 @@ pub(super) struct FrameResourcePreparation {
     navigation: std::sync::Arc<()>,
     receiver: std::sync::mpsc::Receiver<FrameResourceCompletion<()>>,
     ready: Option<FrameResourceCompletion>,
+    // The request while it waits for one of the page's frame document
+    // places. Dropping the preparation withdraws a request not yet sent.
+    #[cfg(unix)]
+    queued: Option<frame_document_gate::Waiter>,
     _lifetime: std::sync::Arc<()>,
     _node: ParserScriptLease,
 }
@@ -134,6 +141,8 @@ impl FrameResourcePreparation {
                 }
                 self._cancel.take();
                 self._resource_cancel.take();
+                #[cfg(unix)]
+                self.queued.take();
                 self._lifetime = std::sync::Arc::new(());
                 let (_sender, receiver) = std::sync::mpsc::channel();
                 self.receiver = receiver;
@@ -186,6 +195,29 @@ impl FrameResourcePreparation {
             })
     }
     fn ready(&mut self) -> bool {
+        // A request still waiting for a place when its wait expires is never
+        // sent: the navigation fails like any other fetch failure.
+        #[cfg(unix)]
+        if self.ready.is_none()
+            && self
+                .queued
+                .as_ref()
+                .is_some_and(|queued| std::time::Instant::now() >= queued.deadline())
+            && self.queued.take().is_some_and(|queued| queued.withdraw())
+        {
+            self.ready = Some(FrameResourceCompletion {
+                _metadata: Vec::new(),
+                timing: None,
+                ancestor_capture: None,
+                broker: None,
+                standalone_policy: None,
+                body: None,
+                navigation_context: None,
+                response: Err(frame_document_gate::QUEUE_WAIT_EXPIRED.into()),
+                _bytes: None,
+                authority: None,
+            });
+        }
         if self.ready.is_none() {
             match self.receiver.try_recv() {
                 Ok(completion) => self.ready = Some(completion.into_isolate_completion()),
@@ -285,6 +317,8 @@ impl RustExecutableDocument {
                         _bytes: None,
                         authority: None,
                     }),
+                    #[cfg(unix)]
+                    queued: None,
                     _lifetime: std::sync::Arc::new(()),
                     _node: ParserScriptLease::new(&dom, frame)?,
                 },
@@ -551,6 +585,8 @@ impl RustExecutableDocument {
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
                 receiver,
                 ready: None,
+                #[cfg(unix)]
+                queued: None,
                 _lifetime: lifetime,
                 _node: node,
             },
@@ -637,7 +673,11 @@ impl RustExecutableDocument {
             None,
             None,
         );
-        let result = resource_io_executor::submit(move || {
+        // The request is sent when the page has a free frame document place.
+        // The place stays with the job, and with the response stream it may
+        // open, until that stream is released.
+        let run = move |place: frame_document_gate::Place| {
+            let mut place = Some(place);
             crate::ipc_progress::record(
                 progress,
                 crate::ipc_progress::Phase::FrameStarted,
@@ -672,6 +712,9 @@ impl RustExecutableDocument {
                     ..
                 }) => {
                     response_lease.attach(*id, policy);
+                    if let Some(place) = place.take() {
+                        response_lease.hold_until_released(Box::new(place));
+                    }
                     Some(frame_response_stream::FrameResponseBody {
                         progress,
                         client: client.clone(),
@@ -712,22 +755,24 @@ impl RustExecutableDocument {
                 None,
                 Some(delivered.is_ok()),
             );
-        });
-        if let Err(error) = result {
-            let _ = failed_sender.send(FrameResourceCompletion {
-                _metadata: Vec::new(),
-                timing: None,
-                ancestor_capture: None,
-                broker: None,
-                standalone_policy: None,
-                #[cfg(unix)]
-                body: None,
-                navigation_context: None,
-                response: Err(bounded_frame_error(error)),
-                _bytes: None,
-                authority: None,
-            });
-        }
+        };
+        let queued = frame_document_gate::for_page(page_id).request(
+            Box::new(run),
+            Box::new(move |error: String| {
+                let _ = failed_sender.send(FrameResourceCompletion {
+                    _metadata: Vec::new(),
+                    timing: None,
+                    ancestor_capture: None,
+                    broker: None,
+                    standalone_policy: None,
+                    body: None,
+                    navigation_context: None,
+                    response: Err(bounded_frame_error(error)),
+                    _bytes: None,
+                    authority: None,
+                });
+            }),
+        );
         self.frame_resource_preparations.insert(
             (parent, frame),
             FrameResourcePreparation {
@@ -744,6 +789,7 @@ impl RustExecutableDocument {
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
                 receiver,
                 ready: None,
+                queued: Some(queued),
                 _lifetime: lifetime,
                 _node: node,
             },
@@ -1112,6 +1158,8 @@ mod tests {
                 navigation: FrameResourcePreparation::navigation_identity(&dom, frame),
                 receiver,
                 ready: None,
+                #[cfg(unix)]
+                queued: None,
                 _lifetime: std::sync::Arc::new(()),
                 _node: ParserScriptLease::new(&dom, frame).unwrap(),
             },

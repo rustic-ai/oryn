@@ -41,6 +41,24 @@ pub fn forbidden_request_header(name: &str, value: &str) -> bool {
         }))
 }
 
+/// The default `User-Agent` value (Fetch): sent on every request that has no
+/// `User-Agent` header of its own, and returned by `navigator.userAgent` in
+/// windows and workers. One constant for every machine: fixed platform token,
+/// no real OS version, CPU architecture or build number. It contains neither
+/// "Chrome" nor "WebKit", so the navigator compatibility mode is Gecko.
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Oryn/0.1";
+
+/// HTML `navigator.appVersion`: the part of the default `User-Agent` value
+/// after "Mozilla/" when that value starts with "Mozilla/5.0 (", else the
+/// empty string.
+pub fn navigator_app_version(user_agent: &str) -> &str {
+    if user_agent.starts_with("Mozilla/5.0 (") {
+        &user_agent["Mozilla/".len()..]
+    } else {
+        ""
+    }
+}
+
 pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -134,6 +152,35 @@ mod tests {
             "X-Application-Token",
             "author-token"
         ));
+    }
+
+    #[test]
+    fn default_user_agent_is_a_plain_header_value_and_not_an_author_restriction() {
+        assert_eq!(
+            DEFAULT_USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Oryn/0.1"
+        );
+        assert!(valid_header_value(DEFAULT_USER_AGENT));
+        // Printable ASCII without quotes or backslashes: safe in a header and
+        // inside the single-quoted literal of the Window bootstrap script.
+        assert!(
+            DEFAULT_USER_AGENT
+                .bytes()
+                .all(|byte| matches!(byte, 0x20..=0x7E) && !b"'\"\\".contains(&byte))
+        );
+        assert_eq!(
+            navigator_app_version(DEFAULT_USER_AGENT),
+            "5.0 (Macintosh; Intel Mac OS X 10_15_7) Oryn/0.1"
+        );
+        assert_eq!(navigator_app_version("Oryn/0.1"), "");
+        assert_eq!(navigator_app_version("Mozilla/4.0 (compatible)"), "");
+        // Navigator compatibility mode: neither Chrome nor WebKit, so Gecko.
+        assert!(!DEFAULT_USER_AGENT.contains("Chrome"));
+        assert!(!DEFAULT_USER_AGENT.contains("WebKit"));
+        // Script may set User-Agent (not a forbidden request-header name), and
+        // doing so on a cross-origin request needs a preflight (not safelisted).
+        assert!(!forbidden_request_header("User-Agent", "TEST"));
+        assert!(!safelisted_request_header("User-Agent", "TEST"));
     }
 
     #[test]

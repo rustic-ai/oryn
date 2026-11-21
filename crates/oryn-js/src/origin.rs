@@ -292,6 +292,69 @@ mod tests {
     }
 
     #[test]
+    fn ascii_domains_are_lowercased_without_idna_validation() {
+        // URL Standard "domain to ASCII": an ASCII domain is only lower-cased, so
+        // its "xn--" labels are neither decoded nor validated (expectations from
+        // WPT url/resources/toascii.json, IdnaTestV2.json and urltestdata.json).
+        for (input, host) in [
+            ("https://xn--a/x", "xn--a"),
+            ("https://xn--/x", "xn--"),
+            ("https://xn--a.xn--zca/x", "xn--a.xn--zca"),
+            ("https://xn--ls8h=/x", "xn--ls8h="),
+            ("https://xn--0.pt/x", "xn--0.pt"),
+            ("https://xn--ASCII-/x", "xn--ascii-"),
+            ("https://a.b.c.xn--pokxncvks/x", "a.b.c.xn--pokxncvks"),
+            ("https://%58N--a/x", "xn--a"),
+            // Already accepted before; the result is unchanged.
+            ("https://xn--zca.xn--zca/x", "xn--zca.xn--zca"),
+            ("https://gOoGle.com/x", "google.com"),
+            ("https://x..xn--zca/x", "x..xn--zca"),
+            ("https://-x.ab--c/x", "-x.ab--c"),
+        ] {
+            let url = url::Url::parse(input).unwrap_or_else(|error| panic!("{input}: {error}"));
+            assert_eq!(url.host_str(), Some(host), "{input}");
+            assert_eq!(
+                Origin::from_url(input).serialize(),
+                format!("https://{host}"),
+                "{input}"
+            );
+        }
+        // Forbidden domain code points, also when percent-encoded, still fail.
+        for input in [
+            "https://xn--a%25/x",
+            "https://xn--a%20b/x",
+            "https://xn--a%00/x",
+            "https://xn--a%7F/x",
+            "https://xn--a^b/x",
+            "https://xn--a|b/x",
+            "https://xn--a<b/x",
+            "https://xn---%-u4o.xn--gff52t/x",
+            "https://%/x",
+        ] {
+            assert!(url::Url::parse(input).is_err(), "{input}");
+            assert!(Origin::from_url(input).is_opaque(), "{input}");
+        }
+        // The ends-in-a-number step still decides between a domain and IPv4.
+        assert!(url::Url::parse("https://xn--a.1/x").is_err());
+        assert_eq!(
+            url::Url::parse("https://0x7F.1/x").unwrap().host_str(),
+            Some("127.0.0.1")
+        );
+        // A domain with any non-ASCII code point still goes through UTS 46.
+        assert!(url::Url::parse("https://xn--a.\u{df}/x").is_err());
+        assert_eq!(
+            url::Url::parse("https://xn--zca.\u{df}/x")
+                .unwrap()
+                .host_str(),
+            Some("xn--zca.xn--zca")
+        );
+        assert_eq!(
+            url::Url::parse("https://%C3%9F/x").unwrap().host_str(),
+            Some("xn--zca")
+        );
+    }
+
+    #[test]
     fn transported_opaque_authority_is_inherited_without_local_identity_collision() {
         let local = Origin::opaque();
         let key = local.security_token_key();

@@ -87,6 +87,7 @@ impl WorkerTransport for NativeAgentBackend {
                 (Some(stream_id), None) => oryn_js::platform::PlatformHostResult::HttpStarted {
                     timing: None,
                     internal_response: None,
+                    status_text: None,
                     response_type: None,
                     stream_id: *stream_id,
                     upload: None,
