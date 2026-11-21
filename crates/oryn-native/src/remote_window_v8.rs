@@ -2198,6 +2198,12 @@ struct WindowInventoryReceipt {
     creator: oryn_js::worker_wire::Creator,
     local: BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
     published: Instant,
+    /// How long that publication took, from the reading of the forest.
+    cost: Duration,
+    /// When the forest was last read and found equal to `local`, and how
+    /// long that reading took.
+    sampled: Instant,
+    sample_cost: Duration,
 }
 #[derive(Default)]
 struct WindowInventoryReceipts(BTreeMap<PageId, WindowInventoryReceipt>);
@@ -2227,7 +2233,35 @@ fn window_inventory_publication_current(
         && receipt.is_some_and(|receipt| {
             &receipt.creator == creator
                 && &receipt.local == local
-                && now.saturating_duration_since(receipt.published) < interval
+                && now.saturating_duration_since(receipt.published)
+                    < window_inventory_republish_wait(interval, receipt.cost)
+        })
+}
+/// A page with many frames pays for each publication in proportion to its
+/// forest. Republishing an unchanged forest may then take at most about a
+/// twentieth of the worker's time: the wait grows with the cost of the last
+/// publication, up to two seconds.
+fn window_inventory_republish_wait(interval: Duration, cost: Duration) -> Duration {
+    interval.max(cost.saturating_mul(20).min(Duration::from_secs(2)))
+}
+/// Whether a periodic checkpoint may skip reading the local forest. Reading
+/// it costs one visit per frame, at every checkpoint. Only a forest whose
+/// last reading took at least two milliseconds is read less often: then at
+/// most a tenth of the worker's time, and never more than 100 ms late. A
+/// publication a caller asks for by name is never skipped.
+fn window_inventory_sample_current(
+    receipt: Option<&WindowInventoryReceipt>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    !interval.is_zero()
+        && receipt.is_some_and(|receipt| {
+            receipt.sample_cost >= Duration::from_millis(2)
+                && now.saturating_duration_since(receipt.sampled)
+                    < receipt
+                        .sample_cost
+                        .saturating_mul(10)
+                        .min(Duration::from_millis(100))
         })
 }
 /// Unconditional publication: before a cross-window message is sent and
@@ -2272,6 +2306,17 @@ fn publish_local_window_inventory_when(
         return Ok(());
     };
     let interval = window_inventory_republish_interval();
+    if unchanged_may_wait
+        && !interval.is_zero()
+        && let Some(receipt) = scope
+            .get_slot::<WindowInventoryReceipts>()
+            .and_then(|receipts| receipts.0.get(&endpoint.page_id))
+        && receipt.creator == state.native_local_creator_identity()?
+        && window_inventory_sample_current(Some(receipt), Instant::now(), interval)
+    {
+        return Ok(());
+    }
+    let sample_started = Instant::now();
     // Sampled before the publication, so a forest that changes while it is
     // being published differs from the receipt at the next checkpoint.
     let local = if interval.is_zero() {
@@ -2282,6 +2327,8 @@ fn publish_local_window_inventory_when(
             local_navigation_inventory(scope)?,
         ))
     };
+    let sampled = Instant::now();
+    let sample_cost = sampled.saturating_duration_since(sample_started);
     if unchanged_may_wait
         && let Some((creator, inventory)) = &local
         && window_inventory_publication_current(
@@ -2294,6 +2341,13 @@ fn publish_local_window_inventory_when(
             interval,
         )
     {
+        if let Some(receipt) = scope
+            .get_slot_mut::<WindowInventoryReceipts>()
+            .and_then(|receipts| receipts.0.get_mut(&endpoint.page_id))
+        {
+            receipt.sampled = sampled;
+            receipt.sample_cost = sample_cost;
+        }
         return Ok(());
     }
     // A publication that fails or is refused leaves no receipt behind.
@@ -2321,6 +2375,9 @@ fn publish_local_window_inventory_when(
                             creator,
                             local,
                             published: Instant::now(),
+                            cost: Instant::now().saturating_duration_since(sampled),
+                            sampled,
+                            sample_cost,
                         },
                     );
                 }
@@ -2368,6 +2425,9 @@ mod window_inventory_receipt_tests {
             creator: creator(1),
             local: forest(1),
             published: now,
+            cost: Duration::ZERO,
+            sampled: now,
+            sample_cost: Duration::ZERO,
         };
         let soon = now + Duration::from_millis(249);
         let late = now + interval;
@@ -2384,5 +2444,28 @@ mod window_inventory_receipt_tests {
         assert!(!current(Some(&receipt), &one, &same, late, interval));
         assert!(!current(Some(&receipt), &one, &same, soon, none));
         assert_eq!(window_inventory_republish_interval(), Duration::ZERO);
+        // A costly publication is repeated less often, within two seconds.
+        let wait = window_inventory_republish_wait;
+        assert_eq!(wait(interval, Duration::from_millis(5)), interval);
+        assert_eq!(wait(interval, Duration::from_millis(50)), Duration::from_secs(1));
+        assert_eq!(wait(interval, Duration::from_secs(1)), Duration::from_secs(2));
+        let costly = WindowInventoryReceipt {
+            creator: creator(1),
+            local: forest(1),
+            published: now,
+            cost: Duration::from_millis(50),
+            sampled: now,
+            sample_cost: Duration::from_millis(5),
+        };
+        assert!(current(Some(&costly), &one, &same, late, interval));
+        assert!(!current(Some(&costly), &one, &changed, late, interval));
+        // A cheap forest is read at every checkpoint; a costly one at most
+        // every ten readings' worth of time, and never in unit tests.
+        let sample = window_inventory_sample_current;
+        assert!(!sample(None, soon, interval));
+        assert!(!sample(Some(&receipt), now, interval));
+        assert!(sample(Some(&costly), now + Duration::from_millis(49), interval));
+        assert!(!sample(Some(&costly), now + Duration::from_millis(50), interval));
+        assert!(!sample(Some(&costly), now, none));
     }
 }

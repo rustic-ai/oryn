@@ -60,6 +60,30 @@ impl DomArena {
     /// Inherited associations and explicit null are not members. The returned
     /// identities do not retain nodes; callers must determine reachability.
     pub fn custom_registry_nodes(&self, registry: u64) -> Vec<NodeId> {
+        self.current_registry_index()
+            .groups
+            .get(&registry)
+            .map(|nodes| nodes.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether `custom_registry_nodes` would return any node, without
+    /// copying the group.
+    pub fn has_custom_registry_nodes(&self, registry: u64) -> bool {
+        self.current_registry_index().groups.contains_key(&registry)
+    }
+
+    /// Whether any node has an explicit association with a registry for
+    /// which `wanted` is true. One pass over the registries this arena
+    /// knows, instead of one lookup per registry of the agent.
+    pub fn has_custom_registry_nodes_among(&self, wanted: impl Fn(u64) -> bool) -> bool {
+        self.current_registry_index()
+            .groups
+            .keys()
+            .any(|registry| wanted(*registry))
+    }
+
+    fn current_registry_index(&self) -> std::sync::MutexGuard<'_, RegistryIndex> {
         let mut index = self
             .registry_index
             .lock()
@@ -79,10 +103,6 @@ impl DomArena {
             }
         }
         index
-            .groups
-            .get(&registry)
-            .map(|nodes| nodes.iter().copied().collect())
-            .unwrap_or_default()
     }
 }
 
@@ -114,6 +134,10 @@ mod tests {
         dom.set_custom_element_registry(other_document, Some(2))
             .unwrap();
         assert_matches_arena(dom.arena());
+        assert!(dom.arena().has_custom_registry_nodes(1));
+        assert!(!dom.arena().has_custom_registry_nodes(3));
+        assert!(dom.arena().has_custom_registry_nodes_among(|id| id == 2));
+        assert!(!dom.arena().has_custom_registry_nodes_among(|id| id == 3));
         // Direct mutable access, including null/unassigned transitions, must
         // work even without the runtime registry-association setter.
         for association in [Some(Some(3)), Some(None), None, Some(Some(1))] {

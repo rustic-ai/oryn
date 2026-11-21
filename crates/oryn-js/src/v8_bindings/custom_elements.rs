@@ -624,13 +624,21 @@ pub(super) fn refresh_native_registry_roots(
         .map(|state| state.dom.borrow().arena().id())
         .collect::<BTreeSet<_>>();
     let mut proof_arenas = BTreeSet::new();
+    // The pooled registries no live document roots. Read once: a page with
+    // many frames has one binding and about one pooled registry per frame,
+    // and asking every arena about every registry made each generated
+    // operation quadratic in the number of frames.
+    let unrooted = registries
+        .iter()
+        .map(|registry| registry.id.get())
+        .filter(|id| !ids.contains(id))
+        .collect::<BTreeSet<_>>();
     for (index, state) in states.iter().enumerate() {
         let dom = state.dom.borrow();
         if !state.custom_elements.elements.borrow().is_empty()
-            || registries.iter().any(|registry| {
-                let id = registry.id.get();
-                !ids.contains(&id) && !dom.arena().custom_registry_nodes(id).is_empty()
-            })
+            || dom
+                .arena()
+                .has_custom_registry_nodes_among(|id| unrooted.contains(&id))
         {
             if live_arenas.contains(&dom.arena().id())
                 || dom.has_native_roots()
