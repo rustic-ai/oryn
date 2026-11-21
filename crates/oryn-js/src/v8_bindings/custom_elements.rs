@@ -633,12 +633,20 @@ pub(super) fn refresh_native_registry_roots(
         .map(|registry| registry.id.get())
         .filter(|id| !ids.contains(id))
         .collect::<BTreeSet<_>>();
+    // Frames of one page share an arena, so the arena is asked once, not once
+    // per binding: the answer depends only on the arena and `unrooted`.
+    let mut arena_has_unrooted: BTreeMap<oryn_dom::ArenaId, bool> = BTreeMap::new();
     for (index, state) in states.iter().enumerate() {
         let dom = state.dom.borrow();
         if !state.custom_elements.elements.borrow().is_empty()
-            || dom
-                .arena()
-                .has_custom_registry_nodes_among(|id| unrooted.contains(&id))
+            || *arena_has_unrooted
+                .entry(dom.arena().id())
+                .or_insert_with(|| {
+                    !unrooted.is_empty()
+                        && dom
+                            .arena()
+                            .has_custom_registry_nodes_among(|id| unrooted.contains(&id))
+                })
         {
             if live_arenas.contains(&dom.arena().id())
                 || dom.has_native_roots()
