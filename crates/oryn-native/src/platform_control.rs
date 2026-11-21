@@ -567,6 +567,9 @@ impl State {
                 is_popup: false,
                 hidden: self.hidden.contains(&page),
                 revision: self.revision,
+                // Foreground is owned by the page group; the document
+                // authority that answers the worker fills it in.
+                focused: false,
             }),
             Request::Geolocation => {
                 let descriptor = PermissionDescriptor {

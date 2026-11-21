@@ -2347,6 +2347,7 @@ mod tests {
                         is_popup: false,
                         hidden: false,
                         revision: 0,
+                        focused: true,
                     }),
                     _ => Ok(Response::WindowRetired),
                 }

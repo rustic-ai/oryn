@@ -7413,6 +7413,7 @@ mod history_publication_tests {
                     is_popup: false,
                     hidden: self.0.load(Ordering::Relaxed),
                     revision: 1,
+                    focused: true,
                 })
             }
         }

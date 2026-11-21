@@ -111,6 +111,11 @@ impl BrowserContext {
             ScriptFocus::Refused => return Ok(false),
             ScriptFocus::Raise => {}
         }
+        // A raise is admitted only from the live active page, so `source` is
+        // the page that just lost system focus.
+        self.inner
+            .group
+            .wake_system_focus([Some(source), Some(target)]);
         self.inner
             .group
             .push_event(PageLifecycleEvent::Activated { page_id: target });

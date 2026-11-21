@@ -88,6 +88,14 @@ pub(super) struct State {
     hidden: bool,
     backend_hidden: bool,
     lifecycle_hidden: bool,
+    // System focus of this document's page as last published to script by the
+    // focus update steps. `None` until the first parent sample, which
+    // publishes nothing.
+    system_focused: Option<bool>,
+    // `document.hasFocus()` observed the page without system focus after the
+    // last publication. A loss that is over again before the next poll is
+    // still published as a loss followed by a gain.
+    system_focus_lapsed: bool,
     revision: Option<u64>,
     window_position: Option<(i32, i32)>,
     pub(super) csp_cursor: u64,
@@ -228,7 +236,15 @@ pub(super) fn document_window_focused(state: &V8BindingState) -> Result<bool, V8
         return Ok(!state.native_platform.borrow().backend_hidden);
     }
     match request(state, Request::DocumentFocus)? {
-        Response::DocumentFocus { focused } => Ok(focused),
+        Response::DocumentFocus { focused } => {
+            if !focused
+                && let Ok(mut platform) = state.native_platform.try_borrow_mut()
+                && platform.system_focused == Some(true)
+            {
+                platform.system_focus_lapsed = true;
+            }
+            Ok(focused)
+        }
         Response::WindowSuspended | Response::WindowRetired => Ok(false),
         _ => Err(failure("document focus response mismatch")),
     }
@@ -1922,6 +1938,43 @@ fn poll_visibility_publication(
     Ok(!changed || task_current(scope, state, generation, epoch))
 }
 
+// `focused` comes from the WindowState answer the caller just received, so an
+// unchanged value costs no parent round trip and runs no script. A change runs
+// the focus update steps and then rechecks live authority.
+fn poll_system_focus(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    generation: u64,
+    epoch: u64,
+    focused: bool,
+    count: &mut usize,
+) -> Result<bool, V8BindingError> {
+    let (previous, lapsed) = {
+        let mut platform = state.native_platform.borrow_mut();
+        (
+            platform.system_focused,
+            std::mem::take(&mut platform.system_focus_lapsed),
+        )
+    };
+    let steps: &[bool] = match (previous, focused) {
+        (Some(true), false) => &[false],
+        (Some(false), true) => &[true],
+        (Some(true), true) if lapsed => &[false, true],
+        _ => {
+            state.native_platform.borrow_mut().system_focused = Some(focused);
+            return Ok(true);
+        }
+    };
+    for step in steps {
+        state.native_platform.borrow_mut().system_focused = Some(*step);
+        *count += system_focus_update(scope, state, *step)?;
+        if !task_current(scope, state, generation, epoch) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // An empty collection cannot issue a Permission RPC or dispatch a callback.
 // The caller still obtains its unconditional fresh task_snapshot immediately
 // after this group, before revision/geolocation work. Active status work keeps
@@ -2076,11 +2129,14 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
         Ok(response) => response,
         Err(_) => return Ok(count),
     };
-    match response {
-        Response::WindowState { .. } => (),
+    let system_focused = match response {
+        Response::WindowState { focused, .. } => focused,
         Response::WindowSuspended | Response::WindowRetired => return Ok(count),
         _ => return Err(failure("window state response mismatch")),
     };
+    if !poll_system_focus(scope, state, generation, epoch, system_focused, &mut count)? {
+        return Ok(count);
+    }
     let creator = state.native_worker_creator()?;
     let after = state.native_platform.borrow().csp_cursor;
     if let Response::CspEvents { events } = request(state, Request::CspEvents { after })? {
@@ -2809,7 +2865,12 @@ mod tests {
                 }
                 Request::WindowPosition => Response::WindowPosition { x: 0, y: 0 },
                 Request::DocumentFocus => Response::DocumentFocus { focused: !hidden },
-                Request::WindowState => Response::WindowState { hidden, revision, is_popup: false },
+                Request::WindowState => Response::WindowState {
+                    hidden,
+                    revision,
+                    is_popup: false,
+                    focused: true,
+                },
                 Request::Geolocation => Response::Geolocation {
                     position: if permission == PermissionState::Granted {
                         Ok(crate::platform_control::Coordinates {
@@ -2926,6 +2987,7 @@ mod tests {
                     hidden: false,
                     is_popup: false,
                     revision: 9,
+                    focused: true,
                 })
             }
         }
@@ -3088,6 +3150,91 @@ mod tests {
             assert!(eval(scope, "Document.prototype.hasFocus.call(document.implementation.createHTMLDocument('inert'))").is_false());
             state.retire_execution();
             assert!(eval(scope, "document.hasFocus()").is_false());
+        });
+    }
+    #[test]
+    fn system_focus_change_is_published_once_to_the_focused_element_and_window() {
+        struct SystemFocus {
+            inner: TestBackend,
+            focused: std::sync::atomic::AtomicBool,
+        }
+        impl Backend for SystemFocus {
+            fn request(
+                &self,
+                creator: crate::worker_wire::Creator,
+                request: Request,
+            ) -> Result<Response, String> {
+                let focused = self.focused.load(std::sync::atomic::Ordering::SeqCst);
+                if matches!(&request, Request::DocumentFocus) {
+                    return Ok(Response::DocumentFocus { focused });
+                }
+                let mut response = self.inner.request(creator, request)?;
+                if let Response::WindowState { focused: value, .. } = &mut response {
+                    *value = focused;
+                }
+                Ok(response)
+            }
+        }
+        fn seen(scope: &mut v8::PinScope) -> String {
+            eval(scope, "seen.splice(0).join(',')").to_rust_string_lossy(scope)
+        }
+        group_fixture(|scope, state, _| {
+            let backend = Arc::new(SystemFocus {
+                inner: TestBackend(Mutex::new((PermissionState::Granted, false, 1))),
+                focused: std::sync::atomic::AtomicBool::new(true),
+            });
+            let system_focus = |focused: bool| {
+                backend
+                    .focused
+                    .store(focused, std::sync::atomic::Ordering::SeqCst)
+            };
+            state.set_native_platform_backend(backend.clone());
+            eval(
+                scope,
+                "globalThis.seen=[];globalThis.field=document.createElement('input');field.id='field';document.body.append(field);for(const type of ['focus','blur','focusin','focusout'])field.addEventListener(type,e=>seen.push(['field',e.type,e.isTrusted].join(':')));addEventListener('focus',()=>seen.push('window:focus'));addEventListener('blur',()=>seen.push('window:blur'));",
+            );
+            let field = state.dom.borrow().find_by_id("field").unwrap();
+            state.dom.borrow_mut().focus(Some(field)).unwrap();
+            // The first sample publishes nothing, whatever its value.
+            poll(scope, state).unwrap();
+            assert_eq!(seen(scope), "");
+            assert!(eval(scope, "document.hasFocus()").is_true());
+            // The page loses system focus: the element keeps being the
+            // focused element of its document and is told once.
+            system_focus(false);
+            poll(scope, state).unwrap();
+            assert_eq!(
+                seen(scope),
+                "field:blur:true,field:focusout:true,window:blur"
+            );
+            assert!(eval(scope, "document.activeElement===field&&!document.hasFocus()").is_true());
+            poll(scope, state).unwrap();
+            assert_eq!(seen(scope), "");
+            // System focus returns to the same element.
+            system_focus(true);
+            poll(scope, state).unwrap();
+            assert_eq!(
+                seen(scope),
+                "window:focus,field:focus:true,field:focusin:true"
+            );
+            assert!(eval(scope, "document.activeElement===field&&document.hasFocus()").is_true());
+            poll(scope, state).unwrap();
+            assert_eq!(seen(scope), "");
+            // A loss script observed through hasFocus() that is over before
+            // the next poll is still published, as a loss and then a gain.
+            system_focus(false);
+            assert!(eval(scope, "document.hasFocus()").is_false());
+            system_focus(true);
+            poll(scope, state).unwrap();
+            assert_eq!(
+                seen(scope),
+                "field:blur:true,field:focusout:true,window:blur,window:focus,field:focus:true,field:focusin:true"
+            );
+            // A loss nobody observed between two polls publishes nothing.
+            system_focus(false);
+            system_focus(true);
+            poll(scope, state).unwrap();
+            assert_eq!(seen(scope), "");
         });
     }
     #[test]
@@ -4379,6 +4526,7 @@ mod tests {
                     hidden: true,
                     is_popup: false,
                     revision: 2,
+                    focused: true,
                 })
             } else {
                 self.0.request(creator, request)
@@ -5226,6 +5374,7 @@ mod root_registration_receipt_tests {
                 hidden: self.hidden.load(Ordering::SeqCst),
                 is_popup: false,
                 revision: 1,
+                focused: true,
             })
         }
     }

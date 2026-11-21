@@ -192,7 +192,7 @@ impl BrowserContext {
             .unwrap_or(false)
     }
     pub(crate) fn publish_blank_prerender_page(&self, page: PageId) -> Result<(), RuntimeError> {
-        let descriptor = {
+        let (descriptor, lost_foreground) = {
             let mut pages = self.inner.group.pages.lock().map_err(|_| {
                 RuntimeError::ContextService("blank publication registry poisoned".into())
             })?;
@@ -220,9 +220,12 @@ impl BrowserContext {
                     record.descriptor.status = PageStatus::Open;
                 }
             }
-            *active = Some(page);
-            pages[&page].descriptor.clone()
+            let lost_foreground = active.replace(page).filter(|previous| *previous != page);
+            (pages[&page].descriptor.clone(), lost_foreground)
         };
+        self.inner
+            .group
+            .wake_system_focus([lost_foreground, Some(page)]);
         self.inner.group.push_event(PageLifecycleEvent::Opened {
             page: descriptor.clone(),
         });

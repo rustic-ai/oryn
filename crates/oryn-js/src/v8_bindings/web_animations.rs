@@ -3886,6 +3886,7 @@ mod tests {
                     is_popup: false,
                     hidden: true,
                     revision: 1,
+                    focused: true,
                 })
             }
         }

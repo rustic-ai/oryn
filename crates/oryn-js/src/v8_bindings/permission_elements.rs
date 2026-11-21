@@ -1740,6 +1740,7 @@ mod tests {
                     is_popup: false,
                     hidden: false,
                     revision,
+                    focused: true,
                 },
                 Request::Geolocation => Response::Geolocation {
                     position: if granted {

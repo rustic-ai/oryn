@@ -168,3 +168,138 @@ fn document_focus_parent_rejects_parked_and_retired_authority() {
         Response::WindowRetired
     ));
 }
+
+#[test]
+fn system_focus_follows_the_foreground_through_popup_open_and_close() {
+    use oryn_js::{
+        message_wire::{MessageRequest, WindowTarget},
+        platform_control::{Request, Response},
+        worker_wire::Creator,
+    };
+    let context = Browser::in_process_with_config(BrowserConfig::default()).new_context();
+    // Registered first: the page a closed popup would fall back to if its
+    // opener were not preferred.
+    let bystander = context.new_page().page_id();
+    let opener = context.new_page().page_id();
+    context
+        .install_document_security(opener, "https://focus.test/outer".into(), &[])
+        .unwrap();
+    context
+        .handle_message_wire(
+            opener,
+            MessageRequest::RegisterRootDocument {
+                document_generation: 1,
+                stream_epoch: 0,
+            },
+        )
+        .unwrap();
+    let creator = Creator::Window {
+        target: WindowTarget::Root,
+        document_generation: 1,
+        stream_epoch: 0,
+    };
+    // WindowState carries the DocumentFocus answer, so a worker poll learns
+    // its own page's system focus without a further request.
+    let system_focus = |page: PageId, creator: &Creator| {
+        let Response::WindowState { focused, .. } = context
+            .native_platform_query(page, creator.clone(), Request::WindowState)
+            .unwrap()
+        else {
+            panic!("window state");
+        };
+        let Response::DocumentFocus { focused: document } = context
+            .native_platform_query(page, creator.clone(), Request::DocumentFocus)
+            .unwrap()
+        else {
+            panic!("document focus");
+        };
+        assert_eq!(focused, document);
+        focused
+    };
+    assert_eq!(*context.inner.group.active.lock().unwrap(), Some(opener));
+    assert!(system_focus(opener, &creator));
+    // The foreground page opens a popup: the popup takes system focus.
+    let popup = context
+        .new_popup_from_creator(opener, &creator)
+        .unwrap()
+        .page_id();
+    let popup_creator = context.native_initial_document_creator(popup).unwrap();
+    assert_eq!(*context.inner.group.active.lock().unwrap(), Some(popup));
+    assert!(!system_focus(opener, &creator));
+    assert!(system_focus(popup, &popup_creator));
+    // Closing it returns system focus to the live opener, not to the first
+    // open page of the group.
+    assert!(context.inner.group.close(popup));
+    assert_eq!(*context.inner.group.active.lock().unwrap(), Some(opener));
+    assert!(system_focus(opener, &creator));
+    // The driver moving the foreground is reported the same way.
+    context.activate_page(bystander).unwrap();
+    assert!(!system_focus(opener, &creator));
+    context.activate_page(opener).unwrap();
+    assert!(system_focus(opener, &creator));
+}
+
+#[tokio::test]
+async fn system_focus_loss_and_return_fire_blur_and_focus_on_the_focused_frame_element() {
+    let context = Browser::native_test_with_config(BrowserConfig::default()).new_context();
+    let outer = context.new_page();
+    let other = context.new_page();
+    outer
+        .load_html(
+            "https://focus.test/outer",
+            r#"<iframe id=inner srcdoc="<input id=field>"></iframe>"#,
+        )
+        .await
+        .unwrap();
+    other
+        .load_html("https://focus.test/other", "<p>Other</p>")
+        .await
+        .unwrap();
+    context.activate_page(outer.page_id()).unwrap();
+    assert_eq!(
+        outer
+            .evaluate(
+                r#"globalThis.seen=[];globalThis.inner=document.getElementById('inner');globalThis.field=inner.contentDocument.getElementById('field');
+                for(const type of ['focus','blur'])field.addEventListener(type,()=>seen.push('field:'+type));
+                inner.contentWindow.addEventListener('blur',()=>seen.push('inner:blur'));inner.contentWindow.addEventListener('focus',()=>seen.push('inner:focus'));
+                addEventListener('blur',()=>seen.push('outer:blur'));addEventListener('focus',()=>seen.push('outer:focus'));
+                field.focus();seen.splice(0);
+                [document.hasFocus(),inner.contentDocument.hasFocus(),inner.contentDocument.activeElement===field].join('|')"#
+            )
+            .await
+            .unwrap(),
+        "true|true|true"
+    );
+    // Another page takes system focus: every frame reports no focus, the
+    // focused element stays focused in its document and receives blur.
+    context.activate_page(other.page_id()).unwrap();
+    let mut lost = String::new();
+    for _ in 0..40 {
+        lost = outer
+            .evaluate("[document.hasFocus(),inner.contentDocument.hasFocus(),inner.contentDocument.activeElement===field,seen.filter(entry=>entry.endsWith(':blur')).sort().join(',')].join('|')")
+            .await
+            .unwrap();
+        if lost.contains("outer:blur") && lost.contains("inner:blur") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(lost, "false|false|true|field:blur,inner:blur,outer:blur");
+    // System focus returns: the same element receives focus again.
+    outer.evaluate("seen.splice(0)").await.unwrap();
+    context.activate_page(outer.page_id()).unwrap();
+    let mut regained = String::new();
+    for _ in 0..40 {
+        regained = outer
+            .evaluate("[document.hasFocus(),inner.contentDocument.hasFocus(),inner.contentDocument.activeElement===field,seen.filter(entry=>entry.endsWith(':focus')).sort().join(',')].join('|')")
+            .await
+            .unwrap();
+        if regained.contains("outer:focus") && regained.contains("field:focus") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(regained, "true|true|true|field:focus,inner:focus,outer:focus");
+    outer.close().await.unwrap();
+    other.close().await.unwrap();
+}

@@ -278,6 +278,11 @@ pub enum Response {
         is_popup: bool,
         hidden: bool,
         revision: u64,
+        /// The `DocumentFocus` answer for the same creator at the same
+        /// instant: whether the requesting page holds system focus. It says
+        /// nothing about any other page.
+        #[serde(default)]
+        focused: bool,
     },
     DocumentFocus {
         focused: bool,

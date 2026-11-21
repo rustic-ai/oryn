@@ -1656,11 +1656,16 @@ impl ContextGroup {
             .expect("browsing group lock")
             .register(page_id, opener_page_id, native_origin)
             .map_err(RuntimeError::ContextService)?;
+        let mut lost_foreground = None;
         if activate {
             for record in pages.values_mut() {
                 record.descriptor.active = false;
             }
-            *self.active.lock().expect("active page lock") = Some(page_id);
+            lost_foreground = self
+                .active
+                .lock()
+                .expect("active page lock")
+                .replace(page_id);
         }
         pages.insert(
             page_id,
@@ -1696,6 +1701,7 @@ impl ContextGroup {
             },
         );
         drop(pages);
+        self.wake_system_focus([lost_foreground, None]);
         if !hidden_prerender {
             self.push_event(PageLifecycleEvent::Opened { page: descriptor });
         }
@@ -1706,6 +1712,21 @@ impl ContextGroup {
         self.events.lock().expect("page event lock").push(event);
         self.notify.notify_waiters();
     }
+
+    /// System focus moved away from or to these pages. Their workers learn
+    /// it from their own next platform poll, each for its own page only; this
+    /// only makes an idle page run that poll now instead of on its own
+    /// cadence. No page lock may be held by the caller.
+    #[cfg(unix)]
+    fn wake_system_focus(&self, pages: [Option<PageId>; 2]) {
+        for page in pages.into_iter().flatten() {
+            if let Some(page) = self.handle(page) {
+                BrowserContext::wake_page_context_events(page);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    fn wake_system_focus(&self, _: [Option<PageId>; 2]) {}
 
     fn descriptors(&self) -> Vec<PageDescriptor> {
         self.pages
@@ -1751,8 +1772,15 @@ impl ContextGroup {
                 record.descriptor.status = PageStatus::Open;
             }
         }
-        *self.active.lock().expect("active page lock") = Some(page_id);
+        let previous = self
+            .active
+            .lock()
+            .expect("active page lock")
+            .replace(page_id);
         drop(pages);
+        if previous != Some(page_id) {
+            self.wake_system_focus([previous, Some(page_id)]);
+        }
         self.push_event(PageLifecycleEvent::Activated { page_id });
         Ok(handle)
     }
@@ -1856,6 +1884,7 @@ impl ContextGroup {
             .lock()
             .expect("active page lock")
             .is_some_and(|active| active == page_id);
+        let mut regained_foreground = None;
         if should_replace_active {
             // The foreground goes back to the page that opened this one
             // while that page is live; otherwise to the first open page.
@@ -1882,8 +1911,10 @@ impl ContextGroup {
                     })
             });
             *self.active.lock().expect("active page lock") = replacement;
+            regained_foreground = replacement;
         }
         drop(pages);
+        self.wake_system_focus([regained_foreground, None]);
         if !hidden {
             self.push_event(PageLifecycleEvent::Closed { page_id });
         }
@@ -1918,6 +1949,7 @@ impl ContextGroup {
             record.descriptor.page.document_generation.saturating_add(1);
         retire_initial_navigation_grants(&mut pages, page_id);
         let mut active = self.active.lock().expect("active page lock");
+        let mut regained_foreground = None;
         if *active == Some(page_id) {
             *active = pages
                 .values_mut()
@@ -1928,9 +1960,11 @@ impl ContextGroup {
                     record.descriptor.active = true;
                     record.descriptor.page.page_id
                 });
+            regained_foreground = *active;
         }
         drop(active);
         drop(pages);
+        self.wake_system_focus([regained_foreground, None]);
         if !hidden {
             self.push_event(PageLifecycleEvent::Crashed { page_id, detail });
         }
@@ -5469,6 +5503,14 @@ impl BrowserContext {
         {
             *hidden = true;
         }
+        // Exactly the `DocumentFocus` answer for this creator: the page is
+        // the live foreground page, visible and not a private prerender.
+        if let oryn_js::platform_control::Response::WindowState {
+            hidden, focused, ..
+        } = &mut response
+        {
+            *focused = foreground && !*hidden && !private_window;
+        }
         if !allowed {
             match &mut response{
             oryn_js::platform_control::Response::Permission{state,..}=>*state=oryn_js::platform_control::PermissionState::Denied,
@@ -6690,6 +6732,11 @@ impl BrowserContext {
         let Some(page) = self.inner.group.handle(page_id) else {
             return;
         };
+        Self::wake_page_context_events(page);
+    }
+    /// The wake itself, for a caller that already holds the live page handle.
+    #[cfg(unix)]
+    fn wake_page_context_events(page: PageHandle) {
         if let Some(sender) = page.sender.as_ref() {
             // Context events are durable in the parent journal. A full actor
             // queue therefore needs no unbounded retry: commands already ahead

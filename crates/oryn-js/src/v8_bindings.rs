@@ -49622,7 +49622,10 @@ fn focus_path_contains(dom: &DomRuntime, target: NodeId) -> Result<bool, V8Bindi
     Ok(false)
 }
 
-fn document_has_focus(
+/// The part of HTML's "has focus steps" this worker decides alone: whether
+/// the document is on the focus chain of its page. System focus is not
+/// consulted.
+fn document_in_focus_chain(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
 ) -> Result<bool, V8BindingError> {
@@ -49686,7 +49689,94 @@ fn document_has_focus(
         }
         current = parent;
     }
+    Ok(true)
+}
+
+fn document_has_focus(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<bool, V8BindingError> {
+    if !document_in_focus_chain(scope, state)? {
+        return Ok(false);
+    }
     native_platform::document_window_focused(state)
+}
+
+fn dispatch_system_focus_window_event(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    event_type: &str,
+) -> Result<(), V8BindingError> {
+    let event =
+        create_event_object_with_interface(scope, state, "FocusEvent", event_type, false, false)?;
+    let id = event_id(scope, event)?;
+    state
+        .events
+        .borrow_mut()
+        .get_mut(&id)
+        .ok_or(V8BindingError::Allocation("focus event"))?
+        .is_trusted = true;
+    global_events::dispatch(scope, state, event)?;
+    Ok(())
+}
+
+/// HTML focus update steps of one document for a change of its page's system
+/// focus. The focused area of the document is not changed: a page that loses
+/// system focus keeps its focused element, and the same element is notified
+/// again when system focus returns. A document that is not on the focus chain
+/// of its page is not notified. Returns the number of dispatched events.
+fn system_focus_update(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    focused: bool,
+) -> Result<usize, V8BindingError> {
+    if !document_in_focus_chain(scope, state)? {
+        return Ok(0);
+    }
+    let root = state.document_root();
+    // Only the deepest focused element is notified, and only by the realm of
+    // its own document. The embedding frame elements above it are not.
+    let target = {
+        let dom = state.dom.borrow();
+        dom.focused().filter(|node| {
+            *node != root && dom.arena().node_document(*node).ok().flatten() == Some(root)
+        })
+    };
+    let still_focused =
+        |node: NodeId| !state.execution_retired() && state.dom.borrow().focused() == Some(node);
+    let mut dispatched = 0;
+    if focused {
+        dispatch_system_focus_window_event(scope, state, "focus")?;
+        dispatched += 1;
+        if let Some(node) = target {
+            for name in ["focus", "focusin"] {
+                // A listener that moved or removed focus already ran its own
+                // transition; the remainder of this one is dropped.
+                if !still_focused(node) {
+                    break;
+                }
+                let event = create_focus_event_object(scope, state, name, None)?;
+                dispatch_event(scope, state, node, event)?;
+                dispatched += 1;
+            }
+        }
+    } else {
+        if let Some(node) = target {
+            for name in ["blur", "focusout"] {
+                if !still_focused(node) {
+                    break;
+                }
+                let event = create_focus_event_object(scope, state, name, None)?;
+                dispatch_event(scope, state, node, event)?;
+                dispatched += 1;
+            }
+        }
+        if !state.execution_retired() {
+            dispatch_system_focus_window_event(scope, state, "blur")?;
+            dispatched += 1;
+        }
+    }
+    Ok(dispatched)
 }
 
 pub fn focus_browsing_context(
@@ -51943,6 +52033,65 @@ fn owned_schema_publication_rejects_wrong_owner_before_any_mutation() {
         assert!(focus_in(root_context, &root));
         assert!(focus_in(a_context, &child_a));
         assert!(!focus_in(b_context, &child_b));
+        // System focus leaving and returning notifies the focused element in
+        // its own realm and the Window of every document on the focus chain,
+        // and leaves the focused element where it was. A sibling document
+        // hears nothing.
+        fn run(scope: &mut v8::PinScope, source: &str) -> String {
+            let source = v8::String::new(scope, source).unwrap();
+            let value = v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            value.to_rust_string_lossy(scope)
+        }
+        let listen = "globalThis.seen=[];addEventListener('focus',()=>seen.push('window:focus'));addEventListener('blur',()=>seen.push('window:blur'));";
+        for context in [root_context, a_context, b_context] {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            run(scope, listen);
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, a_context);
+            run(
+                scope,
+                "globalThis.field=document.querySelector('input');for(const type of ['focus','blur','focusin','focusout'])field.addEventListener(type,e=>seen.push(['field',e.type,e.isTrusted,e.relatedTarget===null].join(':')));",
+            );
+        }
+        let mut update = |context, state: &Rc<V8BindingState>, focused: bool| {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let dispatched = system_focus_update(scope, state, focused).unwrap();
+            (dispatched, run(scope, "seen.splice(0).join(',')"))
+        };
+        assert_eq!(
+            update(root_context, &root, false),
+            (1, "window:blur".to_owned())
+        );
+        assert_eq!(
+            update(a_context, &child_a, false),
+            (
+                3,
+                "field:blur:true:true,field:focusout:true:true,window:blur".to_owned()
+            )
+        );
+        assert_eq!(update(b_context, &child_b, false), (0, String::new()));
+        assert_eq!(dom.borrow().focused(), Some(input));
+        assert_eq!(
+            update(root_context, &root, true),
+            (1, "window:focus".to_owned())
+        );
+        assert_eq!(
+            update(a_context, &child_a, true),
+            (
+                3,
+                "window:focus,field:focus:true:true,field:focusin:true:true".to_owned()
+            )
+        );
+        assert_eq!(update(b_context, &child_b, true), (0, String::new()));
+        assert_eq!(dom.borrow().focused(), Some(input));
+        let mut focus_in = |context, state: &Rc<V8BindingState>| {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            document_has_focus(scope, state).unwrap()
+        };
         dom.borrow_mut().focus(Some(bd)).unwrap();
         assert!(focus_in(root_context, &root));
         assert!(!focus_in(a_context, &child_a));
