@@ -199,6 +199,7 @@ impl NativeAgentRuntime {
             if bootstrap.kind != AgentKind::AudioWorklet {
                 install_host_functions!(handles, context);
                 install_queue_microtask(handles, context);
+                install_timer_handler_source(handles, context);
             }
             let scope = &mut v8::ContextScope::new(handles, context);
             let dom = oryn_dom::html::parse("<!doctype html>")
@@ -414,12 +415,16 @@ impl NativeAgentRuntime {
             globalThis.WorkerLocation=WorkerLocation;Object.defineProperty(globalThis,'location',{{value:location,writable:false,enumerable:true,configurable:false}});
             // TimerHandler is (DOMString or Function): anything not callable is
             // converted to a string when the timer is set and compiled as script
-            // (same handling as the Window bootstrap; an eval-blocking policy
-            // makes the call return 0 without scheduling).
-            const compile=globalThis.Function;
-            const handler=fn=>{{if(typeof fn==='function')return fn;try{{return compile(String(fn))}}catch(error){{if(!(error instanceof EvalError))throw error;return null}}}};
-            globalThis.setTimeout=(fn,delay=0,...args)=>{{fn=handler(fn);return fn===null?0:schedule(fn,delay,false,args)}};
-            globalThis.setInterval=(fn,delay=0,...args)=>{{fn=handler(fn);return fn===null?0:schedule(fn,delay,true,args)}};
+            // (an eval-blocking policy makes the call return 0 without
+            // scheduling). That string is a TrustedScript sink ("WorkerGlobalScope
+            // setTimeout" / "... setInterval"): the native conversion applies the
+            // worker's Trusted Types requirement and default policy and throws a
+            // TypeError on refusal. Captured here, so author script cannot
+            // replace it; without it no string is ever compiled.
+            const compile=globalThis.Function,trusted=globalThis.__oryn_timer_handler_source;
+            const handler=(fn,repeat)=>{{if(typeof fn==='function')return fn;if(typeof trusted!=='function')throw new TypeError('timer handler must be a function');const source=trusted(fn,repeat);try{{return compile(source)}}catch(error){{if(!(error instanceof EvalError))throw error;return null}}}};
+            globalThis.setTimeout=(fn,delay=0,...args)=>{{fn=handler(fn,false);return fn===null?0:schedule(fn,delay,false,args)}};
+            globalThis.setInterval=(fn,delay=0,...args)=>{{fn=handler(fn,true);return fn===null?0:schedule(fn,delay,true,args)}};
             // NavigatorID / NavigatorLanguage / NavigatorOnLine /
             // NavigatorConcurrentHardware values, matching the Window bootstrap.
             const identity={{appCodeName:'Mozilla',appName:'Netscape',appVersion:'Oryn/0.1',platform:'MacIntel',product:'Gecko',userAgent:'Oryn/0.1',language:'en-US',languages:Object.freeze(['en-US','en']),onLine:true,hardwareConcurrency:1}};
@@ -1602,6 +1607,16 @@ mod agent_runtime_tests {
                 // still part of every real worker checkpoint.
                 AgentServiceRequest::CspEvents { .. } => {
                     Ok(AgentServiceResponse::CspEvents(Vec::new()))
+                }
+                // No policy requires Trusted Types and none refuses anything
+                // (csp.rs `check_trusted_types` for an empty policy set).
+                AgentServiceRequest::TrustedTypes(check) => {
+                    Ok(AgentServiceResponse::TrustedTypes {
+                        allowed: !matches!(
+                            check,
+                            oryn_js::trusted_types::PolicyCheck::SinkRequired
+                        ),
+                    })
                 }
                 AgentServiceRequest::BlobRegister {
                     creator,
@@ -3352,6 +3367,55 @@ mod agent_runtime_tests {
         );
         verify(message(&mut process), "received==='ONE TWO'");
         process.terminate().unwrap();
+    }
+    #[test]
+    fn worker_string_timers_are_trusted_script_sinks() {
+        // A policy owner that requires Trusted Types for script and enforces
+        // every sink mismatch; everything else is the plain fixture backend.
+        struct Enforcing(Backend);
+        impl WorkerTransport for Enforcing {
+            fn request(
+                &self,
+                request: AgentServiceRequest,
+            ) -> Result<AgentServiceResponse, WorkerError> {
+                match request {
+                    AgentServiceRequest::TrustedTypes(check) => {
+                        Ok(AgentServiceResponse::TrustedTypes {
+                            allowed: !matches!(
+                                check,
+                                oryn_js::trusted_types::PolicyCheck::Sink { .. }
+                            ),
+                        })
+                    }
+                    request => self.0.request(request),
+                }
+            }
+        }
+        // Each attempt logs the type of the returned handle or the error.
+        // Nothing fires: the delays outlive the test.
+        let source = r#"globalThis.log=[];
+const attempt=(set,handler)=>{try{log.push(typeof set(handler,100000))}catch(error){log.push(error instanceof TypeError?'TypeError':'other')}};
+attempt(setTimeout,'log.push(1)');
+trustedTypes.createPolicy('default',{createScript:(source,type,sink)=>{log.push(type+'|'+sink);return source==='blocked'?null:'void 0'}});
+attempt(setInterval,'blocked');
+attempt(setTimeout,'plain');
+attempt(setTimeout,trustedTypes.createPolicy('named',{createScript:source=>source}).createScript('void 0'));
+attempt(setInterval,()=>{});"#;
+        for kind in [AgentKind::Dedicated, AgentKind::Shared, AgentKind::Service] {
+            let backend = Arc::new(Enforcing(Backend {
+                blobs: Default::default(),
+                hub: Arc::new(Mutex::new(Default::default())),
+                scripts: BTreeMap::new(),
+            }));
+            let mut runtime =
+                NativeAgentRuntime::create(bootstrap(source, kind, ScriptType::Classic), backend)
+                    .unwrap();
+            runtime.start().unwrap();
+            assert_eq!(
+                runtime.host.evaluate_string("log.join()").unwrap(),
+                "TypeError,TrustedScript|WorkerGlobalScope setInterval,TypeError,TrustedScript|WorkerGlobalScope setTimeout,number,number,number"
+            );
+        }
     }
     #[test]
     fn worker_microtask_exception_fires_error_event_not_rejection() {

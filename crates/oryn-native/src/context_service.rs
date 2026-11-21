@@ -7939,12 +7939,18 @@ impl ParentContextService {
                         "worker cannot impersonate another page".into(),
                     ));
                 }
-                self.context_owner()?.activate_page_from_creator(
+                // A refusal is not an error: the caller's focus() returns
+                // without raising the page and without a focus event.
+                if !self.context_owner()?.activate_page_from_creator(
                     source_page_id,
                     &creator,
                     target_page_id,
                     expected,
-                )?;
+                )? {
+                    return Ok(ContextServiceResponse::PageDenied {
+                        reason: "page is not the active page".into(),
+                    });
+                }
                 Ok(ContextServiceResponse::PageActivated {
                     page_id: target_page_id,
                 })

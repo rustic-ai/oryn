@@ -46940,6 +46940,41 @@ fn trusted_string(
     })
 }
 
+/// HTML timer initialisation steps: a `setTimeout` / `setInterval` handler
+/// that is not callable is a TrustedScript sink. `sink` is "Window setTimeout",
+/// "WorkerGlobalScope setInterval" and so on. Returns the string to compile:
+/// a TrustedScript's value, the default policy's conversion, or the string
+/// itself when nothing requires Trusted Types (or only a report-only policy
+/// does).
+fn timer_handler_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &Rc<V8BindingState>,
+    handler: v8::Local<v8::Value>,
+    sink: &str,
+) -> Result<v8::Local<'s, v8::Value>, V8BindingError> {
+    let source = trusted_string(scope, state, handler, TrustedKind::Script, sink)?;
+    v8_string(scope, &source)
+}
+
+/// `timer_handler_string` for the timer host callback. On refusal the
+/// TypeError (or the exception that the handler's conversion or the default
+/// policy threw) is pending and `None` is returned: the caller must return
+/// to script without scheduling anything.
+pub fn timer_handler_source<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &Rc<V8BindingState>,
+    handler: v8::Local<v8::Value>,
+    sink: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match timer_handler_string(scope, state, handler, sink) {
+        Ok(source) => Some(source),
+        Err(error) => {
+            throw_binding_error(scope, &error);
+            None
+        }
+    }
+}
+
 /// Resolve the source accepted by Trusted Types before script admission.
 /// Parser schedulers and dynamic insertion share this operation; callers must
 /// capture attributes after it because a default policy can run author code.
@@ -63186,6 +63221,106 @@ target.srcdoc='raw';
         ));
         checks.borrow_mut().clear();
         assert!(eval(scope, "target.srcdoc=branded;target.srcdoc==='brand'"));
+        assert!(checks.borrow().is_empty());
+    }
+
+    #[test]
+    fn timer_handler_string_is_a_trusted_script_sink() {
+        initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            html::parse("<body></body>").into_runtime().unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        const SINK: &str = "WorkerGlobalScope setTimeout";
+        const REFUSED: &str = "TrustedScript required by WorkerGlobalScope setTimeout";
+        // Evaluates `handler` and converts its completion value.
+        let convert = |scope: &mut v8::PinScope, handler: &str| -> Result<String, String> {
+            v8::tc_scope!(let scope, scope);
+            let handler = v8::String::new(scope, handler).unwrap();
+            let handler = v8::Script::compile(scope, handler, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            let converted = timer_handler_string(scope, &state, handler, SINK)
+                .map(|source| source.to_rust_string_lossy(scope))
+                .map_err(|error| match error {
+                    V8BindingError::Unsupported { interface, member } => {
+                        format!("{interface} {member}")
+                    }
+                    V8BindingError::JavaScriptException => "thrown".to_owned(),
+                    _ => "other".to_owned(),
+                });
+            scope.reset();
+            converted
+        };
+        let ok = |value: &str| Ok::<String, String>(value.to_owned());
+        // No native policy owner and no local requirement: converted to a
+        // string, nothing asked.
+        assert_eq!(
+            convert(scope, "({toString(){return 'plain'}})"),
+            ok("plain")
+        );
+        let checks = Rc::new(RefCell::new(Vec::new()));
+        let saved = checks.clone();
+        let enforcing = Rc::new(Cell::new(false));
+        let enforcing_hook = enforcing.clone();
+        state.set_trusted_types_policy(Rc::new(move |_, check| {
+            saved.borrow_mut().push(check.clone());
+            Ok(match check {
+                crate::trusted_types::PolicyCheck::Sink { .. } => !enforcing_hook.get(),
+                _ => true,
+            })
+        }));
+        // Report-only requirement without a default policy: the sink is
+        // reported with its name and the string is kept.
+        assert_eq!(convert(scope, "'raw'"), ok("raw"));
+        assert!(
+            matches!(checks.borrow().last(),Some(crate::trusted_types::PolicyCheck::Sink{sink,input,..}) if sink==SINK&&input=="raw")
+        );
+        // Enforced requirement without a default policy: refused.
+        enforcing.set(true);
+        assert_eq!(convert(scope, "'raw'"), Err(REFUSED.to_owned()));
+        // The default policy converts the string.
+        assert_eq!(
+            convert(
+                scope,
+                "globalThis.seen=[];trustedTypes.createPolicy('default',{createScript(input,type,sink){seen.push(input+'|'+type+'|'+sink);if(input==='throw')throw 42;return input==='null'?null:'safe:'+input}});'accepted'"
+            ),
+            ok("safe:accepted")
+        );
+        // It received the string, the type name and the sink. (This handler
+        // string is itself converted by the policy, hence the prefix.)
+        assert_eq!(
+            convert(scope, "seen.join()"),
+            Ok(format!("safe:accepted|TrustedScript|{SINK}"))
+        );
+        // A default policy that returns null leaves the enforced refusal; one
+        // that throws has its exception rethrown and reports nothing.
+        assert_eq!(convert(scope, "'null'"), Err(REFUSED.to_owned()));
+        let reports = || {
+            checks
+                .borrow()
+                .iter()
+                .filter(|check| matches!(check, crate::trusted_types::PolicyCheck::Sink { .. }))
+                .count()
+        };
+        let before = reports();
+        assert_eq!(convert(scope, "'throw'"), Err("thrown".to_owned()));
+        assert_eq!(reports(), before);
+        // A TrustedScript is taken as it is: no default policy, no check.
+        assert_eq!(
+            convert(
+                scope,
+                "globalThis.branded=trustedTypes.createPolicy('brand',{createScript:x=>x}).createScript('brand()');'accepted'"
+            ),
+            ok("safe:accepted")
+        );
+        checks.borrow_mut().clear();
+        assert_eq!(convert(scope, "branded"), ok("brand()"));
         assert!(checks.borrow().is_empty());
     }
 

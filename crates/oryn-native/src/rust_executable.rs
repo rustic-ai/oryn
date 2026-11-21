@@ -7630,8 +7630,10 @@ globalThis.__oryn_media={color_scheme:'light',reduced_motion:'no_preference'};
 
 globalThis.__oryn_page_id=null;
 globalThis.__oryn_referrer_policy='';
-globalThis.setTimeout=(callback,delay=0,...args)=>{if(typeof callback!=='function'){try{callback=Function(String(callback))}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,false,args)};
-globalThis.setInterval=(callback,delay=0,...args)=>{if(typeof callback!=='function'){try{callback=Function(String(callback))}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,true,args)};
+{const __oryn_timer_trusted=globalThis.__oryn_timer_handler_source,__oryn_timer_source=(handler,repeat)=>{if(typeof __oryn_timer_trusted!=='function')throw new TypeError('String timer handlers are unavailable in this realm');return __oryn_timer_trusted(handler,repeat)};
+globalThis.setTimeout=(callback,delay=0,...args)=>{if(typeof callback!=='function'){callback=__oryn_timer_source(callback,false);try{callback=Function(callback)}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,false,args)};
+globalThis.setInterval=(callback,delay=0,...args)=>{if(typeof callback!=='function'){callback=__oryn_timer_source(callback,true);try{callback=Function(callback)}catch(error){if(!(error instanceof EvalError))throw error;return 0}}return __oryn_timer_schedule(callback,delay,true,args)};
+}
 globalThis.clearTimeout=id=>{__oryn_timer_cancel(Number(id))};
 globalThis.clearInterval=globalThis.clearTimeout;
 globalThis.__oryn_drain=()=>{if(typeof __oryn_poll_context==='function')__oryn_poll_context()};
@@ -17490,6 +17492,16 @@ impl RustExecutableDocument {
                                 "load_stage": self.frame_attribute_navigation_load_stage(previous),
                                 "load_delayed": load_delayed,
                                 "attribute_replace": attribute_driven && load_delayed,
+                                // Where a missing context could be: stored
+                                // for this frame under another scheduling
+                                // realm, or not stored by this document at
+                                // all (counts only, no URL).
+                                "scheduled_is_parent": scheduled_realm == parent_realm,
+                                "contexts_pending": self.pending_frame_navigations.len(),
+                                "context_under_other_realm": self
+                                    .pending_frame_navigations
+                                    .keys()
+                                    .any(|(realm, node)| *node == frame && *realm != scheduled_realm),
                                 "completion_inferred": false
                             }),
                         );
@@ -22001,6 +22013,46 @@ mod tests {
             )
             .unwrap(),
             "ok"
+        );
+    }
+
+    #[test]
+    fn window_string_timers_are_trusted_script_sinks() {
+        let config = oryn_js::trusted_types::TrustedTypesConfig {
+            require_script: true,
+            allow_any_policy: true,
+            ..Default::default()
+        };
+        let resources = BTreeMap::from([(
+            "oryn:trusted-types".into(),
+            serde_json::to_string(&config).unwrap(),
+        )]);
+        let mut page =
+            RustExecutableDocument::load_with_resources("<body></body>", &resources).unwrap();
+        // Each attempt logs the type of the returned handle or the error.
+        // Nothing fires: the delays outlive the test.
+        assert_eq!(
+            page.evaluate(
+                r#"(() => {
+            const log = [];
+            const attempt = (set, handler) => {
+                try { log.push(typeof set(handler, 100000)); }
+                catch (error) { log.push(error instanceof TypeError ? 'TypeError' : 'other'); }
+            };
+            attempt(setTimeout, 'globalThis.untrustedTimerRan = true');
+            trustedTypes.createPolicy('default', {createScript: (source, type, sink) => {
+                log.push(type + '|' + sink);
+                return source === 'blocked' ? null : 'void 0';
+            }});
+            attempt(setInterval, 'blocked');
+            attempt(setTimeout, 'plain');
+            attempt(setTimeout, trustedTypes.createPolicy('named', {createScript: source => source}).createScript('void 0'));
+            attempt(setInterval, () => {});
+            return log.join();
+        })()"#
+            )
+            .unwrap(),
+            "TypeError,TrustedScript|Window setInterval,TypeError,TrustedScript|Window setTimeout,number,number,number"
         );
     }
 

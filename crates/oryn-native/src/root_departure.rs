@@ -64,14 +64,14 @@ impl PageState {
             if job.phase==1&&ROOT_DEPARTURE_FAULT.with(|fault|fault.replace(false)){return Err(RuntimeError::EvaluationUnavailable)}
             if job.phase==0{
                 let event=job.swap.as_mut().ok_or(RuntimeError::NavigationCancelled)?;
-                if !executable.poll_page_swap(event).map_err(map_host_error)?{return Ok(false)}
+                if !executable.poll_page_swap(event).map_err(map_host_error)?{crate::native_timing::count("root_departure.pending.pageswap",1);return Ok(false)}
                 if event.canceled(){return Err(RuntimeError::NavigationCancelled)}
             }else{
                 if job.hide.is_none(){
                     job.unload_guards=executable.begin_native_unload_tree().map_err(map_host_error)?;
                     job.hide=Some(executable.prepare_native_page_transition("pagehide",job.persisted).map_err(map_host_error)?);
                 }
-                if !executable.resume_native_page_transition(job.hide.as_mut().unwrap()).map_err(map_host_error)?{return Ok(false)}
+                if !executable.resume_native_page_transition(job.hide.as_mut().unwrap()).map_err(map_host_error)?{crate::native_timing::count("root_departure.pending.pagehide",1);return Ok(false)}
             }
             if executable.form_history_root_identity()!=job.source_identity||executable.native_navigation_load_epoch()!=job.source_epoch{return Err(RuntimeError::NavigationCancelled)}
             job.phase+=1;
@@ -89,7 +89,7 @@ impl PageState {
             }
             if !job.persisted{
                 if job.unload.is_none(){job.unload=Some(executable.prepare_native_page_transition("unload",false).map_err(map_host_error)?);}
-                if !executable.resume_native_page_transition(job.unload.as_mut().unwrap()).map_err(map_host_error)?{return Ok(false)}
+                if !executable.resume_native_page_transition(job.unload.as_mut().unwrap()).map_err(map_host_error)?{crate::native_timing::count("root_departure.pending.unload",1);return Ok(false)}
                 if executable.form_history_root_identity()!=job.source_identity||executable.native_navigation_load_epoch()!=job.source_epoch{return Err(RuntimeError::NavigationCancelled)}
             }
             #[cfg(test)] if ROOT_SOURCE_CAPTURE_FAULT.with(|fault|fault.replace(false)){return Err(RuntimeError::EvaluationUnavailable)}

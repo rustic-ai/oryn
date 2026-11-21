@@ -4454,6 +4454,65 @@ mod raw_v8 {
             .set(scope, name.into(), function.into());
     }
 
+    // HTML timer initialisation steps: a handler that is not callable is a
+    // TrustedScript sink named after the global ("Window setTimeout",
+    // "WorkerGlobalScope setInterval"). The timer bootstraps call this with
+    // the handler and the repeat flag and compile only the string it returns;
+    // a refusal throws here, before anything is scheduled. The global name is
+    // read from the realm, never from the caller. Installed per realm at run
+    // time for the same reason as queueMicrotask above.
+    fn install_timer_handler_source(
+        scope: &mut v8::PinScope<'_, '_, ()>,
+        context: v8::Local<v8::Context>,
+    ) {
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let (Some(function), Some(name)) = (
+            v8::Function::builder(timer_handler_source_callback)
+                .length(2)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope),
+            v8::String::new(scope, "__oryn_timer_handler_source"),
+        ) else {
+            return;
+        };
+        context
+            .global(scope)
+            .set(scope, name.into(), function.into());
+    }
+
+    fn timer_handler_source_callback(
+        scope: &mut v8::PinScope,
+        args: v8::FunctionCallbackArguments,
+        mut return_value: v8::ReturnValue<v8::Value>,
+    ) {
+        let context = scope.get_current_context();
+        let Some(state) = context.get_slot::<V8BindingState>() else {
+            throw_type_error(scope, "timer handler realm is unavailable");
+            return;
+        };
+        let global = if context
+            .get_slot::<oryn_js::v8_bindings::WorkerExposureKind>()
+            .is_some()
+        {
+            "WorkerGlobalScope"
+        } else {
+            "Window"
+        };
+        let method = if args.get(1).boolean_value(scope) {
+            "setInterval"
+        } else {
+            "setTimeout"
+        };
+        if let Some(source) = oryn_js::v8_bindings::timer_handler_source(
+            scope,
+            &state,
+            args.get(0),
+            &format!("{global} {method}"),
+        ) {
+            return_value.set(source);
+        }
+    }
+
     fn queue_microtask_callback(
         scope: &mut v8::PinScope,
         args: v8::FunctionCallbackArguments,
@@ -4674,6 +4733,7 @@ mod raw_v8 {
         install_native_window_lifecycle(scope, context)?;
         install_host_functions!(scope, context);
         install_queue_microtask(scope, context);
+        install_timer_handler_source(scope, context);
         record_realm_memory(scope, "realm_context_created_memory", realm);
         let weak_context = v8::Weak::new(scope, context);
         scope
@@ -9658,6 +9718,9 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                     return Ok(true);
                 }
                 if transition.owner.execution_suspended() {
+                    // Why a page transition (pagehide, unload, pageshow) is
+                    // still pending, one count per poll: diagnostic only.
+                    crate::native_timing::count("page_transition.pending.root_suspended", 1);
                     return Ok(false);
                 }
                 if self.automation_realm_identity(recipient.realm) != Some(recipient.identity)
@@ -9687,6 +9750,14 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                         .iter()
                         .any(|(_, _, _, _, owner, _)| owner.execution_suspended())
                 {
+                    crate::native_timing::count(
+                        if recipient.realm == transition.root {
+                            "page_transition.pending.root_suspended"
+                        } else {
+                            "page_transition.pending.frame_suspended"
+                        },
+                        1,
+                    );
                     return Ok(false);
                 }
                 self.activate_realm(recipient.realm)?;
@@ -9714,6 +9785,14 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 }
                 if !recipient.publication_complete {
                     if !self.resume_native_history_publication(recipient.receipt.unwrap())? {
+                        crate::native_timing::count(
+                            if recipient.realm == transition.root {
+                                "page_transition.pending.root_publication"
+                            } else {
+                                "page_transition.pending.frame_publication"
+                            },
+                            1,
+                        );
                         return Ok(false);
                     }
                     // The native receipt is consumed by successful resume. Record
