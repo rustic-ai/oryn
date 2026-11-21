@@ -3800,7 +3800,16 @@ mod raw_v8 {
                     creator,
                     expected: None,
                 });
-            if !matches!(admitted, Ok(ContextServiceResponse::PageActivated { .. })) {
+            // A frame may not raise its own inactive page, but that refusal
+            // does not stop it from moving focus to a frame window inside
+            // the page. The page's root window is not focused this way, so
+            // the page gets no focus event while another page is active.
+            let within_page = matches!(admitted, Ok(ContextServiceResponse::PageDenied { .. }))
+                && endpoint.page_id == source_endpoint.page_id
+                && context.get_slot::<FrameLifetime>().is_some();
+            if !within_page
+                && !matches!(admitted, Ok(ContextServiceResponse::PageActivated { .. }))
+            {
                 return;
             }
         }

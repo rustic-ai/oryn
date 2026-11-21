@@ -11,6 +11,11 @@ pub(super) struct Snapshot {
     /// taken for some arenas need not count the native roots of the rest.
     arenas: Option<BTreeSet<oryn_dom::ArenaId>>,
 }
+#[cfg(test)]
+thread_local! {
+    /// Live ranges a snapshot capture read from a binding's range store.
+    pub(super) static RANGE_STORE_READS: Cell<usize> = const { Cell::new(0) };
+}
 impl Snapshot {
     pub(super) fn add_ref(&mut self, node: oryn_dom::NodeRef) -> Result<(), V8BindingError> {
         if self
@@ -77,19 +82,32 @@ impl Snapshot {
             }
             // Frame states can share the same range store. Native identities,
             // not the number of owners or live wrapper handles, define custody.
-            for id in state.ranges.borrow().keys() {
-                if state.static_ranges.borrow().contains(id) || !ranges.insert((arena, *id)) {
-                    continue;
+            // A live Range of this store is a range of this binding's runtime
+            // and both its endpoints are nodes of that arena, so a snapshot
+            // scoped to other arenas records none of them: the store is not
+            // read at all. (A NodeList, an iterator or a tracked lease can
+            // name a node of another arena; those are filtered per node.)
+            let recorded = roots
+                .arenas
+                .as_ref()
+                .is_none_or(|arenas| arenas.contains(&arena));
+            if recorded {
+                for id in state.ranges.borrow().keys() {
+                    if state.static_ranges.borrow().contains(id) || !ranges.insert((arena, *id)) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    RANGE_STORE_READS.with(|reads| reads.set(reads.get() + 1));
+                    let range = state.dom.borrow().live_range(LiveRangeId(*id))?;
+                    roots.add_ref(oryn_dom::NodeRef {
+                        arena,
+                        node: range.start.container,
+                    })?;
+                    roots.add_ref(oryn_dom::NodeRef {
+                        arena,
+                        node: range.end.container,
+                    })?;
                 }
-                let range = state.dom.borrow().live_range(LiveRangeId(*id))?;
-                roots.add_ref(oryn_dom::NodeRef {
-                    arena,
-                    node: range.start.container,
-                })?;
-                roots.add_ref(oryn_dom::NodeRef {
-                    arena,
-                    node: range.end.container,
-                })?;
             }
             if statics.insert(Rc::as_ptr(&state.static_range_custody) as usize) {
                 static_range_custody::owned_native_roots(state, &mut roots)?;
@@ -388,6 +406,109 @@ mod tests {
         ));
         dom.drop_live_range(id).unwrap();
         assert_eq!(dom.native_root_count(body).unwrap(), 0);
+    }
+    // A snapshot scoped to some arenas is the full snapshot restricted to
+    // them, and it does not read the range store of a binding whose arena is
+    // outside the scope: a page with hundreds of live Ranges does not pay for
+    // them when the proof is about another arena.
+    #[test]
+    fn scoped_snapshot_reads_only_the_range_stores_of_its_arenas() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body><p>a</p><p>b</p></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let ranged = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let state =
+                install_generated_bindings(scope, first, runtime(), RealmId(951), 1).unwrap();
+            assert!(
+                eval(
+                    scope,
+                    r#"(()=>{
+                globalThis.held=[];
+                const ps=document.querySelectorAll('p');
+                for(let j=0;j<ps.length;j++)for(let i=0;i<4;i++){
+                    const range=document.createRange();range.selectNodeContents(ps[j]);held.push(range);
+                }
+                return held.length===8;
+            })()"#
+                )
+                .is_true()
+            );
+            state
+        };
+        let other = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let state =
+                install_generated_bindings(scope, second, runtime(), RealmId(952), 2).unwrap();
+            assert!(eval(scope, "globalThis.held=document.createRange();true").is_true());
+            state
+        };
+        let ranged_arena = ranged.dom.borrow().arena().id();
+        let other_arena = other.dom.borrow().arena().id();
+        assert_ne!(ranged_arena, other_arena);
+        let live = ranged
+            .ranges
+            .borrow()
+            .keys()
+            .filter(|id| !ranged.static_ranges.borrow().contains(id))
+            .count();
+        assert!(live >= 8);
+        let other_live = other
+            .ranges
+            .borrow()
+            .keys()
+            .filter(|id| !other.static_ranges.borrow().contains(id))
+            .count();
+        assert!(other_live >= 1);
+        let states = [ranged.clone(), other.clone()];
+        let reads = || RANGE_STORE_READS.with(Cell::get);
+
+        let before = reads();
+        let full = Snapshot::capture(&states).unwrap();
+        assert_eq!(reads(), before + live + other_live);
+
+        let before = reads();
+        let scoped =
+            Snapshot::capture_scoped(&states, Some(BTreeSet::from([other_arena]))).unwrap();
+        assert_eq!(
+            reads(),
+            before + other_live,
+            "the range store of an arena outside the scope is not read"
+        );
+        assert!(!scoped.owned.contains_key(&ranged_arena));
+        assert_eq!(scoped.owned.get(&other_arena), full.owned.get(&other_arena));
+        assert_eq!(scoped.live_documents, full.live_documents);
+
+        let before = reads();
+        let scoped =
+            Snapshot::capture_scoped(&states, Some(BTreeSet::from([ranged_arena]))).unwrap();
+        assert_eq!(reads(), before + live);
+        assert!(!scoped.owned.contains_key(&other_arena));
+        assert_eq!(
+            scoped.owned.get(&ranged_arena),
+            full.owned.get(&ranged_arena)
+        );
+        let endpoints = scoped
+            .owned
+            .get(&ranged_arena)
+            .map(|nodes| nodes.values().sum::<u32>())
+            .unwrap_or(0);
+        assert!(endpoints >= 16, "two endpoints for each live Range");
+        scoped.validate(&ranged.dom.borrow()).unwrap();
+
+        let before = reads();
+        let empty = Snapshot::capture_scoped(&states, Some(BTreeSet::new())).unwrap();
+        assert_eq!(reads(), before);
+        assert!(empty.owned.is_empty());
     }
     #[test]
     fn platform_lease_candidates_follow_registration_replacement_and_collection() {

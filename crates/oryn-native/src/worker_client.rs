@@ -4150,18 +4150,29 @@ fn verify_running_worker(pid: u32, expected_path: &Path) -> Result<(), RuntimeEr
     let mut attributes = GuestAttributes::new();
     attributes.set_pid(pid.cast_signed());
     let deadline = Instant::now() + Duration::from_millis(100);
+    let mut attempts = 0_u32;
     loop {
         match SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE) {
             Ok(code) => {
-                code.check_validity(
+                // The requirement must hold before the worker is used. A
+                // check made while the kernel is still settling the code
+                // identity of a process that has just been launched can
+                // fail under load, so it is repeated until the deadline;
+                // the worker is never admitted without a passing check.
+                if let Err(error) = code.check_validity(
                     Flags::STRICT_VALIDATE | Flags::NO_NETWORK_ACCESS,
                     &worker_requirement()?,
-                )
-                .map_err(|error| {
-                    RuntimeError::SandboxUnavailable(format!(
-                        "launched worker failed dynamic code validation: {error}"
-                    ))
-                })?;
+                ) {
+                    if Instant::now() < deadline {
+                        attempts += 1;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Err(RuntimeError::SandboxUnavailable(format!(
+                        "launched worker failed dynamic code validation: {error} (after {attempts} retries, code status {})",
+                        running_code_status(pid)
+                    )));
+                }
                 let actual_path = code
                     .path(Flags::NONE)
                     .ok()
@@ -4187,6 +4198,35 @@ fn verify_running_worker(pid: u32, expected_path: &Path) -> Result<(), RuntimeEr
                 )));
             }
         }
+    }
+}
+
+/// Kernel code-signing status flags of `pid`, for the failure message only.
+#[cfg(target_os = "macos")]
+fn running_code_status(pid: u32) -> String {
+    const CS_OPS_STATUS: u32 = 0;
+    unsafe extern "C" {
+        fn csops(
+            pid: libc::pid_t,
+            ops: u32,
+            useraddr: *mut libc::c_void,
+            usersize: libc::size_t,
+        ) -> libc::c_int;
+    }
+    let mut flags = 0_u32;
+    // SAFETY: csops writes at most the supplied four-byte status word.
+    let status = unsafe {
+        csops(
+            pid.cast_signed(),
+            CS_OPS_STATUS,
+            (&raw mut flags).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    if status == 0 {
+        format!("{flags:#x}")
+    } else {
+        format!("unavailable ({})", std::io::Error::last_os_error())
     }
 }
 

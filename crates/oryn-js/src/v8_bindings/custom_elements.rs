@@ -379,6 +379,97 @@ fn retain_registry_from_node(
     Ok(())
 }
 
+/// What the native root ledger alone says about a node's retention, before
+/// any traced lease is counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerRetention {
+    /// The document of a binding that is not retired is on the node's
+    /// retention chain: retained, whatever the traced owners hold.
+    Retained,
+    /// No such document and no native lease on the chain: a traced lease is
+    /// a native lease, so no snapshot can find an independent owner there.
+    Unretained,
+    /// No such document, but a node of the chain holds a native lease. Only
+    /// the traced-root snapshot tells whether V8's graph owns all of them.
+    Leased,
+}
+/// `native_retention` without the traced-root snapshot. It follows the same
+/// chain (retention parent, else template host; a cycle ends it) and answers
+/// from the two inputs of `Snapshot::independent` that need no snapshot: the
+/// documents of live bindings and whether a node has a native lease at all.
+/// `Retained` and `Unretained` are the answers `native_retention` gives with
+/// any valid snapshot of this arena; `Leased` is no answer.
+fn ledger_retention(
+    dom: &DomRuntime,
+    documents: Option<&BTreeSet<NodeId>>,
+    node: NodeId,
+    memo: &mut BTreeMap<NodeId, LedgerRetention>,
+) -> Result<LedgerRetention, V8BindingError> {
+    let mut path = Vec::new();
+    let mut visiting = BTreeSet::new();
+    let mut current = Some(node);
+    let mut cycle = false;
+    let mut tail = loop {
+        let Some(node) = current else {
+            break LedgerRetention::Unretained;
+        };
+        if let Some(known) = memo.get(&node) {
+            break *known;
+        }
+        if !visiting.insert(node) {
+            cycle = true;
+            break LedgerRetention::Unretained;
+        }
+        if documents.is_some_and(|documents| documents.contains(&node)) {
+            path.push((node, false));
+            break LedgerRetention::Retained;
+        }
+        path.push((node, dom.native_root_count(node)? != 0));
+        current = dom
+            .retention_parent(node)?
+            .or(dom.arena().get(node)?.template_host);
+    };
+    // Every node of a cycle reaches every other one: a lease anywhere on the
+    // path leaves all of it undecided.
+    if cycle && path.iter().any(|(_, leased)| *leased) {
+        tail = LedgerRetention::Leased;
+    }
+    // A node's answer covers the chain from that node on.
+    for (node, leased) in path.into_iter().rev() {
+        if leased && tail == LedgerRetention::Unretained {
+            tail = LedgerRetention::Leased;
+        }
+        memo.insert(node, tail);
+    }
+    Ok(tail)
+}
+/// The ledger walk for one node carrying `registry`: a decided retention
+/// roots the registry at once; an undecided one names the arena whose traced
+/// leases have to be counted.
+fn retain_registry_from_ledger(
+    dom: &DomRuntime,
+    documents: Option<&BTreeSet<NodeId>>,
+    node: NodeId,
+    registry: u64,
+    retained: &mut BTreeSet<u64>,
+    undecided: &mut BTreeSet<(oryn_dom::ArenaId, u64)>,
+    memo: &mut BTreeMap<NodeId, LedgerRetention>,
+) -> Result<(), V8BindingError> {
+    if retained.contains(&registry) {
+        return Ok(());
+    }
+    match ledger_retention(dom, documents, node, memo)? {
+        LedgerRetention::Retained => {
+            retained.insert(registry);
+        }
+        LedgerRetention::Leased => {
+            undecided.insert((dom.arena().id(), registry));
+        }
+        LedgerRetention::Unretained => {}
+    }
+    Ok(())
+}
+
 fn live_document_registry_ids(states: &[Rc<V8BindingState>]) -> BTreeSet<u64> {
     states
         .iter()
@@ -407,6 +498,19 @@ thread_local! {
     static REGISTRY_ROOTS_CREATED: Cell<usize> = const { Cell::new(0) };
     /// Recompute on every refresh, as before the roots were keyed.
     static RECOMPUTE_REGISTRY_ROOTS: Cell<bool> = const { Cell::new(false) };
+    /// Refreshes that captured the traced-root snapshot.
+    static REGISTRY_ROOT_SNAPSHOTS: Cell<usize> = const { Cell::new(0) };
+    /// Capture the snapshot for every proved arena and decide nothing from
+    /// the ledger alone, as before the ledger walk.
+    static SNAPSHOT_EVERY_PROOF: Cell<bool> = const { Cell::new(false) };
+}
+#[cfg(test)]
+fn snapshot_every_proof() -> bool {
+    SNAPSHOT_EVERY_PROOF.with(Cell::get)
+}
+#[cfg(not(test))]
+fn snapshot_every_proof() -> bool {
+    false
 }
 #[cfg(test)]
 fn recompute_registry_roots() -> bool {
@@ -541,34 +645,124 @@ pub(super) fn refresh_native_registry_roots(
     let mut runtimes: BTreeMap<usize, (SharedDomRuntime, Vec<Rc<V8BindingState>>)> =
         BTreeMap::new();
     // Diagnostic only: the time spent proving retention for a registry that
-    // no live document roots (snapshot, ledger validation and the walk). The
-    // stage exists only in refreshes that build the snapshot.
+    // no live document roots (the ledger walk and, when it is needed, the
+    // snapshot, its validation and the snapshot walk). The stage exists only
+    // in refreshes that prove an arena.
     let _proof_stage = if proof_arenas.is_empty() {
         None
     } else {
         native_binding_stage(scope, "custom.registry.root_proof")
     };
-    let roots = if proof_arenas.is_empty() {
-        traced_native_roots::Snapshot::default()
-    } else {
-        #[cfg(test)]
-        REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(proofs.get() + 1));
-        traced_native_roots::Snapshot::capture_scoped(&states, Some(proof_arenas.clone()))?
-    };
-    for state in states {
-        if !proof_arenas.contains(&state.dom.borrow().arena().id()) {
+    #[cfg(test)]
+    {
+        if !proof_arenas.is_empty() {
+            REGISTRY_ROOT_PROOFS.with(|proofs| proofs.set(proofs.get() + 1));
+        }
+    }
+    let mut live_documents: BTreeMap<oryn_dom::ArenaId, BTreeSet<NodeId>> = BTreeMap::new();
+    for state in &states {
+        let arena = state.dom.borrow().arena().id();
+        if !state.execution_retired() {
+            live_documents
+                .entry(arena)
+                .or_default()
+                .insert(state.document_root());
+        }
+        if !proof_arenas.contains(&arena) {
             continue;
         }
         runtimes
             .entry(Rc::as_ptr(&state.dom) as usize)
             .or_insert_with(|| (state.dom.clone(), Vec::new()))
             .1
-            .push(state);
+            .push(state.clone());
     }
+    // The snapshot costs one entry per traced native lease of the arena
+    // (every endpoint of every live Range, every node of every live
+    // NodeList), on every generated operation. Most proofs do not need it.
+    // `Snapshot::independent` is true for the document of a binding that is
+    // not retired, whatever the leases are, and false for a node without a
+    // native lease, whatever the traced owners hold (a traced lease is a
+    // native lease). So the same walks run first on the ledger alone: a
+    // registry with a node whose chain reaches a live document is retained,
+    // one whose chains hold no lease is not, and the snapshot is taken only
+    // for the arenas where a registry stayed undecided: a leased node on a
+    // chain that reaches no live document. This is the same decision, made
+    // on every refresh from the current ledger; nothing is deferred and
+    // nothing is remembered, so a registry that newly needs a root gets it
+    // in the refresh of the operation that made it so, before V8 can collect
+    // its object (definitions hold their constructors weakly; only that
+    // object keeps them alive).
+    let mut undecided = BTreeSet::new();
+    if !snapshot_every_proof() {
+        for (runtime, states) in runtimes.values() {
+            let Ok(dom) = runtime.try_borrow() else {
+                return Ok(());
+            };
+            let documents = live_documents.get(&dom.arena().id());
+            let mut memo = BTreeMap::new();
+            for registry in &registries {
+                let id = registry.id.get();
+                if ids.contains(&id) {
+                    continue;
+                }
+                for node in dom.arena().custom_registry_nodes(id) {
+                    retain_registry_from_ledger(
+                        &dom,
+                        documents,
+                        node,
+                        id,
+                        &mut ids,
+                        &mut undecided,
+                        &mut memo,
+                    )?;
+                    if ids.contains(&id) {
+                        break;
+                    }
+                }
+            }
+            for state in states {
+                for (node, element) in state.custom_elements.elements.borrow().iter() {
+                    if dom.arena().get(*node).is_ok() {
+                        retain_registry_from_ledger(
+                            &dom,
+                            documents,
+                            *node,
+                            element.definition.registry,
+                            &mut ids,
+                            &mut undecided,
+                            &mut memo,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    // A registry another arena has rooted in the meantime needs no snapshot.
+    let snapshot_arenas = if snapshot_every_proof() {
+        proof_arenas.clone()
+    } else {
+        undecided
+            .into_iter()
+            .filter(|(_, registry)| !ids.contains(registry))
+            .map(|(arena, _)| arena)
+            .collect::<BTreeSet<_>>()
+    };
+    let roots = if snapshot_arenas.is_empty() {
+        traced_native_roots::Snapshot::default()
+    } else {
+        #[cfg(test)]
+        REGISTRY_ROOT_SNAPSHOTS.with(|snapshots| snapshots.set(snapshots.get() + 1));
+        traced_native_roots::Snapshot::capture_scoped(&states, Some(snapshot_arenas.clone()))?
+    };
     for (_, (runtime, states)) in runtimes {
         let Ok(dom) = runtime.try_borrow() else {
             return Ok(());
         };
+        // Everything in an arena that needs no snapshot is already decided.
+        if !snapshot_arenas.contains(&dom.arena().id()) {
+            continue;
+        }
         // The cache lives for this borrow only: adoption, root-release and
         // document replacement cannot make an old reachability result valid.
         roots.validate(&dom)?;
@@ -5627,6 +5821,506 @@ mod form_associated_regressions {
         assert_eq!(pool.scopes.len(), 3);
     }
 
+    fn registry_root_snapshots() -> usize {
+        REGISTRY_ROOT_SNAPSHOTS.with(Cell::get)
+    }
+    /// The refresh as it was before the ledger walk, the rootless-arena rule
+    /// and the keyed reuse: every candidate arena snapshotted and proved, on
+    /// a full recomputation. The reference answer.
+    fn snapshot_proved_registry_roots(scope: &mut v8::PinScope) -> BTreeSet<u64> {
+        SNAPSHOT_EVERY_PROOF.with(|flag| flag.set(true));
+        PROVE_ROOTLESS_ARENAS.with(|flag| flag.set(true));
+        RECOMPUTE_REGISTRY_ROOTS.with(|flag| flag.set(true));
+        let roots = refreshed_registry_roots(scope);
+        SNAPSHOT_EVERY_PROOF.with(|flag| flag.set(false));
+        PROVE_ROOTLESS_ARENAS.with(|flag| flag.set(false));
+        RECOMPUTE_REGISTRY_ROOTS.with(|flag| flag.set(false));
+        roots
+    }
+    fn scoped_registry_ids(scope: &mut v8::PinScope, globals: &[u64]) -> Vec<u64> {
+        scope
+            .get_slot::<RegistryPool>()
+            .unwrap()
+            .scopes
+            .keys()
+            .copied()
+            .filter(|id| !globals.contains(id))
+            .collect()
+    }
+
+    // The roots after a refresh are those of the snapshot proof at every step
+    // of a document's life: both realms live, an element of a scoped registry
+    // adopted into the other document, the first document retired, a native
+    // lease on one of its nodes taken and released, a Range of the live realm
+    // on it dropped, the scoped registry's object unreferenced, the adopted
+    // element removed; with collections in between.
+    #[test]
+    fn ledger_decided_roots_equal_the_snapshot_proof_through_a_document_life() {
+        super::super::tests::initialize_v8();
+        let departed_dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><x-kept></x-kept></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let current_dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let token = v8::String::new(scope, "registry-root-ledger-life").unwrap();
+        first.set_security_token(token.into());
+        second.set_security_token(token.into());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom.clone(), RealmId(831), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom.clone(), RealmId(832), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        // One refresh as the page pays for it, compared with the reference.
+        macro_rules! roots {
+            ($scope:ident, $label:expr) => {{
+                let scope = &mut v8::ContextScope::new($scope, second);
+                let roots = refreshed_registry_roots(scope);
+                assert_eq!(roots, snapshot_proved_registry_roots(scope), $label);
+                roots
+            }};
+        }
+        macro_rules! collect {
+            ($scope:ident) => {{
+                {
+                    let scope = &mut v8::ContextScope::new($scope, second);
+                    scope.low_memory_notification();
+                    scope.low_memory_notification();
+                }
+                let _ = current.process_weak_releases();
+                let _ = departed.process_weak_releases();
+            }};
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let destination = wrap_node(scope, &current, current.document_root()).unwrap();
+            let key = v8::String::new(scope, "destination").unwrap();
+            first
+                .global(scope)
+                .set(scope, key.into(), destination.into());
+            assert!(
+                eval(
+                    scope,
+                    r#"(()=>{
+                      globalThis.scoped=new CustomElementRegistry();
+                      scoped.define('x-kept',class extends HTMLElement{});
+                      globalThis.moved=document.createElement('div',{customElementRegistry:scoped});
+                      globalThis.kept=document.createRange();kept.selectNodeContents(document.body);
+                      return moved.customElementRegistry===scoped;
+                    })()"#
+                )
+                .is_true()
+            );
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let foreign = wrap_node(scope, &departed, departed.document_root()).unwrap();
+            let key = v8::String::new(scope, "foreign").unwrap();
+            second.global(scope).set(scope, key.into(), foreign.into());
+            assert!(
+                eval(
+                    scope,
+                    "globalThis.range=document.createRange();range.selectNodeContents(foreign.body);true"
+                )
+                .is_true()
+            );
+        }
+        let scoped_ids = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            scoped_registry_ids(scope, &[departed_id, current_id])
+        };
+        assert_eq!(scoped_ids.len(), 1);
+        let scoped_id = scoped_ids[0];
+        let both = roots!(scope, "both realms live");
+        assert!(both.contains(&departed_id) && both.contains(&current_id));
+
+        // Adoption: the element is connected to the live document. Its chain
+        // reaches that document, so no snapshot is needed to root the scope.
+        {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            assert!(
+                eval(
+                    scope,
+                    "destination.body.append(moved);delete globalThis.moved"
+                )
+                .is_true()
+            );
+        }
+        let snapshots = registry_root_snapshots();
+        let adopted = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            refreshed_registry_roots(scope)
+        };
+        assert_eq!(
+            registry_root_snapshots(),
+            snapshots,
+            "a chain that reaches a live document is decided from the ledger"
+        );
+        assert!(adopted.contains(&scoped_id));
+        assert_eq!(roots!(scope, "adopted into the live document"), adopted);
+
+        departed.retire_execution();
+        let retired = roots!(scope, "first document retired");
+        assert!(retired.contains(&current_id) && retired.contains(&scoped_id));
+        collect!(scope);
+        let retired = roots!(scope, "retired, after a collection");
+        assert!(retired.contains(&current_id) && retired.contains(&scoped_id));
+
+        // A native lease nothing traced owns, on a node of the retired
+        // document: that chain reaches no live document, so the snapshot is
+        // taken, and the document's registry is rooted by it.
+        let kept = {
+            let dom = departed_dom.borrow();
+            dom.query_selector(dom.document(), "x-kept")
+                .unwrap()
+                .unwrap()
+        };
+        departed_dom.borrow_mut().retain_native(kept).unwrap();
+        let snapshots = registry_root_snapshots();
+        let leased = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            refreshed_registry_roots(scope)
+        };
+        assert_eq!(
+            registry_root_snapshots(),
+            snapshots + 1,
+            "a leased node on a chain without a live document needs the snapshot"
+        );
+        assert!(leased.contains(&departed_id) && leased.contains(&scoped_id));
+        assert_eq!(
+            roots!(scope, "native lease in the retired document"),
+            leased
+        );
+        collect!(scope);
+        let leased = roots!(scope, "leased, after a collection");
+        assert!(leased.contains(&departed_id) && leased.contains(&scoped_id));
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let pool = scope.get_slot::<RegistryPool>().unwrap();
+            assert!(pool.scopes.contains_key(&departed_id));
+        }
+        departed_dom.borrow_mut().release_native(kept).unwrap();
+        roots!(scope, "native lease released");
+
+        // The live realm drops its Range on the retired document.
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            assert!(eval(scope, "delete globalThis.range").is_true());
+        }
+        collect!(scope);
+        roots!(scope, "Range of the live realm dropped");
+
+        // Nothing in JavaScript names the scoped registry any more; the
+        // adopted element in the live document still does.
+        {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            assert!(eval(scope, "delete globalThis.scoped").is_true());
+        }
+        let unnamed = roots!(scope, "scoped registry object unreferenced");
+        assert!(unnamed.contains(&scoped_id));
+        collect!(scope);
+        let unnamed = roots!(scope, "unreferenced, after a collection");
+        assert!(unnamed.contains(&scoped_id));
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let pool = scope.get_slot::<RegistryPool>().unwrap();
+            assert!(pool.scopes.contains_key(&scoped_id));
+        }
+
+        // The adopted element leaves the live document.
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            assert!(eval(scope, "document.body.lastChild.remove();true").is_true());
+        }
+        roots!(scope, "adopted element removed");
+        {
+            let mut dom = current_dom.borrow_mut();
+            let mutations = dom.drain_mutations();
+            let _ = dom.release_mutation_roots(&mutations);
+        }
+        roots!(scope, "removal delivered");
+        collect!(scope);
+        let last = roots!(scope, "removed, after a collection");
+        assert!(last.contains(&current_id));
+    }
+
+    // Why the root cannot wait for a later checkpoint. Definitions hold their
+    // constructors weakly; the registry's object is what keeps them alive.
+    // Here the only thing that retains a scoped registry is a node of a
+    // retired document under a native lease, and the collection comes right
+    // after the refresh of the operation, before anything else runs.
+    #[test]
+    fn natively_leased_node_of_a_retired_document_keeps_definitions_through_a_collection() {
+        super::super::tests::initialize_v8();
+        let departed_dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><x-kept></x-kept></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let current_dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let departed = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            install_generated_bindings(scope, first, departed_dom.clone(), RealmId(833), 1).unwrap()
+        };
+        let current = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, current_dom, RealmId(834), 2).unwrap()
+        };
+        let departed_id = departed.custom_elements.id.get();
+        let current_id = current.custom_elements.id.get();
+        let weak = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            v8::scope!(let inner, scope);
+            let registry = eval(
+                inner,
+                r#"(()=>{
+                  globalThis.scoped=new CustomElementRegistry();
+                  scoped.define('x-kept',class extends HTMLElement{ping(){return 42}});
+                  return scoped;
+                })()"#,
+            )
+            .try_cast::<v8::Object>()
+            .unwrap();
+            v8::Weak::new(inner, registry)
+        };
+        let scoped_ids = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            scoped_registry_ids(scope, &[departed_id, current_id])
+        };
+        assert_eq!(scoped_ids.len(), 1);
+        let scoped_id = scoped_ids[0];
+        // A node no wrapper was ever made for, associated natively.
+        let kept = {
+            let dom = departed_dom.borrow();
+            dom.query_selector(dom.document(), "x-kept")
+                .unwrap()
+                .unwrap()
+        };
+        departed_dom
+            .borrow_mut()
+            .set_custom_element_registry(kept, Some(scoped_id))
+            .unwrap();
+        departed_dom.borrow_mut().retain_native(kept).unwrap();
+        departed.retire_execution();
+        {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            assert!(eval(scope, "delete globalThis.scoped").is_true());
+        }
+        // The refresh of that operation, then a collection before any other.
+        let snapshots = registry_root_snapshots();
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let roots = refreshed_registry_roots(scope);
+            assert!(roots.contains(&scoped_id) && roots.contains(&current_id));
+        }
+        assert_eq!(registry_root_snapshots(), snapshots + 1);
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            scope.low_memory_notification();
+            scope.low_memory_notification();
+            v8::scope!(let inner, scope);
+            assert!(
+                weak.to_local(inner).is_some(),
+                "the registry keeps its object, not a new one"
+            );
+            let registry = registry_by_id(inner, scoped_id).unwrap();
+            let definition = registry
+                .definitions
+                .borrow()
+                .get("x-kept")
+                .cloned()
+                .unwrap();
+            assert!(
+                definition.constructor.local(inner).is_some(),
+                "the definition still has its constructor"
+            );
+            let roots = refreshed_registry_roots(inner);
+            assert!(roots.contains(&scoped_id));
+            assert_eq!(snapshot_proved_registry_roots(inner), roots);
+        }
+        // Without the lease nothing retains it: unrooted by the next
+        // refresh, collected, and then dropped from the pool.
+        departed_dom.borrow_mut().release_native(kept).unwrap();
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            let roots = refreshed_registry_roots(scope);
+            assert!(!roots.contains(&scoped_id));
+            assert_eq!(snapshot_proved_registry_roots(scope), roots);
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            scope.low_memory_notification();
+            scope.low_memory_notification();
+            v8::scope!(let inner, scope);
+            assert!(weak.to_local(inner).is_none());
+            refresh_native_registry_roots(inner).unwrap();
+            let pool = inner.get_slot::<RegistryPool>().unwrap();
+            assert!(!pool.scopes.contains_key(&scoped_id));
+        }
+    }
+
+    // The same in a live document, seen from script: an element nothing in
+    // JavaScript has ever named keeps its scoped registry (the same object,
+    // with its definition) through a collection, and upgrades from it.
+    #[test]
+    fn unwrapped_connected_element_upgrades_from_its_scoped_registry_after_a_collection() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><x-kept></x-kept></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state =
+            install_generated_bindings(scope, context, dom.clone(), RealmId(835), 1).unwrap();
+        let global_id = state.custom_elements.id.get();
+        assert!(
+            eval(
+                scope,
+                r#"(()=>{
+                  globalThis.scoped=new CustomElementRegistry();scoped.marker=7;
+                  scoped.define('x-kept',class extends HTMLElement{ping(){return 42}});
+                  return true;
+                })()"#
+            )
+            .is_true()
+        );
+        let scoped_ids = scoped_registry_ids(scope, &[global_id]);
+        assert_eq!(scoped_ids.len(), 1);
+        let scoped_id = scoped_ids[0];
+        let kept = {
+            let dom = dom.borrow();
+            dom.query_selector(dom.document(), "x-kept")
+                .unwrap()
+                .unwrap()
+        };
+        dom.borrow_mut()
+            .set_custom_element_registry(kept, Some(scoped_id))
+            .unwrap();
+        assert!(eval(scope, "delete globalThis.scoped").is_true());
+        let snapshots = registry_root_snapshots();
+        let roots = refreshed_registry_roots(scope);
+        assert_eq!(roots, BTreeSet::from([global_id, scoped_id]));
+        assert_eq!(
+            registry_root_snapshots(),
+            snapshots,
+            "connected to the live document: decided from the ledger"
+        );
+        scope.low_memory_notification();
+        scope.low_memory_notification();
+        assert!(
+            eval(
+                scope,
+                r#"(()=>{
+                  const element=document.body.firstChild;
+                  const registry=element.customElementRegistry;
+                  if(registry===customElements||registry.marker!==7)return false;
+                  const defined=registry.get('x-kept');
+                  if(typeof defined!=='function')return false;
+                  registry.initialize(element);
+                  return element instanceof defined&&element.ping()===42;
+                })()"#
+            )
+            .is_true()
+        );
+        assert_eq!(
+            snapshot_proved_registry_roots(scope),
+            BTreeSet::from([global_id, scoped_id])
+        );
+    }
+
+    // A page with hundreds of live Ranges and an element of a scoped registry
+    // in its document: every operation still proves that registry's root, and
+    // none of the proofs reads the traced owners.
+    #[test]
+    fn a_thousand_operations_among_live_ranges_take_no_traced_root_snapshot() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><p>a</p><p>b</p></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(836), 1).unwrap();
+        let global_id = state.custom_elements.id.get();
+        assert!(
+            eval(
+                scope,
+                r#"(()=>{
+                  globalThis.scoped=new CustomElementRegistry();
+                  document.body.append(document.createElement('div',{customElementRegistry:scoped}));
+                  globalThis.held=[];globalThis.turn=0;
+                  for(let i=0;i<200;i++){
+                    const range=document.createRange();
+                    range.selectNodeContents(document.body.firstChild);
+                    held.push(range);
+                  }
+                  return held.length===200;
+                })()"#
+            )
+            .is_true()
+        );
+        let scoped_ids = scoped_registry_ids(scope, &[global_id]);
+        assert_eq!(scoped_ids.len(), 1);
+        let expected = BTreeSet::from([global_id, scoped_ids[0]]);
+        assert_eq!(refreshed_registry_roots(scope), expected);
+        let (proofs, snapshots) = (registry_root_proofs(), registry_root_snapshots());
+        for _ in 0..1000 {
+            v8::scope!(let inner, scope);
+            assert!(
+                eval(
+                    inner,
+                    r#"(()=>{
+                      const range=held[turn++%held.length];
+                      range.setStart(document.body.lastChild,0);
+                      range.collapse(turn%2===0);
+                      return true;
+                    })()"#
+                )
+                .is_true()
+            );
+            assert_eq!(refreshed_registry_roots(inner), expected);
+        }
+        assert!(
+            registry_root_proofs() >= proofs + 1000,
+            "the scoped registry is proved by every refresh"
+        );
+        assert_eq!(
+            registry_root_snapshots(),
+            snapshots,
+            "no refresh captured the traced-root snapshot"
+        );
+        assert_eq!(snapshot_proved_registry_roots(scope), expected);
+        assert_eq!(registry_root_snapshots(), snapshots + 1);
+    }
+
     #[test]
     fn registry_document_owner_prefers_live_exact_binding_and_never_falls_back_from_retirement() {
         super::super::tests::initialize_v8();
@@ -9626,6 +10320,109 @@ mod native_retention_memo_tests {
                 dom.retained_by_native_root(node).unwrap()
             );
         }
+        dom.release_wrapper(root).unwrap();
+    }
+    // The ledger walk against the snapshot walk, with a snapshot that counts
+    // no traced lease: where the ledger decides, the snapshot walk agrees;
+    // where it does not, some node of the chain holds a lease.
+    #[test]
+    fn ledger_walk_decides_live_documents_and_leaseless_chains_only() {
+        let mut dom = oryn_dom::html::parse("<section><div><i></i><b></b></div></section>")
+            .into_runtime()
+            .unwrap();
+        let document = dom.document();
+        let root = dom.query_selector(document, "section").unwrap().unwrap();
+        let middle = dom.query_selector(document, "div").unwrap().unwrap();
+        let leaf = dom.query_selector(document, "i").unwrap().unwrap();
+        let sibling = dom.query_selector(document, "b").unwrap().unwrap();
+        let live = BTreeSet::from([document]);
+        let roots = traced_native_roots::Snapshot::default();
+        let agree = |dom: &DomRuntime| {
+            let (mut ledger, mut snapshot) = (BTreeMap::new(), BTreeMap::new());
+            for (node, _) in dom.arena().iter() {
+                let decided = ledger_retention(dom, None, node, &mut ledger).unwrap();
+                // No traced lease and no live document in `roots`: a chain
+                // is retained exactly when one of its nodes holds a lease.
+                assert_eq!(
+                    decided == LedgerRetention::Leased,
+                    native_retention(dom, &roots, node, &mut snapshot).unwrap()
+                );
+                assert_ne!(decided, LedgerRetention::Retained);
+                assert_eq!(
+                    ledger_retention(dom, None, node, &mut ledger).unwrap(),
+                    decided
+                );
+            }
+        };
+        assert!(!dom.has_native_roots());
+        agree(&dom);
+        // Connected: the live document decides, with or without a lease.
+        let mut memo = BTreeMap::new();
+        assert_eq!(
+            ledger_retention(&dom, Some(&live), leaf, &mut memo).unwrap(),
+            LedgerRetention::Retained
+        );
+        assert_eq!(memo.get(&document), Some(&LedgerRetention::Retained));
+        assert_eq!(memo.get(&middle), Some(&LedgerRetention::Retained));
+        assert_eq!(
+            ledger_retention(&dom, None, leaf, &mut BTreeMap::new()).unwrap(),
+            LedgerRetention::Unretained
+        );
+        dom.retain_native(middle).unwrap();
+        agree(&dom);
+        let mut memo = BTreeMap::new();
+        assert_eq!(
+            ledger_retention(&dom, None, leaf, &mut memo).unwrap(),
+            LedgerRetention::Leased
+        );
+        assert_eq!(
+            memo.get(&root),
+            Some(&LedgerRetention::Unretained),
+            "an answer covers the chain from its node on"
+        );
+        assert_eq!(
+            ledger_retention(&dom, None, sibling, &mut memo).unwrap(),
+            LedgerRetention::Leased,
+            "through the remembered answer of the leased parent"
+        );
+        assert_eq!(
+            ledger_retention(&dom, Some(&live), leaf, &mut BTreeMap::new()).unwrap(),
+            LedgerRetention::Retained,
+            "a live document beyond the leased node still decides"
+        );
+        dom.release_native(middle).unwrap();
+
+        // Detached, held by a wrapper only: no lease, not retained.
+        dom.retain_wrapper(root).unwrap();
+        dom.remove(root).unwrap();
+        let mutations = dom.drain_mutations();
+        dom.release_mutation_roots(&mutations).unwrap();
+        agree(&dom);
+        assert_eq!(
+            ledger_retention(&dom, Some(&live), leaf, &mut BTreeMap::new()).unwrap(),
+            LedgerRetention::Unretained
+        );
+        dom.retain_native(root).unwrap();
+        agree(&dom);
+        assert_eq!(
+            ledger_retention(&dom, Some(&live), leaf, &mut BTreeMap::new()).unwrap(),
+            LedgerRetention::Leased
+        );
+        let mut ids = BTreeSet::new();
+        let mut undecided = BTreeSet::new();
+        retain_registry_from_ledger(
+            &dom,
+            Some(&live),
+            leaf,
+            41,
+            &mut ids,
+            &mut undecided,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(ids.is_empty());
+        assert_eq!(undecided, BTreeSet::from([(dom.arena().id(), 41)]));
+        dom.release_native(root).unwrap();
         dom.release_wrapper(root).unwrap();
     }
     #[test]
