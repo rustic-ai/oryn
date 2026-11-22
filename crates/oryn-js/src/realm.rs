@@ -30,6 +30,7 @@ pub struct AgentEnvironments {
     next_id: u64,
     live: BTreeMap<EnvironmentId, EnvironmentDescriptor>,
     quarantined: BTreeSet<EnvironmentId>,
+    revision: u64,
 }
 
 impl AgentEnvironments {
@@ -58,7 +59,14 @@ impl AgentEnvironments {
         };
         self.next_id = next;
         self.live.insert(descriptor.id, descriptor);
+        self.revision += 1;
         Ok(descriptor)
+    }
+
+    /// Advances with every call that can change an `is_live` answer:
+    /// `create`, `quarantine` and `retire`, whether or not they changed one.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_live(&self, descriptor: &EnvironmentDescriptor) -> bool {
@@ -69,6 +77,7 @@ impl AgentEnvironments {
     /// Stop native execution/admission while retaining the exact records for
     /// later physical cleanup. This neither executes callbacks nor frees a VM.
     pub fn quarantine(&mut self, id: EnvironmentId) {
+        self.revision += 1;
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             if !self.live.contains_key(&id) || !self.quarantined.insert(id) {
@@ -86,6 +95,7 @@ impl AgentEnvironments {
     /// Revoke an environment and its owned worker environments. Related
     /// windows are not owned workers and must be retired by their coordinator.
     pub fn retire(&mut self, id: EnvironmentId) -> Vec<EnvironmentDescriptor> {
+        self.revision += 1;
         let mut pending = vec![id];
         let mut retired = Vec::new();
         while let Some(id) = pending.pop() {

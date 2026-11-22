@@ -824,7 +824,9 @@ fn create<'s>(
                 template
             } else {
                 let template = v8::ObjectTemplate::new(scope);
-                template.set_internal_field_count(6);
+                // One field more than every other generated wrapper: the
+                // member count, read by `static_length`.
+                template.set_internal_field_count(STATIC_LENGTH_FIELD + 1);
                 template.set_indexed_property_handler(
                     v8::IndexedPropertyHandlerConfiguration::new()
                         .setter(indexed_setter)
@@ -842,6 +844,16 @@ fn create<'s>(
         object.set_internal_field(4, v8::null(scope).into());
         object.set_internal_field(0, v8::Number::new(scope, id as f64).into());
         object.set_internal_field(1, v8::BigInt::new_from_u64(scope, state.instance_id).into());
+        // Membership never changes, and neither does this count. A list too
+        // long for the field keeps the ordinary length path.
+        if let Contents::Snapshot(nodes) = &value
+            && let Ok(length) = u32::try_from(nodes.len())
+        {
+            object.set_internal_field(
+                STATIC_LENGTH_FIELD,
+                v8::Integer::new_from_unsigned(scope, length).into(),
+            );
+        }
     }
     let brand = {
         let mut brand = if interface == "HTMLAllCollection" {
@@ -1190,16 +1202,25 @@ fn static_members<'s>(
     v8::Local::<v8::Array>::try_from(object.get_internal_field(scope, 3)?).ok()
 }
 
+/// Internal field of a static NodeList that holds its member count. Only the
+/// static NodeList template has this many fields.
+const STATIC_LENGTH_FIELD: usize = 6;
+
 pub(super) fn static_length(
     scope: &mut v8::PinScope,
     object: v8::Local<v8::Object>,
 ) -> Option<u32> {
-    // Only native static NodeLists carry this inaccessible boolean tag and
-    // traced array. Ordinary/proxy receivers still take the full brand check.
-    if object.is_proxy() || object.internal_field_count() < 5 {
+    // Only native static NodeLists carry this inaccessible field. Their
+    // members are own indexed data properties, not a traced array, so the
+    // count is kept beside them. Ordinary/proxy receivers, and every other
+    // collection, still take the full brand check.
+    if object.is_proxy() || object.internal_field_count() <= STATIC_LENGTH_FIELD {
         return None;
     }
-    static_members(scope, object).map(|members| members.length())
+    let length = object.get_internal_field(scope, STATIC_LENGTH_FIELD)?;
+    v8::Local::<v8::Uint32>::try_from(length)
+        .ok()
+        .map(|length| length.value())
 }
 
 fn indexed_getter(

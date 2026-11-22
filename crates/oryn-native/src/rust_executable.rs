@@ -372,6 +372,11 @@ pub(crate) struct PointerDispatchRoute {
     canceled: bool,
 }
 impl PointerDispatchRoute {
+    /// The target document holds the sample or has finished dispatching it.
+    /// Read before and after a poll: cancellation drops the receipt.
+    pub(crate) fn sample_admitted(&self) -> bool {
+        self.dispatch.is_some() || self.result.is_some()
+    }
     pub(crate) fn retry_safe(&self) -> bool {
         !self.canceled
             && self.result.is_none()
@@ -7880,6 +7885,10 @@ pub struct RustExecutableDocument {
         BTreeMap<(RealmId, NodeId, String), Rc<frame_navigation_history::ArchivedSource>>,
     archived_frame_controls:
         BTreeMap<(RealmId, NodeId, String), Arc<frame_navigation_history::ArchivedControls>>,
+    /// The URL a failed frame navigation asked for, by the document of the
+    /// session history entry its error document was committed under.
+    failed_frame_entry_urls:
+        BTreeMap<(RealmId, NodeId, String), frame_navigation_history::FailedEntryUrl>,
     ready_frame_jobs: std::collections::VecDeque<(
         RealmId,
         NodeId,
@@ -8175,6 +8184,7 @@ impl RustExecutableDocument {
             frame_realms: BTreeMap::new(),
             archived_frame_sources: BTreeMap::new(),
             archived_frame_controls: BTreeMap::new(),
+            failed_frame_entry_urls: BTreeMap::new(),
             frame_resource_preparations: BTreeMap::new(),
             ready_frame_jobs: std::collections::VecDeque::new(),
             frame_departures: BTreeMap::new(),
@@ -8266,6 +8276,7 @@ impl RustExecutableDocument {
             frame_realms: BTreeMap::new(),
             archived_frame_sources: BTreeMap::new(),
             archived_frame_controls: BTreeMap::new(),
+            failed_frame_entry_urls: BTreeMap::new(),
             frame_resource_preparations: BTreeMap::new(),
             ready_frame_jobs: std::collections::VecDeque::new(),
             frame_departures: BTreeMap::new(),
@@ -10213,6 +10224,7 @@ impl RustExecutableDocument {
                     action_frame_navigation: None,
                     archived_frame_sources: BTreeMap::new(),
                     archived_frame_controls: BTreeMap::new(),
+                    failed_frame_entry_urls: BTreeMap::new(),
                     base_url,
                     resources,
                     broker: broker_handle,
@@ -15450,6 +15462,8 @@ impl RustExecutableDocument {
             .retain(|(parent, frame, _), _| self.agent.host.automation_frame_live(*parent, *frame));
         self.archived_frame_controls
             .retain(|(parent, frame, _), _| self.agent.host.automation_frame_live(*parent, *frame));
+        self.failed_frame_entry_urls
+            .retain(|(parent, frame, _), _| self.agent.host.automation_frame_live(*parent, *frame));
         // Message delivery, promise jobs, default actions, and dynamic frame
         // loads can enqueue work in a different realm of the same page isolate.
         // Run a bounded page-wide fixed point instead of relying on an
@@ -16035,7 +16049,23 @@ impl RustExecutableDocument {
             if let Some(capture) = &self.action_frame_navigation {
                 request.execution_observer = capture.observe(request.execution_observer.take())?;
             }
-            let href = request.url.clone();
+            // The entry of a failed navigation names its error document. A
+            // traversal to that entry (or a reload of it) requests the URL
+            // the failed navigation asked for. Only a request for the error
+            // document's own URL is such a traversal; that URL names no
+            // resource and started nothing before.
+            let href = request
+                .navigation_destination
+                .as_ref()
+                .filter(|_| request.url == "about:neterror")
+                .and_then(|destination| {
+                    self.failed_frame_entry_url(
+                        owner.parent_realm,
+                        owner.frame,
+                        &destination.document_id,
+                    )
+                })
+                .map_or_else(|| request.url.clone(), str::to_owned);
             let archived_source = request
                 .navigation_destination
                 .as_ref()
@@ -17197,6 +17227,55 @@ impl RustExecutableDocument {
                             self.agent.host.realm_for_document(&dom, document)
                         })
                         .unwrap_or(scheduled);
+                    // One record per scheduling of a frame that discards work
+                    // already under way for the same frame: a fetch in
+                    // flight, a departure or a ready job, and whether the
+                    // discarded work carried a Location/form/traversal
+                    // context (its navigation is then lost unless the new
+                    // job has a context of its own). Counts and booleans.
+                    let superseded_preparation = self
+                        .frame_resource_preparations
+                        .get(&(owner, node))
+                        .map(|preparation| preparation.navigation_context.is_some());
+                    let superseded_ready = self
+                        .ready_frame_jobs
+                        .iter()
+                        .filter(|(parent, frame, _)| (*parent, *frame) == (owner, node))
+                        .count();
+                    let superseded_departure = self.frame_departures.contains_key(&(owner, node));
+                    if superseded_preparation.is_some()
+                        || superseded_ready != 0
+                        || superseded_departure
+                    {
+                        crate::native_timing::point(
+                            "frame_job_superseded",
+                            serde_json::json!({
+                                "parent_realm": owner.0,
+                                "scheduled_is_parent": scheduled == owner,
+                                "preparation": superseded_preparation.is_some(),
+                                "preparation_context": superseded_preparation == Some(true),
+                                "ready_jobs": superseded_ready,
+                                "ready_context": self.ready_frame_jobs.iter().any(
+                                    |(parent, frame, completion)| {
+                                        (*parent, *frame) == (owner, node)
+                                            && completion.as_ref().is_some_and(|completion| {
+                                                completion.navigation_context.is_some()
+                                            })
+                                    },
+                                ),
+                                "departure": superseded_departure,
+                                "new_context": self
+                                    .pending_frame_navigations
+                                    .contains_key(&(scheduled, node)),
+                                "registered_frame_realm": self.frame_realms.values().any(
+                                    |registered| {
+                                        registered.parent_realm == owner && registered.frame == node
+                                    },
+                                ),
+                                "completion_inferred": false
+                            }),
+                        );
+                    }
                     self.ready_frame_jobs
                         .retain(|(parent, frame, _)| (*parent, *frame) != (owner, node));
                     if let Some(mut departure) = self.frame_departures.remove(&(owner, node)) {
@@ -17564,6 +17643,27 @@ impl RustExecutableDocument {
                                     .pending_frame_navigations
                                     .keys()
                                     .any(|(realm, node)| *node == frame && *realm != scheduled_realm),
+                                "completion_inferred": false
+                            }),
+                        );
+                    } else {
+                        // The same moment for a frame that has no registered
+                        // document yet (its initial about:blank document, or
+                        // a first load): whether this job carries a context
+                        // and a target. Booleans only.
+                        crate::native_timing::point(
+                            "frame_navigation_first_take_unregistered",
+                            serde_json::json!({
+                                "parent_realm": parent_realm.0,
+                                "context": navigation_context.is_some(),
+                                "target": navigation_context
+                                    .as_ref()
+                                    .is_some_and(|context| context.target_url.is_some()),
+                                "context_destination": navigation_context
+                                    .as_ref()
+                                    .is_some_and(|context| context.destination.is_some()),
+                                "scheduled_is_parent": scheduled_realm == parent_realm,
+                                "contexts_pending": self.pending_frame_navigations.len(),
                                 "completion_inferred": false
                             }),
                         );
@@ -17979,6 +18079,25 @@ impl RustExecutableDocument {
                     }
                 }
 
+                // HTML "attempt to populate the history entry's document": a
+                // failed fetch (for example a redirect whose Location does
+                // not parse) shows an error document, and a later traversal
+                // to its session history entry requests the URL that was
+                // navigated to again. The error document and its entry keep
+                // their own URL and opaque origin; the requested URL is kept
+                // beside the entry (see the commit below).
+                let failed_entry_url = requested
+                    .as_deref()
+                    .filter(|_| navigation_failed)
+                    .and_then(|requested| {
+                        oryn_dom::document_url::parse_with_label(
+                            requested,
+                            parent_base_url.as_ref(),
+                            &parent_encoding,
+                        )
+                        .ok()
+                    })
+                    .map(|url| url.to_string());
                 let fetched = if navigation_failed {
                     if let Some(error) = resource_completion
                         .as_ref()
@@ -18873,6 +18992,14 @@ impl RustExecutableDocument {
                             native.entries[native.current].document_id.clone();
                     }
                     destination.url = committed_url.clone();
+                    // A document committed under this entry replaces what an
+                    // earlier failure recorded for it.
+                    frame_navigation_history::record_failed_entry_url(
+                        &mut self.failed_frame_entry_urls,
+                        &self.dynamic_scripts.source_bytes,
+                        (parent_realm, frame, destination.document_id.clone()),
+                        failed_entry_url,
+                    );
                     let kind = if navigation_context
                         .as_ref()
                         .is_some_and(|context| context.reload)
@@ -19008,6 +19135,10 @@ impl RustExecutableDocument {
                             *parent != parent_realm || *node != frame || retained.contains(document)
                         });
                     self.archived_frame_controls
+                        .retain(|(parent, node, document), _| {
+                            *parent != parent_realm || *node != frame || retained.contains(document)
+                        });
+                    self.failed_frame_entry_urls
                         .retain(|(parent, node, document), _| {
                             *parent != parent_realm || *node != frame || retained.contains(document)
                         });

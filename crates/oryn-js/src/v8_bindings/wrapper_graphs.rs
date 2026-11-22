@@ -349,12 +349,20 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
     });
     let mut changed = new_nodes.clone();
     changed.extend(&registry_nodes);
+    // Nodes allocated since the previous refresh (an allocation is journaled
+    // as an insertion without a parent), and whether an Attr node may have
+    // changed owner element since then.
+    let mut allocated = BTreeSet::new();
+    let mut attribute_identities = false;
     if let Some(previous) = state.wrapper_graph_revision.get() {
         let batch = dom.mutations_since(oryn_dom::MutationCursor(previous));
         complete_rebuild |= batch.truncated;
         for mutation in batch.mutations {
             match mutation {
                 Mutation::Inserted { node, parent, .. } => {
+                    if parent.is_none() {
+                        allocated.insert(node);
+                    }
                     changed.insert(node);
                     // Connected wrappers have independent roots. Inserting a
                     // detached subtree cannot change its existing siblings.
@@ -386,6 +394,7 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
                         || new_value.is_none()
                         || !dom.arena().attribute_node_ids(node).is_empty()
                     {
+                        attribute_identities = true;
                         changed.insert(node);
                     }
                 }
@@ -414,7 +423,45 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
             .get(*node)
             .map_or(true, |record| matches!(record.kind, NodeKind::Document))
     });
-    if new_owner_document {
+    // A Document allocated since the previous refresh can be the node
+    // document only of nodes that were allocated, adopted or inserted since
+    // then, and each of those is journaled: it is in `changed` (or below a
+    // node that is) and selects its component in the loop below exactly as
+    // the scan would. The one unjournaled change of node document, an Attr
+    // node attached to an element, keeps the scan. A script that creates a
+    // document per step otherwise pays one walk of the whole arena, and one
+    // complete agent publication, for each of them.
+    let new_documents = if new_owner_document
+        && !complete_rebuild
+        && !attribute_identities
+        && new_nodes.iter().all(|node| {
+            dom.arena().get(*node).is_ok_and(|record| {
+                !matches!(record.kind, NodeKind::Document) || allocated.contains(node)
+            })
+        }) {
+        Some(
+            new_nodes
+                .iter()
+                .copied()
+                .filter(|node| allocated.contains(node))
+                .filter(|node| {
+                    dom.arena()
+                        .get(*node)
+                        .is_ok_and(|record| matches!(record.kind, NodeKind::Document))
+                })
+                .collect::<BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
+    #[cfg(test)]
+    {
+        if new_owner_document && !complete_rebuild && new_documents.is_none() {
+            OWNER_DOCUMENT_SCANS.with(|scans| scans.set(scans.get() + 1));
+        }
+    }
+    // A complete rebuild selects every wrapper whatever the scan finds.
+    if new_owner_document && !complete_rebuild && new_documents.is_none() {
         for (node, record) in dom.arena().iter() {
             if record
                 .owner_document
@@ -502,7 +549,10 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
     // The agent step below republishes only the retention trees of wrappers
     // this pass rewrote. A new Document wrapper adds an ownerDocument edge to
     // trees this pass did not select, so it keeps the complete publication.
-    let mut agent_complete = complete_rebuild || new_owner_document;
+    // A new Document wrapper that was allocated since the previous refresh
+    // is left to the restricted publication, which proves the same against
+    // the last agent publication before it publishes anything.
+    let mut agent_complete = complete_rebuild || (new_owner_document && new_documents.is_none());
     let mut agent_roots = BTreeSet::new();
     {
         for id in selected {
@@ -616,7 +666,9 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
             object.set_internal_field(5, references.into());
         }
     }
-    if agent_complete || !publish_agent_groups(scope, state, agent_roots) {
+    if agent_complete
+        || !publish_agent_groups(scope, state, agent_roots, new_documents.unwrap_or_default())
+    {
         refresh_agent(scope, state);
     }
     released
@@ -669,6 +721,9 @@ fn count_agent_refresh(kind: usize) {
 }
 #[cfg(not(test))]
 fn count_agent_refresh(_kind: usize) {}
+// Test-only: rebuilds that walked the arena for a new Document wrapper.
+#[cfg(test)]
+thread_local! {static OWNER_DOCUMENT_SCANS:Cell<u64>=const{Cell::new(0)};}
 
 /// `wrap_node` returned a wrapper another realm owns. That read changes no
 /// wrapper and no tree, so the united arrays are still exact when nothing was
@@ -764,10 +819,19 @@ fn agent_wrappers<'s>(
 /// current tree and wrapper tables rather than any cached component. Returns
 /// false, having published nothing, whenever that set cannot be proved
 /// complete; the caller then runs the complete publication.
+///
+/// `new_documents` are Documents whose wrapper is new in the calling realm.
+/// Such a wrapper is an ownerDocument edge of every tree that holds a wrapped
+/// node of that document, in any realm. Those trees are all named by the
+/// journal only when the document was allocated after the last publication:
+/// each of its nodes was then allocated, adopted or inserted after it too
+/// (an Attr node attached to an element is the exception and is refused
+/// below with the other attribute identity changes).
 fn publish_agent_groups(
     scope: &mut v8::PinScope,
     state: &V8BindingState,
     mut roots: BTreeSet<NodeId>,
+    mut new_documents: BTreeSet<NodeId>,
 ) -> bool {
     // Graph observation handles must end with this refresh, not the caller task.
     v8::scope!(let scope, scope);
@@ -799,6 +863,9 @@ fn publish_agent_groups(
     for mutation in &batch.mutations {
         match mutation {
             Mutation::Inserted { node, parent, .. } => {
+                if parent.is_none() {
+                    new_documents.remove(node);
+                }
                 endpoints.push(*node);
                 endpoints.extend(*parent);
             }
@@ -835,6 +902,10 @@ fn publish_agent_groups(
             | Mutation::EventListener { .. }
             | Mutation::Focus { .. } => {}
         }
+    }
+    // A Document that is older than the last publication.
+    if !new_documents.is_empty() {
+        return false;
     }
     let mut memo = BTreeMap::new();
     for node in endpoints {
@@ -2434,6 +2505,85 @@ mod agent_publication_tests {
         assert!(contains(scope, rest, section_wrapper));
     }
 
+    fn object<'s>(scope: &mut v8::PinScope<'s, '_>, expression: &str) -> v8::Local<'s, v8::Object> {
+        let value = super::super::test_eval::eval(scope, expression);
+        v8::Local::<v8::Object>::try_from(value).unwrap()
+    }
+
+    #[test]
+    fn a_document_wrapper_is_published_completely_only_when_the_document_is_older() {
+        two_realms!("<body></body>", "<body><section id=kept></section></body>"
+            => dom, child_document, _root_context, root_state, child_state, scope);
+        let kept = dom
+            .borrow()
+            .get_element_by_id(child_document, "kept")
+            .unwrap()
+            .unwrap();
+        let first = wrap_node(scope, &root_state, kept).unwrap();
+        let shared = wrap_node(scope, &child_state, kept).unwrap();
+        assert!(shared.strict_equals(first.into()));
+        // The root document and its implementation object exist beforehand.
+        super::super::test_eval::eval(scope, "document.implementation");
+
+        // A document created by the operation that returns its wrapper: no
+        // wrapped node can have it as node document yet, so neither the arena
+        // nor every wrapper of the agent is read.
+        let before = counts();
+        let scans = OWNER_DOCUMENT_SCANS.with(Cell::get);
+        super::super::test_eval::eval(
+            scope,
+            "globalThis.created=document.implementation.createHTMLDocument('');",
+        );
+        let after = counts();
+        assert_eq!(after[0], before[0], "a complete publication ran");
+        assert!(after[1] > before[1]);
+        assert_eq!(OWNER_DOCUMENT_SCANS.with(Cell::get), scans);
+        // Its later nodes are united with it as they are wrapped.
+        super::super::test_eval::eval(scope, "globalThis.owned=created.createTextNode('owned');");
+        let created = object(scope, "created");
+        let owned = object(scope, "owned");
+        let united = graph(scope, owned);
+        assert!(contains(scope, united, owned));
+        assert!(contains(scope, united, created));
+        assert_eq!(counts()[0], before[0], "a complete publication ran");
+
+        let document_with_node = || {
+            let mut dom = dom.borrow_mut();
+            let document = dom.create(NodeKind::Document);
+            let text = dom.create_text("text");
+            dom.set_node_document(text, document).unwrap();
+            dom.retain_native(document).unwrap();
+            dom.retain_native(text).unwrap();
+            (document, text)
+        };
+
+        // Another realm wrapped a node of the document and published before
+        // the document itself got a wrapper: the journal since that
+        // publication does not name the node's tree, so only the complete
+        // publication gives it the new ownerDocument edge.
+        let (document, text) = document_with_node();
+        let text_wrapper = wrap_node(scope, &child_state, text).unwrap();
+        let before = counts();
+        let document_wrapper = wrap_node(scope, &root_state, document).unwrap();
+        assert_eq!(counts()[0], before[0] + 1);
+        let united = graph(scope, text_wrapper);
+        assert!(contains(scope, united, text_wrapper));
+        assert!(contains(scope, united, document_wrapper));
+
+        // The same realm wrapped the node in an earlier refresh: the document
+        // is older than that refresh and the scan finds the node's tree.
+        let (document, text) = document_with_node();
+        let text_wrapper = wrap_node(scope, &root_state, text).unwrap();
+        let scans = OWNER_DOCUMENT_SCANS.with(Cell::get);
+        let before = counts();
+        let document_wrapper = wrap_node(scope, &root_state, document).unwrap();
+        assert_eq!(OWNER_DOCUMENT_SCANS.with(Cell::get), scans + 1);
+        assert_eq!(counts()[0], before[0] + 1);
+        let united = graph(scope, text_wrapper);
+        assert!(contains(scope, united, text_wrapper));
+        assert!(contains(scope, united, document_wrapper));
+    }
+
     #[test]
     fn unprovable_restrictions_fall_back_to_the_complete_publication() {
         two_realms!("<body></body>", "<body><section id=kept></section></body>"
@@ -2455,7 +2605,12 @@ mod agent_publication_tests {
         // With a current stamp and nothing journaled, restricting to no tree
         // at all is provably complete.
         let united = counts();
-        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert!(publish_agent_groups(
+            scope,
+            &root_state,
+            BTreeSet::new(),
+            BTreeSet::new()
+        ));
         assert_eq!(counts()[1], united[1] + 1);
 
         // A tree larger than the walk budget (64 nodes plus the number of
@@ -2487,7 +2642,12 @@ mod agent_publication_tests {
         };
         overflow();
         let before = counts();
-        assert!(!publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert!(!publish_agent_groups(
+            scope,
+            &root_state,
+            BTreeSet::new(),
+            BTreeSet::new()
+        ));
         assert_eq!(counts(), before, "a refused restriction publishes nothing");
         refresh_agent_after_shared_read(scope, &root_state);
         let after = counts();
@@ -2496,7 +2656,12 @@ mod agent_publication_tests {
         refresh_agent_after_shared_read(scope, &root_state);
         assert_eq!(counts()[0], after[0]);
         assert_eq!(counts()[2], after[2] + 1);
-        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert!(publish_agent_groups(
+            scope,
+            &root_state,
+            BTreeSet::new(),
+            BTreeSet::new()
+        ));
         // The same through the engine's own path: the reading realm's rebuild
         // meets the truncated journal and publishes completely.
         overflow();
@@ -2510,14 +2675,24 @@ mod agent_publication_tests {
         // A changed realm set: the child realm's window now shows another
         // document, so the stamp no longer names the realms it united.
         refresh_agent_after_shared_read(scope, &root_state);
-        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert!(publish_agent_groups(
+            scope,
+            &root_state,
+            BTreeSet::new(),
+            BTreeSet::new()
+        ));
         let stamped = registry_stamp(scope);
         child_state
             .replace_initial_document(replacement, 3)
             .unwrap();
         assert_eq!(child_state.document_root(), replacement);
         let before = counts();
-        assert!(!publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert!(!publish_agent_groups(
+            scope,
+            &root_state,
+            BTreeSet::new(),
+            BTreeSet::new()
+        ));
         assert_eq!(counts(), before, "a refused restriction publishes nothing");
         refresh_agent_after_shared_read(scope, &root_state);
         let after = counts();

@@ -336,6 +336,17 @@ pub(super) fn run(
     state: &Rc<V8BindingState>,
     rendering_time: Instant,
 ) -> Result<(), V8BindingError> {
+    run_with_callback_checkpoint(scope, state, rendering_time, None)
+}
+
+/// As `run`. `after_callback` is the host's part of the microtask checkpoint
+/// that ends each frame callback; it runs before the next callback starts.
+pub(super) fn run_with_callback_checkpoint(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    rendering_time: Instant,
+    after_callback: Option<AnimationFrameCallbackCheckpoint>,
+) -> Result<(), V8BindingError> {
     state.animation_frames.borrow_mut().deadline =
         Some(rendering_time + std::time::Duration::from_millis(16));
     if !rendering_allowed(state) {
@@ -398,6 +409,9 @@ pub(super) fn run(
         }
         scope.perform_microtask_checkpoint();
         state.finish_platform_task_checkpoint()?;
+        if let Some(after_callback) = after_callback {
+            after_callback(scope);
+        }
     }
     // Frame callbacks and their microtasks can edit paused effects without a
     // style query. Publish those edits before the caller paints this frame,

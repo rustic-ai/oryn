@@ -408,3 +408,74 @@ fn due_rendering_yields_from_checkpoint_without_losing_animation_callback() {
         "true"
     );
 }
+
+#[test]
+fn rejection_notification_is_queued_between_animation_frame_callbacks() {
+    let mut page = quiet_page();
+    page.agent
+        .host
+        .execute(
+            r#"
+        globalThis.order = [];
+        addEventListener('unhandledrejection', event => {
+            event.preventDefault();
+            order.push('unhandledrejection');
+        });
+        // An empty src fails script preparation: its error event is a task
+        // queued while the callback runs.
+        const queueErrorTask = id => {
+            const script = document.createElement('script');
+            script.setAttribute('src', '');
+            script.addEventListener('error', () => order.push('error' + id));
+            document.body.append(script);
+        };
+        requestAnimationFrame(() => {
+            order.push('raf1');
+            Promise.reject();
+            Promise.resolve().then(() => order.push('resolve1'));
+            queueErrorTask(1);
+        });
+        requestAnimationFrame(() => {
+            order.push('raf2');
+            Promise.resolve().then(() => order.push('resolve2'));
+            queueErrorTask(2);
+        });
+    "#,
+        )
+        .unwrap();
+    page.run_animation_frame_phase().unwrap();
+    page.checkpoint().unwrap();
+    assert_eq!(
+        page.evaluate("order.join(',')").unwrap(),
+        "raf1,resolve1,raf2,resolve2,error1,unhandledrejection,error2"
+    );
+}
+
+#[test]
+fn rejection_notification_between_frame_callbacks_waits_for_posted_messages() {
+    let mut page = quiet_page();
+    page.agent
+        .host
+        .execute(
+            r#"
+        globalThis.order = [];
+        addEventListener('message', () => order.push('message'));
+        addEventListener('unhandledrejection', event => {
+            event.preventDefault();
+            order.push('unhandledrejection');
+        });
+        requestAnimationFrame(() => {
+            postMessage('before', '*');
+            Promise.reject();
+        });
+        requestAnimationFrame(() => order.push('raf2'));
+    "#,
+        )
+        .unwrap();
+    page.run_animation_frame_phase().unwrap();
+    page.checkpoint().unwrap();
+    assert_eq!(
+        page.evaluate("order.join(',')").unwrap(),
+        "raf2,message,unhandledrejection"
+    );
+}

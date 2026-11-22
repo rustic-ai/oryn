@@ -464,6 +464,12 @@ impl ConnectionUpdate {
                             dom.forget_pointer_hover_target(node);
                         }
                     }
+                    // Every change of a container's connection, and so of its
+                    // ancestry while connected, passes here: a state-preserving
+                    // move keeps the generation but still leaves and re-enters.
+                    if dom.frame_context_generations.contains_key(&node) {
+                        crate::note_frame_admission_change();
+                    }
                     self.phase = 1;
                 }
                 1 => {
@@ -482,6 +488,7 @@ impl ConnectionUpdate {
                         dom.invalidate_frame_navigation_identity(node);
                         if let Some(generation) = dom.frame_context_generations.get_mut(&node) {
                             *generation = generation.saturating_add(1);
+                            crate::note_frame_admission_change();
                         }
                     }
                     self.phase = 3;

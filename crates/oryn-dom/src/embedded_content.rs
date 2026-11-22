@@ -1,6 +1,28 @@
 //! Native HTML embedded-resource ownership. Response MIME, not a URL suffix,
 //! chooses a child Document or decoded image for object/embed resources.
 use crate::{DomRuntime, NodeId};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static FRAME_ADMISSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A process-wide count of the events that can end a nested browsing
+/// context's connection to its container: a container with a tracked frame
+/// context entering or leaving a connected tree, any change of a tracked
+/// frame context generation, and the owner-side events reported through
+/// [`note_frame_admission_change`]. Two equal readings on one thread saw none
+/// of them in between, in any runtime. Events of unrelated runtimes also
+/// advance it, so it can only err towards "changed". It does not cover the
+/// `data` attribute or the failed-load flag of an `object` ancestor; see
+/// [`DomRuntime::embedded_content_guarded`].
+pub fn frame_admission_epoch() -> u64 {
+    FRAME_ADMISSION_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Record an event that may change whether some container still holds its
+/// nested browsing context.
+pub fn note_frame_admission_change() {
+    FRAME_ADMISSION_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbeddedContentKind {
     Iframe,
@@ -81,6 +103,30 @@ impl DomRuntime {
         }
         true
     }
+    /// Whether `embedded_content_allowed` for `node` depends on state the
+    /// frame admission epoch does not cover: an `object` ancestor, whose
+    /// `data` attribute and failed-load flag decide the answer. The ancestry
+    /// itself cannot change while `node` stays connected without `node`
+    /// passing through a connection update, which the epoch records.
+    pub fn embedded_content_guarded(&self, node: NodeId) -> bool {
+        let mut parent = self.parent(node).ok().flatten();
+        let (mut marker, mut steps, mut stride) = (None, 0usize, 1usize);
+        while let Some(ancestor) = parent {
+            if marker == Some(ancestor)
+                || self.is_element(ancestor, "http://www.w3.org/1999/xhtml", "object")
+            {
+                return true;
+            }
+            steps += 1;
+            if steps == stride {
+                marker = Some(ancestor);
+                steps = 0;
+                stride = stride.saturating_mul(2);
+            }
+            parent = self.parent(ancestor).ok().flatten();
+        }
+        false
+    }
     pub fn set_embedded_load_failed(
         &mut self,
         node: NodeId,
@@ -155,6 +201,53 @@ mod tests {
             ancestor = blocked.parent(node).unwrap();
         }
         assert!(depth > 70);
+    }
+    #[test]
+    fn frame_admission_epoch_advances_on_every_tracked_frame_event() {
+        // Other tests advance the process-wide epoch too, so only "advanced"
+        // can be asserted, never "unchanged".
+        let mut dom = crate::html::parse("<div id=a><iframe id=f></iframe></div><div id=b></div>")
+            .into_runtime()
+            .unwrap();
+        let a = dom.find_by_id("a").unwrap();
+        let b = dom.find_by_id("b").unwrap();
+        let frame = dom.find_by_id("f").unwrap();
+        let mut before = frame_admission_epoch();
+        let mut advanced = |step: &str| {
+            let now = frame_admission_epoch();
+            assert!(now > before, "{step}");
+            before = now;
+        };
+        assert_eq!(dom.track_frame_context(frame), 1);
+        advanced("tracking a frame context");
+        // A state-preserving move keeps the generation; only the epoch
+        // reports that the container's ancestry changed.
+        dom.move_before(b, frame, None).unwrap();
+        assert_eq!(dom.frame_context_generation(frame), Some(1));
+        advanced("moving a tracked container with its state");
+        dom.append_child(a, frame).unwrap();
+        assert_eq!(dom.frame_context_generation(frame), Some(2));
+        advanced("moving a tracked container");
+        // An ancestor's removal reaches the container through the same walk.
+        dom.remove(a).unwrap();
+        assert_eq!(dom.frame_context_generation(frame), Some(3));
+        advanced("disconnecting an ancestor of a tracked container");
+        dom.untrack_frame_context(frame);
+        advanced("untracking a frame context");
+    }
+    #[test]
+    fn only_an_object_ancestor_guards_admission() {
+        let dom = crate::html::parse(
+            "<div><iframe id=plain></iframe></div><object><p><iframe id=fallback></iframe></p></object><video><iframe id=media></iframe></video>",
+        )
+        .into_runtime()
+        .unwrap();
+        assert!(!dom.embedded_content_guarded(dom.find_by_id("plain").unwrap()));
+        assert!(dom.embedded_content_guarded(dom.find_by_id("fallback").unwrap()));
+        // A media ancestor refuses admission outright; nothing can restore it.
+        let media = dom.find_by_id("media").unwrap();
+        assert!(!dom.embedded_content_guarded(media));
+        assert!(!dom.embedded_content_allowed(media));
     }
     #[test]
     fn source_and_initial_document_are_native_tag_properties() {

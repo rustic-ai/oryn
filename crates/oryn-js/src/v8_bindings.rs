@@ -3128,7 +3128,7 @@ pub struct V8BindingState {
     prepared_stylesheets: RefCell<BTreeMap<NodeId, u64>>,
     pending_referrer_policies: RefCell<VecDeque<String>>,
     document_referrer_policy: RefCell<String>,
-    pending_dynamic_frames: RefCell<VecDeque<NodeId>>,
+    pending_dynamic_frames: PendingFrameQueue,
     prepared_frames: RefCell<BTreeSet<NodeId>>,
     frame_referrer_snapshots: RefCell<BTreeMap<NodeId, (std::sync::Arc<()>, String)>>,
     pending_default_actions: RefCell<VecDeque<PendingDefaultAction>>,
@@ -3177,6 +3177,57 @@ pub struct V8BindingState {
 }
 
 type SharedRangeSelections = Rc<RefCell<Vec<RcWeak<Cell<Option<u64>>>>>>;
+
+static PENDING_FRAME_QUEUE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A process-wide count of the mutable borrows of every document's queue of
+/// frames awaiting insertion-time context creation. Two equal readings on one
+/// thread saw no queue written in between; a queue found empty at the first
+/// is still empty at the second.
+pub fn pending_frame_insertion_epoch() -> u64 {
+    PENDING_FRAME_QUEUE_EPOCH.load(AtomicOrdering::Relaxed)
+}
+
+/// The queue behind `pending_frame_insertions`. It can be written only
+/// through `borrow_mut`, which is what keeps the epoch complete.
+#[derive(Default)]
+struct PendingFrameQueue(RefCell<VecDeque<NodeId>>);
+
+impl PendingFrameQueue {
+    fn borrow(&self) -> std::cell::Ref<'_, VecDeque<NodeId>> {
+        self.0.borrow()
+    }
+    fn try_borrow(&self) -> Result<std::cell::Ref<'_, VecDeque<NodeId>>, std::cell::BorrowError> {
+        self.0.try_borrow()
+    }
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, VecDeque<NodeId>> {
+        PENDING_FRAME_QUEUE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+        self.0.borrow_mut()
+    }
+}
+
+#[cfg(test)]
+mod pending_frame_queue_tests {
+    use super::*;
+
+    #[test]
+    fn every_mutable_borrow_advances_the_epoch() {
+        // Other tests write their own queues, so only "advanced" is asserted.
+        let queue = PendingFrameQueue::default();
+        let before = pending_frame_insertion_epoch();
+        assert!(queue.borrow().is_empty());
+        assert!(queue.try_borrow().is_ok());
+        queue.borrow_mut().push_back(NodeId {
+            slot: 1,
+            generation: 1,
+        });
+        let pushed = pending_frame_insertion_epoch();
+        assert!(pushed > before);
+        queue.borrow_mut().clear();
+        assert!(pending_frame_insertion_epoch() > pushed);
+        assert!(queue.borrow().is_empty());
+    }
+}
 
 /// Embedding-owned lifecycle work, run before author reactions to DOM changes.
 /// Lifecycle abort/publication callbacks may run author code under the owning
@@ -6367,6 +6418,8 @@ impl V8BindingState {
         // Old wrappers keep their NodeIds and leases. Only the Window's active
         // document changes, so retained Documents cannot alias the new tree.
         self.document.set(document);
+        // Containers of the replaced document no longer belong to this owner.
+        oryn_dom::note_frame_admission_change();
         self.document_generation.set(generation);
         font_loading::replacement_document(self);
         // Replacement never revives any original-document allowance. A later
@@ -7743,6 +7796,11 @@ impl V8BindingState {
     }
 
     pub fn take_pending_dynamic_frames(&self) -> Vec<NodeId> {
+        // The embedder drains every document at every checkpoint pass; an
+        // empty queue is not written.
+        if self.pending_dynamic_frames.borrow().is_empty() {
+            return Vec::new();
+        }
         self.pending_dynamic_frames.borrow_mut().drain(..).collect()
     }
 
@@ -8004,6 +8062,8 @@ fn dom_exception_with_message<'s>(
 
 impl Drop for V8BindingState {
     fn drop(&mut self) {
+        // Frame lifetimes hold this owner weakly.
+        oryn_dom::note_frame_admission_change();
         self.retire_execution();
         node_lists::retire_store(self);
         static_range_custody::retire_store(self);
@@ -49780,10 +49840,15 @@ pub fn run_native_animation_frames(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
     rendering_time: Instant,
+    after_callback: Option<AnimationFrameCallbackCheckpoint>,
 ) -> Result<(), V8BindingError> {
     let _retained_scope = state.enter_retained_allocation(scope)?;
-    animation_frames::run(scope, state, rendering_time)
+    animation_frames::run_with_callback_checkpoint(scope, state, rendering_time, after_callback)
 }
+
+/// Host steps of the microtask checkpoint that ends one animation frame
+/// callback. It runs in the callback's realm after V8 has drained its jobs.
+pub type AnimationFrameCallbackCheckpoint = fn(&mut v8::PinScope);
 
 /// Publish effects after all document callbacks in a rendering opportunity.
 /// This does not dispatch callbacks or resolve playback promises.

@@ -173,26 +173,40 @@ impl WrapperRegistry {
     }
 
     pub fn process_weak_releases(&mut self, dom: &mut DomRuntime) -> Result<usize, BindingError> {
-        let mut released = 0;
-        let mut pending = std::mem::take(&mut self.pending_release);
-        while let Some(id) = pending.pop_front() {
+        let pending = std::mem::take(&mut self.pending_release);
+        let arena = dom.arena().id();
+        // One lease per wrapper, however often its finalizer was queued.
+        let mut queued = std::collections::BTreeSet::new();
+        let mut batch = Vec::new();
+        for id in pending {
             let Some(metadata) = self.wrappers.get(&id).copied() else {
                 continue;
             };
-            if metadata.arena != dom.arena().id() {
+            if metadata.arena != arena {
                 self.pending_release.push_back(id);
                 continue;
             }
-            if let Err(error) = dom.release_wrapper(metadata.node) {
-                self.pending_release.push_back(id);
-                self.pending_release.extend(pending);
-                return Err(error.into());
+            if queued.insert(id) {
+                batch.push(metadata);
             }
-            self.wrappers.remove(&id);
+        }
+        // The runtime releases every lease before it looks for unreachable
+        // trees, so the walk from all leases that a tree holding a Document
+        // needs runs once for the batch, not once per collected wrapper.
+        let nodes = batch
+            .iter()
+            .map(|metadata| metadata.node)
+            .collect::<Vec<_>>();
+        let (released, result) = dom.release_wrappers(&nodes);
+        for metadata in &batch[..released] {
+            self.wrappers.remove(&metadata.id);
             self.by_identity
                 .remove(&(metadata.arena, metadata.realm, metadata.node));
-            released += 1;
         }
+        // A lease that could not be released stays queued with those after it.
+        self.pending_release
+            .extend(batch[released..].iter().map(|metadata| metadata.id));
+        result?;
         Ok(released)
     }
 
@@ -469,6 +483,87 @@ mod tests {
         for (node, wrapper) in nodes {
             assert_eq!(dom.arena().get(node).is_ok(), live.contains(&wrapper));
         }
+    }
+
+    #[test]
+    fn a_batch_releases_each_wrapper_once_and_reclaims_the_documents_they_kept() {
+        let mut dom = DomRuntime::new();
+        let mut wrappers = WrapperRegistry::default();
+        let mut created = Vec::new();
+        let mut queue = Vec::new();
+        // Each round is what a script leaves behind after creating a document
+        // and nodes for it: a wrapped Document with a wrapped child, and a
+        // wrapped detached node whose node document is that Document.
+        for _ in 0..24 {
+            let document = dom.create(NodeKind::Document);
+            let child = dom.create_element("p");
+            let detached = dom.create_text("detached");
+            dom.set_node_document(child, document).unwrap();
+            dom.set_node_document(detached, document).unwrap();
+            dom.append_child(document, child).unwrap();
+            for node in [document, child, detached] {
+                let brand = if node == document {
+                    InterfaceBrand::Document
+                } else {
+                    InterfaceBrand::Node
+                };
+                queue.push(
+                    wrappers
+                        .get_or_create(&mut dom, RealmId(0), 1, node, brand)
+                        .unwrap(),
+                );
+                created.push(node);
+            }
+        }
+        let kept = dom.create_text("kept");
+        let kept_wrapper = wrappers
+            .get_or_create(&mut dom, RealmId(0), 1, kept, InterfaceBrand::Node)
+            .unwrap();
+        for wrapper in &queue {
+            wrappers.enqueue_weak_release(*wrapper);
+        }
+        // A finalizer queued twice releases one lease.
+        wrappers.enqueue_weak_release(queue[0]);
+        assert_eq!(wrappers.process_weak_releases(&mut dom).unwrap(), 72);
+        assert!(!wrappers.has_pending_weak_releases());
+        for node in created {
+            assert!(dom.arena().get(node).is_err());
+        }
+        for wrapper in queue {
+            assert!(wrappers.metadata(wrapper).is_none());
+        }
+        assert_eq!(
+            wrappers.resolve(&dom, kept_wrapper, RealmId(0), 1, InterfaceBrand::Node),
+            Ok(kept)
+        );
+    }
+
+    #[test]
+    fn a_lease_that_cannot_be_released_stays_queued_with_those_after_it() {
+        let mut dom = DomRuntime::new();
+        let mut wrappers = WrapperRegistry::default();
+        let nodes = [
+            dom.create_text("first"),
+            dom.create_text("second"),
+            dom.create_text("third"),
+        ];
+        let ids = nodes.map(|node| {
+            wrappers
+                .get_or_create(&mut dom, RealmId(0), 1, node, InterfaceBrand::Node)
+                .unwrap()
+        });
+        // The runtime no longer holds the second wrapper's lease.
+        dom.release_wrapper(nodes[1]).unwrap();
+        for id in ids {
+            wrappers.enqueue_weak_release(id);
+        }
+        assert!(wrappers.process_weak_releases(&mut dom).is_err());
+        assert!(wrappers.metadata(ids[0]).is_none());
+        assert!(dom.arena().get(nodes[0]).is_err());
+        assert!(wrappers.metadata(ids[1]).is_some());
+        assert!(wrappers.metadata(ids[2]).is_some());
+        assert!(dom.arena().get(nodes[2]).is_ok());
+        assert!(wrappers.has_pending_weak_releases());
     }
 
     #[test]

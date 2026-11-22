@@ -576,7 +576,9 @@ impl DomRuntime {
             source.connected.remove(old);
             source.internal_targets.remove(old);
             source.slot_elements.remove(old);
-            source.frame_context_generations.remove(old);
+            if source.frame_context_generations.remove(old).is_some() {
+                crate::note_frame_admission_change();
+            }
             source.frame_navigation_identities.remove(old);
             source.radio_form_owners.remove(old);
             if source.arena.form_associated_custom_elements.remove(old) {

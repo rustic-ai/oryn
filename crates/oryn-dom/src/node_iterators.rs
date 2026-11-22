@@ -34,6 +34,26 @@ impl Drop for NodeIteratorRecord {
 thread_local! {
     static ITERATORS:RefCell<Vec<Weak<NodeIteratorRecord>>>=const{RefCell::new(Vec::new())};
     static RELEASES:RefCell<Vec<(Weak<RefCell<DomRuntime>>,NodeRef)>>=const{RefCell::new(Vec::new())};
+    /// Every arena an iterator root or reference has been placed in. Entries
+    /// are never removed, so membership is necessary, not sufficient, for an
+    /// iterator lease in that arena: one identifier for each arena that ever
+    /// held an iterator position.
+    static LEASE_ARENAS:RefCell<BTreeSet<ArenaId>>=const{RefCell::new(BTreeSet::new())};
+}
+fn note_lease_arena(arena: ArenaId) {
+    LEASE_ARENAS.with(|arenas| {
+        let mut arenas = arenas.borrow_mut();
+        if !arenas.contains(&arena) {
+            arenas.insert(arena);
+        }
+    });
+}
+/// False only when no NodeIterator root or reference was ever placed in
+/// `arena`: then no iterator of any runtime holds a native lease on one of its
+/// nodes, and an owner that counts the iterator leases of that arena has
+/// nothing to read.
+pub fn node_iterator_leases_possible_in(arena: ArenaId) -> bool {
+    LEASE_ARENAS.with(|arenas| arenas.borrow().contains(&arena))
 }
 fn all_records() -> Vec<Rc<NodeIteratorRecord>> {
     ITERATORS.with(|items| {
@@ -109,12 +129,14 @@ pub(super) fn migrate_references(
         {
             state.root = *root;
             record.root_arena.set(destination);
+            note_lease_arena(destination);
         }
         if record.reference_arena.get() == source
             && let Some(reference) = nodes.get(&state.reference)
         {
             state.reference = *reference;
             record.reference_arena.set(destination);
+            note_lease_arena(destination);
             record.reference_runtime.replace(target.clone());
         }
         record.state.set(state);
@@ -290,6 +312,7 @@ impl DomRuntime {
             reference_arena: Cell::new(self.arena.id),
             reference_runtime: RefCell::new(Weak::new()),
         });
+        note_lease_arena(self.arena.id);
         ITERATORS.with(|items| {
             let mut items = items.borrow_mut();
             items.retain(|item| item.strong_count() > 0);
@@ -364,6 +387,7 @@ impl DomRuntime {
                 ..old
             });
             record.reference_arena.set(self.arena.id);
+            note_lease_arena(self.arena.id);
             let previous = record.reference_runtime.replace(Weak::new());
             if old_arena == self.arena.id {
                 self.release_native(old.reference)?;
@@ -417,6 +441,7 @@ impl DomRuntime {
             ..old
         });
         record.reference_arena.set(target_arena);
+        note_lease_arena(target_arena);
         let previous = record.reference_runtime.replace(Rc::downgrade(target));
         let owner_arena = owner.borrow().arena.id;
         if old_arena == owner_arena {
@@ -572,6 +597,32 @@ impl DomRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_arenas_cover_every_arena_an_iterator_position_was_placed_in() {
+        let owner = Rc::new(RefCell::new(DomRuntime::new()));
+        let target = Rc::new(RefCell::new(DomRuntime::new()));
+        let unused = DomRuntime::new();
+        let (owner_arena, target_arena) = (owner.borrow().arena.id, target.borrow().arena.id);
+        assert!(!node_iterator_leases_possible_in(owner_arena));
+        assert!(!node_iterator_leases_possible_in(target_arena));
+        let root = owner.borrow_mut().create_element("root");
+        let id = owner.borrow_mut().create_node_iterator(root).unwrap();
+        assert!(node_iterator_leases_possible_in(owner_arena));
+        assert!(!node_iterator_leases_possible_in(target_arena));
+        let foreign = target.borrow_mut().create_text("foreign");
+        DomRuntime::set_node_iterator_reference_from(&owner, id, &target, foreign, false).unwrap();
+        assert!(node_iterator_leases_possible_in(target_arena));
+        assert_eq!(
+            owner.borrow().node_iterator_native_roots(id).unwrap()[1].arena,
+            target_arena
+        );
+        // Conservative: release does not withdraw the answer.
+        owner.borrow_mut().release_node_iterator(id).unwrap();
+        drain_node_iterator_releases().unwrap();
+        assert!(node_iterator_leases_possible_in(owner_arena));
+        assert!(node_iterator_leases_possible_in(target_arena));
+        assert!(!node_iterator_leases_possible_in(unused.arena.id));
+    }
     #[test]
     fn iterator_release_settles_both_leases_after_reclamation_error() {
         let mut dom = DomRuntime::new();

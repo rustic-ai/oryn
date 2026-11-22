@@ -117,6 +117,9 @@ impl crate::host::DocumentInput for DecodedFrameInput {
         *self.encoding.lock().expect("frame encoding") = self.decoder.encoding_name();
         Ok(text)
     }
+    fn finished(&self) -> bool {
+        self.done
+    }
     fn poll_next(&mut self) -> std::task::Poll<Option<Result<String, HostError>>> {
         use std::task::Poll;
         if self.done {
@@ -166,6 +169,12 @@ impl crate::host::DocumentInput for DecodedFrameInput {
                             }
                             *self.encoding.lock().expect("frame encoding") =
                                 self.decoder.encoding_name();
+                            // A terminal read that carries no text is the end
+                            // of input itself, not an empty chunk that costs
+                            // the parser a turn before it may ask again.
+                            if self.done && output.is_empty() {
+                                return Poll::Ready(None);
+                            }
                             return Poll::Ready(Some(Ok(output)));
                         }
                         Err(error) => {

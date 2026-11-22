@@ -759,6 +759,54 @@ impl FrameRequest {
     }
 }
 
+/// The URL a failed frame navigation asked for. Its session history entry
+/// and its error document keep the error document's URL, so nothing the
+/// document reports about itself changes; a traversal to the entry reads the
+/// requested URL from here.
+#[derive(Debug)]
+pub(super) struct FailedEntryUrl {
+    pub(super) url: String,
+    _bytes: ScriptSourceReservation,
+}
+
+/// Records (`Some`) or forgets (`None`) the requested URL for the document of
+/// one frame session history entry. Bounded like the other per-entry
+/// archives; a URL that does not fit is not kept, and a traversal to that
+/// entry then starts nothing, as before.
+pub(super) fn record_failed_entry_url(
+    urls: &mut BTreeMap<(RealmId, NodeId, String), FailedEntryUrl>,
+    budget: &Arc<std::sync::atomic::AtomicUsize>,
+    key: (RealmId, NodeId, String),
+    url: Option<String>,
+) {
+    urls.remove(&key);
+    let Some(url) = url else {
+        return;
+    };
+    if urls.len() >= 1024 {
+        return;
+    }
+    let Some(bytes) =
+        ScriptSourceReservation::reserve(budget, url.len().saturating_add(key.2.len()))
+    else {
+        return;
+    };
+    urls.insert(key, FailedEntryUrl { url, _bytes: bytes });
+}
+
+impl RustExecutableDocument {
+    pub(super) fn failed_frame_entry_url(
+        &self,
+        parent: RealmId,
+        frame: NodeId,
+        document_id: &str,
+    ) -> Option<&str> {
+        self.failed_frame_entry_urls
+            .get(&(parent, frame, document_id.to_owned()))
+            .map(|failed| failed.url.as_str())
+    }
+}
+
 impl RustExecutableDocument {
     pub(super) fn capture_frame_navigation_history(
         &mut self,

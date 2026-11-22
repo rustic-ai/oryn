@@ -35,7 +35,7 @@ pub mod language;
 mod media_state;
 mod selector_states;
 pub mod webvtt;
-pub use embedded_content::EmbeddedContentKind;
+pub use embedded_content::{EmbeddedContentKind, frame_admission_epoch, note_frame_admission_change};
 pub use image_intrinsics::ImageIntrinsics;
 mod output;
 mod node_sparse_state;
@@ -95,7 +95,10 @@ pub use tracked_lease::{TrackedNodeLease, drain_tracked_node_leases};
 mod clone_tree;
 mod node_iterators;
 pub use identity::{ArenaId, DocumentId, NodeRef};
-pub use node_iterators::{NodeIteratorId, NodeIteratorState, drain_node_iterator_releases};
+pub use node_iterators::{
+    NodeIteratorId, NodeIteratorState, drain_node_iterator_releases,
+    node_iterator_leases_possible_in,
+};
 pub use node_migration::{
     NodeMigration, NodeMigrationPlan, PreparedNodeMigration, drain_node_migration_pins,
 };
@@ -1780,6 +1783,25 @@ struct NodeRoots {
     native: u32,
 }
 
+/// The nodes reachable from real leases (`DomRuntime::lease_reachable`),
+/// computed on first need and reused by later reclamation checks.
+///
+/// Valid only across checks between which the set of leased and connected
+/// nodes does not change and no node gains an edge. Reclamation between the
+/// checks is allowed: it removes only nodes outside the set (a removed node
+/// is one no lease reaches, so no path from a lease runs through it) and the
+/// ledger entries of those nodes, which hold no lease.
+#[derive(Default)]
+struct LeaseTrace {
+    reachable: Option<BTreeSet<NodeId>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Traces from all leases made on this thread.
+    static LEASE_TRACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A native, callback-free registry admission checkpoint. It must be restored
 /// only before exposing the staged associations to author code.
 pub struct CustomRegistryAdmission {
@@ -1915,6 +1937,7 @@ impl DomRuntime {
         self.document = Some(document);
         self.connected.clear();
         self.frame_context_generations.clear();
+        note_frame_admission_change();
         self.frame_navigation_identities.clear();
         self.roots.clear();
         self.pending_tree_tails.clear();
@@ -1994,6 +2017,9 @@ impl DomRuntime {
     /// Ordinary reparenting discards a browsing context even when removal and
     /// insertion happen in one call; state-preserving moveBefore does not.
     pub fn track_frame_context(&mut self, frame: NodeId) -> u64 {
+        // Also for a generation that already exists: the caller may be
+        // starting a new lifetime on it.
+        note_frame_admission_change();
         *self.frame_context_generations.entry(frame).or_insert(1)
     }
 
@@ -2022,6 +2048,7 @@ impl DomRuntime {
     }
 
     pub fn untrack_frame_context(&mut self, frame: NodeId) {
+        note_frame_admission_change();
         self.frame_context_generations.remove(&frame);
     }
 
@@ -4701,6 +4728,64 @@ impl DomRuntime {
         Ok(())
     }
 
+    /// Release one wrapper lease of every node in `nodes`, in order. Returns
+    /// how many leading entries had their lease released, and the first
+    /// error. An entry whose lease cannot be released (stale node, no lease)
+    /// ends the batch: it and the entries after it are untouched.
+    ///
+    /// The nodes and owner documents checked for reclamation are the ones
+    /// `release_wrapper` checks for each entry, but every lease of the batch
+    /// is released before the first check. A tree is reclaimed only when no
+    /// lease reaches it, and reclaiming it removes nothing a lease reaches,
+    /// so the leases that remain after the batch decide every check alike:
+    /// the trace from all leases that a tree holding a Document, template
+    /// contents or another internal target needs is made at most once for
+    /// the batch instead of once per released lease. Released one at a time,
+    /// the wrappers of a script that created many documents cost one walk of
+    /// every leased node for nearly every wrapper.
+    ///
+    /// A failed check does not stop the later ones (their leases are already
+    /// released); the first such error is returned with the full count.
+    pub fn release_wrappers(&mut self, nodes: &[NodeId]) -> (usize, Result<(), DomError>) {
+        let mut released = Vec::with_capacity(nodes.len());
+        let mut result = Ok(());
+        for node in nodes {
+            let owner = match self.arena.get(*node) {
+                Ok(record) => record.owner_document,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let Some(remaining) = self
+                .roots
+                .get(node)
+                .and_then(|roots| roots.wrappers.checked_sub(1))
+            else {
+                result = Err(DomError::WrapperLeaseUnderflow(*node));
+                break;
+            };
+            if let Some(roots) = self.roots.get_mut(node) {
+                roots.wrappers = remaining;
+            }
+            released.push((*node, owner));
+        }
+        let mut trace = LeaseTrace::default();
+        for (node, owner) in &released {
+            let mut checked = self.reclaim_if_unrooted_with(*node, Some(&mut trace));
+            if checked.is_ok()
+                && let Some(owner) = owner
+                && self.arena.get(*owner).is_ok()
+            {
+                checked = self.reclaim_if_unrooted_with(*owner, Some(&mut trace));
+            }
+            if result.is_ok() {
+                result = checked;
+            }
+        }
+        (released.len(), result)
+    }
+
     /// Whether this node itself has native custody, excluding wrapper leases.
     /// Callers may memoize ancestry within one immutable DOM observation.
     pub fn is_native_root(&self, node: NodeId) -> Result<bool, DomError> {
@@ -6002,6 +6087,16 @@ impl DomRuntime {
     }
 
     fn reclaim_if_unrooted(&mut self, node: NodeId) -> Result<(), DomError> {
+        self.reclaim_if_unrooted_with(node, None)
+    }
+
+    // `trace` is shared only by checks between which no lease is taken or
+    // released and no edge is added: see `LeaseTrace`.
+    fn reclaim_if_unrooted_with(
+        &mut self,
+        node: NodeId,
+        mut trace: Option<&mut LeaseTrace>,
+    ) -> Result<(), DomError> {
         enum ReclaimTask {
             Check(NodeId),
             Expand(NodeId),
@@ -6020,7 +6115,7 @@ impl DomRuntime {
             }
             match task {
                 ReclaimTask::Check(node) => {
-                    if let Some(root) = self.unrooted_tree_root(node)? {
+                    if let Some(root) = self.unrooted_tree_root(node, trace.as_deref_mut())? {
                         tasks.push(ReclaimTask::Expand(root));
                     }
                 }
@@ -6042,7 +6137,11 @@ impl DomRuntime {
         Ok(())
     }
 
-    fn unrooted_tree_root(&self, node: NodeId) -> Result<Option<NodeId>, DomError> {
+    fn unrooted_tree_root(
+        &self,
+        node: NodeId,
+        trace: Option<&mut LeaseTrace>,
+    ) -> Result<Option<NodeId>, DomError> {
         // A retained DOM node exposes both its ancestors and descendants.
         // Collection must not detach a retained child or erase an unwrapped
         // child from a retained parent. Reclaim the whole detached tree only
@@ -6084,6 +6183,34 @@ impl DomRuntime {
         // Ownership and internal template/stylesheet relationships are directed
         // graph edges, not permanent native roots. Trace them from real leases
         // so a detached node keeps its Document, but unreachable cycles collect.
+        match trace {
+            Some(trace) => {
+                if trace.reachable.is_none() {
+                    trace.reachable = Some(self.lease_reachable()?);
+                }
+                if trace
+                    .reachable
+                    .as_ref()
+                    .is_some_and(|reachable| reachable.contains(&root))
+                {
+                    return Ok(None);
+                }
+            }
+            None => {
+                if self.lease_reachable()?.contains(&root) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(root))
+    }
+
+    /// Every node a wrapper lease, a native lease or the connected tree
+    /// reaches through tree edges and the directed ownership, template,
+    /// stylesheet and accessibility edges.
+    fn lease_reachable(&self) -> Result<BTreeSet<NodeId>, DomError> {
+        #[cfg(test)]
+        LEASE_TRACES.with(|traces| traces.set(traces.get() + 1));
         let mut reachable = BTreeSet::new();
         let mut pending = self
             .connected
@@ -6125,10 +6252,7 @@ impl DomRuntime {
                     .copied(),
             );
         }
-        if reachable.contains(&root) {
-            return Ok(None);
-        }
-        Ok(Some(root))
+        Ok(reachable)
     }
 
     // Descendants have already been removed by the explicit task stack.
@@ -6185,7 +6309,9 @@ impl DomRuntime {
         targets.extend(template_content);
         targets.extend(sheets);
         self.roots.remove(&node);
-        self.frame_context_generations.remove(&node);
+        if self.frame_context_generations.remove(&node).is_some() {
+            note_frame_admission_change();
+        }
         self.frame_navigation_identities.remove(&node);
         self.internal_targets.remove(&node);
         targets.extend(template_host);
@@ -6901,6 +7027,142 @@ fn document_head_body_are_direct_html_children_with_frameset_precedence() {
         assert!(dom.arena().get(owner).is_ok());
         dom.release_wrapper(detached).unwrap();
         assert!(dom.arena().get(owner).is_err());
+    }
+
+    // What a script leaves behind per created document: a wrapped Document
+    // with a wrapped child, wrapped detached nodes whose node document it is
+    // and a wrapped detached tree of the main document. Returns every node
+    // that got a wrapper lease.
+    fn wrapped_document_rounds(dom: &mut DomRuntime, rounds: usize) -> Vec<NodeId> {
+        let mut wrapped = Vec::new();
+        for _ in 0..rounds {
+            let document = dom.create(NodeKind::Document);
+            let child = dom.create_element("p");
+            dom.set_node_document(child, document).unwrap();
+            dom.append_child(document, child).unwrap();
+            let text = dom.create_text("detached");
+            dom.set_node_document(text, document).unwrap();
+            let comment = dom.create(NodeKind::Comment {
+                data: "detached".into(),
+            });
+            dom.set_node_document(comment, document).unwrap();
+            let section = dom.create_element("section");
+            let leaf = dom.create_text("leaf");
+            dom.append_child(section, leaf).unwrap();
+            for node in [document, child, text, comment, section, leaf] {
+                dom.retain_wrapper(node).unwrap();
+                wrapped.push(node);
+            }
+        }
+        wrapped
+    }
+
+    fn live_nodes(dom: &DomRuntime) -> Vec<NodeId> {
+        dom.arena().iter().map(|(node, _)| node).collect()
+    }
+
+    #[test]
+    fn batched_wrapper_releases_reclaim_what_single_releases_reclaim_with_one_lease_trace() {
+        // Three release orders: creation order, reverse, and an interleaving
+        // that releases each Document before the detached nodes it owns.
+        for order in 0..3 {
+            let mut single = DomRuntime::new();
+            let mut batched = DomRuntime::new();
+            let mut nodes = wrapped_document_rounds(&mut single, 12);
+            assert_eq!(wrapped_document_rounds(&mut batched, 12), nodes);
+            // One wrapper of each runtime survives: its Document must too.
+            let survivor = nodes.remove(8);
+            match order {
+                0 => {}
+                1 => nodes.reverse(),
+                _ => nodes.sort_by_key(|node| (node.slot % 3, node.slot)),
+            }
+            let before = LEASE_TRACES.with(std::cell::Cell::get);
+            for node in &nodes {
+                single.release_wrapper(*node).unwrap();
+            }
+            let one_by_one = LEASE_TRACES.with(std::cell::Cell::get) - before;
+            assert!(one_by_one >= 12, "each Document is traced: {one_by_one}");
+            let before = LEASE_TRACES.with(std::cell::Cell::get);
+            let (released, result) = batched.release_wrappers(&nodes);
+            result.unwrap();
+            assert_eq!(released, nodes.len());
+            assert_eq!(LEASE_TRACES.with(std::cell::Cell::get) - before, 1);
+            assert_eq!(live_nodes(&batched), live_nodes(&single));
+            assert!(batched.arena().get(survivor).is_ok());
+            let owner = batched.node_document(survivor).unwrap().unwrap();
+            assert!(batched.arena().get(owner).is_ok());
+            for node in nodes {
+                assert_eq!(
+                    batched.roots.get(&node).map_or(0, |roots| roots.wrappers),
+                    0
+                );
+            }
+            // The survivor's lease is intact: releasing it reclaims the rest.
+            batched.release_wrapper(survivor).unwrap();
+            single.release_wrapper(survivor).unwrap();
+            assert_eq!(live_nodes(&batched), live_nodes(&single));
+            assert!(batched.arena().get(owner).is_err());
+        }
+    }
+
+    #[test]
+    fn batched_wrapper_releases_keep_everything_a_remaining_lease_reaches() {
+        let mut dom = DomRuntime::new();
+        let document = dom.create(NodeKind::Document);
+        let child = dom.create_element("p");
+        dom.set_node_document(child, document).unwrap();
+        dom.append_child(document, child).unwrap();
+        let detached = dom.create_text("detached");
+        dom.set_node_document(detached, document).unwrap();
+        let template = dom.create_element("template");
+        let content = dom.template_content(template).unwrap();
+        let native = dom.create_element("section");
+        let inner = dom.create_text("inner");
+        dom.append_child(native, inner).unwrap();
+        for node in [document, child, detached, template, content, native, inner] {
+            dom.retain_wrapper(node).unwrap();
+        }
+        // A second wrapper lease (another realm) and a native lease.
+        dom.retain_wrapper(detached).unwrap();
+        dom.retain_native(native).unwrap();
+        let (released, result) =
+            dom.release_wrappers(&[document, child, detached, content, native, inner]);
+        result.unwrap();
+        assert_eq!(released, 6);
+        // `detached` still holds one lease and keeps its Document and tree;
+        // the template keeps its contents; the native lease keeps its tree.
+        for node in [document, child, detached, template, content, native, inner] {
+            assert!(dom.arena().get(node).is_ok(), "{node:?}");
+        }
+        assert_eq!(dom.roots[&detached].wrappers, 1);
+        let (released, result) = dom.release_wrappers(&[detached, template]);
+        result.unwrap();
+        assert_eq!(released, 2);
+        for node in [document, child, detached, template, content] {
+            assert!(dom.arena().get(node).is_err(), "{node:?}");
+        }
+        dom.release_native(native).unwrap();
+        assert!(dom.arena().get(native).is_err());
+        assert!(dom.arena().get(inner).is_err());
+    }
+
+    #[test]
+    fn a_wrapper_batch_stops_at_the_first_lease_it_cannot_release() {
+        let mut dom = DomRuntime::new();
+        let first = dom.create_text("first");
+        let unleased = dom.create_text("unleased");
+        let last = dom.create_text("last");
+        dom.retain_wrapper(first).unwrap();
+        dom.retain_wrapper(last).unwrap();
+        let (released, result) = dom.release_wrappers(&[first, unleased, last]);
+        assert_eq!(released, 1);
+        assert_eq!(result, Err(DomError::WrapperLeaseUnderflow(unleased)));
+        assert!(dom.arena().get(first).is_err());
+        assert_eq!(dom.roots[&last].wrappers, 1);
+        assert!(dom.arena().get(last).is_ok());
+        let (released, result) = dom.release_wrappers(&[]);
+        assert_eq!((released, result), (0, Ok(())));
     }
 
     #[test]

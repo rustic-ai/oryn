@@ -22614,6 +22614,7 @@ impl PageState {
             let explicit_cancel =
                 matches!(&command, crate::webdriver_actions::ActionCommand::Cancel);
             let mut selected_guard = None;
+            let mut selected_replaced = false;
             let starting_generation = self.document_generation;
             let result = (|| {
                 let generation = self.document_generation;
@@ -22681,7 +22682,13 @@ impl PageState {
                     }
                     let executable = self.executable.as_mut().ok_or_else(ScriptError::retired)?;
                     let done = if let Some(operation) = operation.as_mut() {
-                        operation.poll(executable, &mut input, Instant::now())?
+                        match operation.poll(executable, &mut input, Instant::now()) {
+                            Err(_) if operation.settled_by_document_change(executable) => {
+                                selected_replaced = true;
+                                true
+                            }
+                            polled => polled?,
+                        }
                     } else if let Some(release) = release_operation.as_mut() {
                         release.poll(executable, &mut input, Instant::now())?
                     } else if let Some(cancel) = cancel_operation.as_mut() {
@@ -22695,11 +22702,20 @@ impl PageState {
                         .publish_drag_feedback_checkpoint()?;
                     self.poll_page_tasks()
                         .map_err(|error| ScriptError::javascript(error.to_string()))?;
-                    self.executable
-                        .as_ref()
-                        .ok_or_else(ScriptError::retired)?
-                        .validate_action_context(&selected)?;
-                    if done {
+                    let executable = self.executable.as_ref().ok_or_else(ScriptError::retired)?;
+                    if !selected_replaced
+                        && let Err(error) = executable.validate_action_context(&selected)
+                    {
+                        // The delivered events navigated the selected document
+                        // or removed its frame: the command is complete.
+                        if !operation.as_ref().is_some_and(|operation| {
+                            operation.settled_by_document_change(executable)
+                        }) {
+                            return Err(error);
+                        }
+                        selected_replaced = true;
+                    }
+                    if done || selected_replaced {
                         self.sync_executable_semantics()
                             .map_err(|error| ScriptError::javascript(error.to_string()))?;
                         self.refresh_layout()
@@ -22709,17 +22725,20 @@ impl PageState {
                     std::thread::park_timeout(Duration::from_millis(1));
                 }
             })();
-            let interrupted = result.is_err()
-                && (explicit_cancel
-                    || starting_generation != self.document_generation
-                    || cancellation
-                        .as_ref()
-                        .is_some_and(|controller| controller.inspect().is_err())
-                    || self.executable.as_ref().is_none_or(|page| {
-                        selected_guard
+            // A completed sequence whose document is gone leaves no pointer
+            // or held-input state to carry into the replacement document.
+            let interrupted = selected_replaced
+                || (result.is_err()
+                    && (explicit_cancel
+                        || starting_generation != self.document_generation
+                        || cancellation
                             .as_ref()
-                            .is_some_and(|selected| page.validate_action_context(selected).is_err())
-                    }));
+                            .is_some_and(|controller| controller.inspect().is_err())
+                        || self.executable.as_ref().is_none_or(|page| {
+                            selected_guard.as_ref().is_some_and(|selected| {
+                                page.validate_action_context(selected).is_err()
+                            })
+                        })));
             if interrupted {
                 if let Some(page) = self.executable.as_ref() {
                     page.cancel_webdriver_keyboard_defaults();

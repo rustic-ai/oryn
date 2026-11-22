@@ -374,6 +374,42 @@ impl ActionExecution {
         }
         Ok(self.tick >= ticks)
     }
+    /// True once no input of the sequence is left for a document to receive:
+    /// every action that has not started is a pause, and the pointer sample
+    /// still in progress, if any, was already handed to its document.
+    pub(crate) fn inputs_delivered(&self) -> bool {
+        if self.keyboard.is_some() || self.text.is_some() || !self.motions.is_empty() {
+            return false;
+        }
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|pointer| !pointer.delivered)
+        {
+            return false;
+        }
+        let started = self.next_source + usize::from(self.pointer.is_some());
+        self.request
+            .sources
+            .iter()
+            .enumerate()
+            .all(|(index, source)| {
+                let first = self.tick + usize::from(index < started);
+                source
+                    .actions
+                    .iter()
+                    .skip(first)
+                    .all(|action| matches!(action, Action::Pause { .. }))
+            })
+    }
+    /// WebDriver reports no error when the events of a click or an action
+    /// sequence navigate the selected document or remove its frame. Once the
+    /// last input is delivered, the loss of that document ends the command
+    /// instead of failing it. Inputs that were not delivered are never sent
+    /// to a replacement document; their loss stays an error.
+    pub(crate) fn settled_by_document_change(&self, page: &RustExecutableDocument) -> bool {
+        self.inputs_delivered() && page.validate_action_context(&self.selected).is_err()
+    }
 }
 
 /// One admitted OS continuation sequence; retries keep its grant and payload.
@@ -523,6 +559,8 @@ struct PointerProgress {
     dispatch: Option<crate::executable::PointerDispatchRoute>,
     retry: KeyboardRetry,
     done: bool,
+    /// The sample reached its document; a later failure cannot unsend it.
+    delivered: bool,
     failure: Option<ScriptError>,
 }
 impl PointerProgress {
@@ -543,6 +581,7 @@ impl PointerProgress {
             dispatch: None,
             retry: Default::default(),
             done: false,
+            delivered: false,
             failure: None,
         })
     }
@@ -595,6 +634,7 @@ impl PointerProgress {
             match page.poll_pointer_drag_transport(source, input, *terminal, receipt) {
                 Ok(true) => {
                     self.done = true;
+                    self.delivered = true;
                     return Ok(true);
                 }
                 Ok(false) => return Ok(false),
@@ -612,7 +652,11 @@ impl PointerProgress {
             )?);
         }
         let receipt = self.dispatch.as_mut().unwrap();
-        match page.poll_pointer_dispatch_in_context(receipt) {
+        // Cancellation after a document change drops the admitted receipt.
+        self.delivered |= receipt.sample_admitted();
+        let polled = page.poll_pointer_dispatch_in_context(receipt);
+        self.delivered |= receipt.sample_admitted();
+        match polled {
             Ok(Some(_)) => {
                 self.dispatch = None;
                 self.done = true;
@@ -1392,6 +1436,60 @@ mod tests {
     use crate::host::webdriver_script::ScriptValue;
     fn request(json: &str) -> ActionsRequest {
         ActionsRequest::parse(&ScriptValue::from_json_text(json).unwrap()).unwrap()
+    }
+    #[test]
+    fn document_change_settles_a_sequence_only_after_its_last_input_is_delivered() {
+        const PAGE: &str = "<button id=t style='position:absolute;left:0;top:0;width:100px;height:100px'>target</button>";
+        const CLICK: &str = r#"{"actions":[{"id":"p","type":"pointer","actions":[{"type":"pointerMove","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0},{"type":"pause","duration":1000}]}]}"#;
+        let mut page = RustExecutableDocument::load(PAGE).unwrap();
+        page.execute("globalThis.clicks=0;t.onclick=()=>clicks++")
+            .unwrap();
+        let selected = page
+            .automation_realms()
+            .into_iter()
+            .find(|entry| entry.parent_realm.is_none())
+            .unwrap();
+        let mut replaced = selected.clone();
+        replaced.document_generation = replaced.document_generation.wrapping_add(1);
+
+        // Nothing was dispatched: losing the document fails the command.
+        let mut input = InputState::default();
+        let mut operation =
+            ActionExecution::new(request(CLICK), selected.clone(), &mut input).unwrap();
+        assert!(!operation.inputs_delivered());
+        assert!(!operation.settled_by_document_change(&page));
+        operation.selected = replaced.clone();
+        assert!(!operation.settled_by_document_change(&page));
+        assert_eq!(
+            operation
+                .poll(&mut page, &mut input, Instant::now())
+                .unwrap_err()
+                .code,
+            "no such frame"
+        );
+        assert!(!operation.settled_by_document_change(&page));
+        assert_eq!(page.evaluate("clicks").unwrap(), "0");
+
+        // The click was delivered and only a pause remains. The document is
+        // still there, so the sequence goes on; once it is replaced, the
+        // command is settled although a further poll would be refused.
+        let mut input = InputState::default();
+        let mut operation =
+            ActionExecution::new(request(CLICK), selected.clone(), &mut input).unwrap();
+        let now = Instant::now();
+        let mut polls = 0;
+        while !operation.inputs_delivered() {
+            assert!(!operation.poll(&mut page, &mut input, now).unwrap());
+            polls += 1;
+            assert!(polls < 32, "zero-duration pointer ticks did not finish");
+        }
+        assert_eq!(page.evaluate("clicks").unwrap(), "1");
+        assert!(!operation.settled_by_document_change(&page));
+        assert!(!operation.poll(&mut page, &mut input, now).unwrap());
+        operation.selected = replaced;
+        assert!(operation.settled_by_document_change(&page));
+        assert!(operation.poll(&mut page, &mut input, now).is_err());
+        assert_eq!(page.evaluate("clicks").unwrap(), "1");
     }
     #[test]
     fn stale_cancel_retires_held_inputs_without_dispatching_into_a_new_lifetime() {

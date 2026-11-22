@@ -852,12 +852,19 @@ mod unfiltered_traversal_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Iterator records a traced-root snapshot read from a binding's store.
+    pub(super) static STORE_READS: Cell<usize> = const { Cell::new(0) };
+}
 pub(super) fn owned_native_roots(
     state: &V8BindingState,
     roots: &mut traced_native_roots::Snapshot,
     seen: &mut BTreeSet<(oryn_dom::ArenaId, NodeIteratorId)>,
 ) -> Result<(), V8BindingError> {
     for record in state.node_iterators.borrow().values() {
+        #[cfg(test)]
+        STORE_READS.with(|reads| reads.set(reads.get() + 1));
         let mut places = vec![record.location.borrow().clone()];
         if let Some(candidate) = record.candidate.borrow().as_ref() {
             places.push(candidate.borrow().clone());

@@ -2176,6 +2176,44 @@ mod tests {
                 "true"
             );
             assert_eq!(page.agent.host.evaluate_string("(()=>{try{f.contentWindow.document;return 'exposed'}catch(e){return e.name}})()").unwrap(),"SecurityError");
+            // The error document and its session history entry keep the
+            // error document's URL, so a history update of that document
+            // never names another resource. The URL that was navigated to
+            // is kept beside the entry: a traversal back to it requests
+            // that URL again.
+            let owner = page
+                .frame_realms
+                .values()
+                .find(|owner| owner.parent_realm == parent && owner.frame == frame)
+                .expect("error document realm");
+            assert_eq!(owner.committed_url, "about:neterror");
+            let session = owner.session.as_ref().expect("error document entry");
+            let entry = session.update.entries[session.update.current].clone();
+            assert_eq!(entry.url, "about:neterror");
+            assert_eq!(
+                page.failed_frame_entry_url(parent, frame, &entry.document_id),
+                Some(if existing {
+                    "https://example.test/failed-again.html"
+                } else {
+                    "https://example.test/failed.html"
+                })
+            );
+            assert_eq!(
+                page.failed_frame_entry_url(parent, frame, "another document"),
+                None
+            );
+            // A document that commits under the entry later replaces the
+            // record.
+            frame_navigation_history::record_failed_entry_url(
+                &mut page.failed_frame_entry_urls,
+                &page.dynamic_scripts.source_bytes,
+                (parent, frame, entry.document_id.clone()),
+                None,
+            );
+            assert_eq!(
+                page.failed_frame_entry_url(parent, frame, &entry.document_id),
+                None
+            );
         }
     }
 

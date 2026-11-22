@@ -68,6 +68,19 @@ impl Snapshot {
         let mut statics = BTreeSet::new();
         let mut iterators = BTreeSet::new();
         let mut owners = BTreeSet::new();
+        // An iterator's root and reference can be nodes of any arena, so its
+        // store cannot be skipped by its binding's arena as the range store
+        // is. The DOM remembers every arena an iterator position was ever
+        // placed in: when none of the recorded arenas is one of them, every
+        // lease of every iterator would be discarded by `add_ref`, and the
+        // stores are not read. A page that holds thousands of iterators
+        // otherwise pays for each of them on every generated operation while
+        // a proof is asked for in another arena (a retired document's).
+        let iterators_recorded = roots.arenas.as_ref().is_none_or(|arenas| {
+            arenas
+                .iter()
+                .any(|arena| oryn_dom::node_iterator_leases_possible_in(*arena))
+        });
         for state in states {
             if !owners.insert(Rc::as_ptr(state) as usize) {
                 continue;
@@ -113,7 +126,9 @@ impl Snapshot {
                 static_range_custody::owned_native_roots(state, &mut roots)?;
             }
             node_lists::owned_native_roots(state, &mut roots)?;
-            node_iterators::owned_native_roots(state, &mut roots, &mut iterators)?;
+            if iterators_recorded {
+                node_iterators::owned_native_roots(state, &mut roots, &mut iterators)?;
+            }
             text_tracks::owned_native_roots(state, &mut roots)?;
             let objects = state.platform_objects.borrow();
             let mut edges = state.platform_edges.borrow_mut();
@@ -509,6 +524,92 @@ mod tests {
         let empty = Snapshot::capture_scoped(&states, Some(BTreeSet::new())).unwrap();
         assert_eq!(reads(), before);
         assert!(empty.owned.is_empty());
+    }
+    #[test]
+    fn scoped_snapshot_reads_no_iterator_store_for_arenas_without_iterator_positions() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let first = v8::Context::new(scope, Default::default());
+        let second = v8::Context::new(scope, Default::default());
+        let runtime = || {
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body><p>a</p><p>b</p></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ))
+        };
+        let iterating = {
+            let scope = &mut v8::ContextScope::new(scope, first);
+            let state =
+                install_generated_bindings(scope, first, runtime(), RealmId(961), 1).unwrap();
+            assert!(
+                eval(
+                    scope,
+                    r#"(()=>{
+                globalThis.held=[];
+                for(let i=0;i<8;i++){
+                    const iterator=document.createNodeIterator(document.body);
+                    for(let step=0;step<i;step++)iterator.nextNode();
+                    held.push(iterator);
+                }
+                return held.length===8;
+            })()"#
+                )
+                .is_true()
+            );
+            state
+        };
+        let idle = {
+            let scope = &mut v8::ContextScope::new(scope, second);
+            install_generated_bindings(scope, second, runtime(), RealmId(962), 2).unwrap()
+        };
+        let iterating_arena = iterating.dom.borrow().arena().id();
+        let idle_arena = idle.dom.borrow().arena().id();
+        assert_ne!(iterating_arena, idle_arena);
+        assert_eq!(iterating.node_iterators.borrow().len(), 8);
+        assert!(oryn_dom::node_iterator_leases_possible_in(iterating_arena));
+        assert!(!oryn_dom::node_iterator_leases_possible_in(idle_arena));
+        let states = [iterating.clone(), idle.clone()];
+        let reads = || node_iterators::STORE_READS.with(Cell::get);
+
+        let before = reads();
+        let full = Snapshot::capture(&states).unwrap();
+        assert_eq!(reads(), before + 8);
+        let leases = |snapshot: &Snapshot| {
+            snapshot
+                .owned
+                .get(&iterating_arena)
+                .map(|nodes| nodes.values().sum::<u32>())
+                .unwrap_or(0)
+        };
+        assert!(
+            leases(&full) >= 16,
+            "a root and a reference for each iterator"
+        );
+
+        // The proof of another arena: every iterator lease would be discarded.
+        let before = reads();
+        let scoped = Snapshot::capture_scoped(&states, Some(BTreeSet::from([idle_arena]))).unwrap();
+        assert_eq!(
+            reads(),
+            before,
+            "no iterator store is read for an arena that never held an iterator position"
+        );
+        assert_eq!(scoped.owned.get(&idle_arena), full.owned.get(&idle_arena));
+        assert!(!scoped.owned.contains_key(&iterating_arena));
+        assert_eq!(scoped.live_documents, full.live_documents);
+
+        // The iterators' own arena is recorded exactly as by a full snapshot.
+        let before = reads();
+        let scoped =
+            Snapshot::capture_scoped(&states, Some(BTreeSet::from([iterating_arena]))).unwrap();
+        assert_eq!(reads(), before + 8);
+        assert_eq!(
+            scoped.owned.get(&iterating_arena),
+            full.owned.get(&iterating_arena)
+        );
+        scoped.validate(&iterating.dom.borrow()).unwrap();
     }
     #[test]
     fn platform_lease_candidates_follow_registration_replacement_and_collection() {

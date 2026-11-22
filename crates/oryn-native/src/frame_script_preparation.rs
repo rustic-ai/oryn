@@ -803,8 +803,14 @@ impl FrameScriptPreparation {
             parser.input.iter().map(|input| input.len()).sum::<usize>()
         });
         let nodes = self.dom.borrow().arena().iter().count();
+        // Whether the source has already received its end although the
+        // parser has not accepted it yet.
+        let source_finished = self
+            .live_parser
+            .as_ref()
+            .is_some_and(|parser| parser.source.finished());
         format!(
-            "nodes={nodes},html={},xml={},buffered_bytes={buffered},events={},ordered={},deferred={},async={},eof={},waiting={},completion={},lifecycle={}",
+            "nodes={nodes},html={},xml={},buffered_bytes={buffered},events={},ordered={},deferred={},async={},eof={},waiting={},completion={},lifecycle={},source_finished={source_finished}",
             self.live_parser.is_some(),
             self.xml_parser.is_some(),
             self.parser_events.len(),
@@ -1985,6 +1991,26 @@ impl FrameScriptPreparation {
                     || self.live_parser.as_ref().is_some_and(|parser| {
                         !parser.input.is_empty() || parser.parser.has_input()
                     }))
+            {
+                return Ok(Some(progress.consumed_bytes));
+            }
+            // The source has already received the end of its input, so
+            // nothing more can arrive. Once every retained byte is tokenized
+            // and no script or event is waiting, the end of input belongs to
+            // this parser task, as it does when the whole document is
+            // available to an HTML parser. Otherwise a document whose
+            // response arrived whole stayed "loading" until its next page
+            // task, while a child document it had just inserted could load
+            // and have its messages run in the current one.
+            if self.live(&page.agent.host)
+                && self.ordered.is_empty()
+                && self.parser_events.is_empty()
+                && self.live_parser.as_ref().is_some_and(|parser| {
+                    parser.source.finished()
+                        && parser.input.is_empty()
+                        && !parser.parser.has_input()
+                        && !parser.parser.pending_events()
+                })
             {
                 return Ok(Some(progress.consumed_bytes));
             }
@@ -6429,6 +6455,89 @@ mod streamed_xml_input_tests {
                 .unwrap(),
             "7"
         );
+    }
+    #[test]
+    fn html_input_known_to_have_ended_reaches_end_of_input_in_the_same_parser_turn() {
+        struct Input {
+            sent: bool,
+            terminal_known: bool,
+            release: Rc<std::cell::Cell<bool>>,
+            turn: Rc<std::cell::Cell<u32>>,
+            chunk_turn: Rc<std::cell::Cell<Option<u32>>>,
+            end_turn: Rc<std::cell::Cell<Option<u32>>>,
+        }
+        impl crate::host::DocumentInput for Input {
+            fn poll_next(&mut self) -> std::task::Poll<Option<Result<String, HostError>>> {
+                if !self.release.get() {
+                    return std::task::Poll::Pending;
+                }
+                if !self.sent {
+                    self.sent = true;
+                    self.chunk_turn.set(Some(self.turn.get()));
+                    return std::task::Poll::Ready(Some(Ok(
+                        "<!doctype html><p id=streamed>streamed</p>".into(),
+                    )));
+                }
+                if self.end_turn.get().is_none() {
+                    self.end_turn.set(Some(self.turn.get()));
+                }
+                std::task::Poll::Ready(None)
+            }
+            fn finished(&self) -> bool {
+                self.sent && self.terminal_known
+            }
+        }
+        for terminal_known in [false, true] {
+            let release = Rc::new(std::cell::Cell::new(false));
+            let turn = Rc::new(std::cell::Cell::new(0u32));
+            let chunk_turn = Rc::new(std::cell::Cell::new(None));
+            let end_turn = Rc::new(std::cell::Cell::new(None));
+            let stream = crate::host::DocumentStream {
+                content_language: None,
+                chunks: Box::new(Input {
+                    sent: false,
+                    terminal_known,
+                    release: release.clone(),
+                    turn: turn.clone(),
+                    chunk_turn: chunk_turn.clone(),
+                    end_turn: end_turn.clone(),
+                }),
+                content_type: Some("text/html".into()),
+                encoding: Default::default(),
+            };
+            let mut page = RustExecutableDocument::load_stream_with_limits(
+                stream,
+                &BTreeMap::new(),
+                None,
+                Some(Url::parse("https://example.test/stream.html").unwrap()),
+                64 * 1024 * 1024,
+                true,
+            )
+            .unwrap();
+            // Nothing was readable while the page was constructed: the chunk
+            // and the end of input are both taken in the numbered steps.
+            release.set(true);
+            for step in 1..=16u32 {
+                turn.set(step);
+                page.resume_pending_parser_step().unwrap();
+                if end_turn.get().is_some() {
+                    break;
+                }
+            }
+            let chunk: u32 = chunk_turn.get().expect("chunk taken");
+            let end: u32 = end_turn.get().expect("end of input taken");
+            if terminal_known {
+                assert_eq!(
+                    end, chunk,
+                    "an input that has already ended is finished in the parser turn that consumed its last chunk"
+                );
+            } else {
+                assert!(
+                    end > chunk,
+                    "an input that may still grow is asked again in a later turn: {chunk} -> {end}"
+                );
+            }
+        }
     }
     #[test]
     fn idle_html_frame_input_is_pending_without_runnable_spin() {

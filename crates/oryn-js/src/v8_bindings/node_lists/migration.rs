@@ -383,6 +383,71 @@ mod tests {
         );
     }
 
+    // The length getter of a static NodeList answers from the wrapper alone:
+    // a script that reads `list.length` in a loop must not pay the receiver
+    // lookup of the general collection path on every read.
+    #[test]
+    fn static_length_is_read_from_the_snapshot_wrapper_only() {
+        crate::v8_bindings::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<div id=root><i></i><b></b><u></u></div>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state =
+            install_generated_bindings(scope, context, dom.clone(), RealmId(71), 1).unwrap();
+        let root = dom
+            .borrow()
+            .get_element_by_id(state.document.get(), "root")
+            .unwrap()
+            .unwrap();
+        let members = dom.borrow().children(root).unwrap().to_vec();
+        assert_eq!(members.len(), 3);
+        let list =
+            v8::Local::<v8::Object>::try_from(snapshot(scope, &state, &members).unwrap()).unwrap();
+        assert_eq!(static_length(scope, list), Some(3));
+        let empty =
+            v8::Local::<v8::Object>::try_from(snapshot(scope, &state, &[]).unwrap()).unwrap();
+        assert_eq!(static_length(scope, empty), Some(0));
+        // A live collection, a plain object and a proxy have no such field.
+        let live =
+            v8::Local::<v8::Object>::try_from(children(scope, &state, root).unwrap()).unwrap();
+        assert_eq!(static_length(scope, live), None);
+        let plain = v8::Object::new(scope);
+        assert_eq!(static_length(scope, plain), None);
+        let name = v8::String::new(scope, "list").unwrap();
+        context
+            .global(scope)
+            .set(scope, name.into(), list.into())
+            .unwrap();
+        let source = v8::String::new(
+            scope,
+            r#"(()=>{
+            const check=(v,m)=>{if(!v)throw Error(m)};
+            const getter=Object.getOwnPropertyDescriptor(NodeList.prototype,'length').get;
+            check(list.length===3&&getter.call(list)===3,'native length');
+            let threw=false;try{getter.call(new Proxy(list,{}))}catch(e){threw=true}
+            check(threw,'proxy receiver');
+            threw=false;try{getter.call({})}catch(e){threw=true}
+            check(threw,'plain receiver');
+            Object.defineProperty(list,'length',{get(){return 1}});
+            check(list.length===1&&getter.call(list)===3&&list[2]!==undefined,'shadowed length');
+            return true;
+        })()"#,
+        )
+        .unwrap();
+        v8::tc_scope!(let scope, scope);
+        let result = v8::Script::compile(scope, source, None).and_then(|script| script.run(scope));
+        if result.is_none() {
+            panic!("{}", scope.exception().unwrap().to_rust_string_lossy(scope));
+        }
+        assert!(result.unwrap().is_true());
+    }
+
     #[test]
     fn live_identity_and_mixed_snapshot_follow_repeated_native_migration() {
         crate::v8_bindings::tests::initialize_v8();

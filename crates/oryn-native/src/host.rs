@@ -28,6 +28,12 @@ pub(crate) trait DocumentInput {
     fn restart_encoding(&mut self, _label: &str) -> Result<Option<String>, HostError> {
         Ok(None)
     }
+    /// Whether the producer has already received the end of its input, so
+    /// that the next poll reports the end without waiting. Never true while
+    /// more input can still arrive.
+    fn finished(&self) -> bool {
+        false
+    }
 }
 #[cfg(any(feature = "v8-host", test))]
 struct TimedDocumentInput {
@@ -70,6 +76,9 @@ impl DocumentInput for TimedDocumentInput {
     }
     fn restart_encoding(&mut self, label: &str) -> Result<Option<String>, HostError> {
         self.input.restart_encoding(label)
+    }
+    fn finished(&self) -> bool {
+        self.input.finished()
     }
 }
 #[cfg(any(feature = "v8-host", test))]
@@ -1022,6 +1031,10 @@ mod raw_v8 {
         records: Option<oryn_js::idb_owned_admission::Buffer<PromiseRejectionRecord>>,
         admission_failed: bool,
         next_notification_id: u64,
+        // Set while a document's animation frame callbacks run and no posted
+        // message was deliverable when they started: the sequence the next
+        // posted message will take.
+        frame_callback_message_sequence: Option<u64>,
     }
 
     struct PromiseRejectionRecord {
@@ -2333,6 +2346,11 @@ mod raw_v8 {
         discarded_realms: BTreeSet<RealmId>,
         discarded_owners: BTreeMap<RealmId, RealmId>,
         creating: BTreeSet<(EnvironmentId, NodeId)>,
+        // The frame admission epoch and environment revision read before the
+        // last discard scan that found every live frame still held by its
+        // container and none behind an `object`. While both still read the
+        // same, no input of that scan has changed and it would find the same.
+        verified: std::cell::Cell<Option<(u64, u64)>>,
     }
 
     /// Container attributes the parent holds for one frame document. The
@@ -2655,9 +2673,12 @@ mod raw_v8 {
             .get_slot::<FrameLifetime>()
             .map(|frame| frame.root_realm)
             .unwrap_or(parent_environment.realm);
-        let lifetime = scope
+        let registry = scope
             .get_slot_mut::<FrameLifetimes>()
-            .ok_or_else(|| HostError::Execution("frame lifetimes unavailable".into()))?
+            .ok_or_else(|| HostError::Execution("frame lifetimes unavailable".into()))?;
+        // A lifetime the last discard scan never read is not covered by it.
+        registry.verified.set(None);
+        let lifetime = registry
             .live
             .entry((parent_environment.id, frame))
             .or_insert_with(|| {
@@ -3017,6 +3038,25 @@ mod raw_v8 {
             let Some(registry) = scope.get_slot::<FrameLifetimes>() else {
                 return Ok(());
             };
+            // This runs after every DOM operation. The scan below reads, for
+            // each live frame: the liveness of its parent environment, whether
+            // its parent owner still exists and which document that owner
+            // holds, and the container's connection, ancestry, node document
+            // and context generation. The two counters advance on every event
+            // that can change one of those, so an unchanged pair after a scan
+            // that discarded nothing means the scan would discard nothing.
+            let witness = (
+                oryn_dom::frame_admission_epoch(),
+                scope
+                    .get_slot::<AgentEnvironments>()
+                    .map_or(0, |environments| environments.revision()),
+            );
+            if registry.verified.get() == Some(witness) {
+                break;
+            }
+            // Fallback content of an `object` is admitted by that element's
+            // `data` attribute and failed-load flag, which no counter covers.
+            let mut guarded = false;
             let discarded = registry
                 .live
                 .iter()
@@ -3030,6 +3070,7 @@ mod raw_v8 {
                     let connected = frame.parent.upgrade().is_some_and(|parent| {
                         let dom = parent.dom();
                         let dom = dom.borrow();
+                        guarded |= dom.embedded_content_guarded(frame.frame);
                         dom.is_connected(frame.frame).unwrap_or(false)
                             && dom.embedded_content_allowed(frame.frame)
                             && dom.arena().node_document(frame.frame).ok().flatten()
@@ -3042,8 +3083,14 @@ mod raw_v8 {
                 })
                 .collect::<Vec<_>>();
             if discarded.is_empty() {
+                if !guarded {
+                    registry.verified.set(Some(witness));
+                }
                 break;
             }
+            // A lifetime whose discard does not complete stays closed in the
+            // registry for the next checkpoint, which must scan again.
+            registry.verified.set(None);
             for (key, frame) in discarded {
                 frame.closed.set(true);
                 let discarded_child = { frame.child.borrow().upgrade() };
@@ -3419,11 +3466,29 @@ mod raw_v8 {
         result
     }
 
+    /// The pending frame queue epoch read before the last pass of
+    /// `checkpoint_initial_frames` that found every document's queue empty.
+    #[derive(Default)]
+    struct InitialFramesIdle(std::cell::Cell<Option<u64>>);
+
     fn checkpoint_initial_frames(scope: &mut v8::PinScope) {
+        // This runs after every DOM operation and visits every realm of the
+        // agent. A pass does something only for a queued frame, and a queue
+        // can be written only through a borrow the epoch counts: after a pass
+        // that found every queue empty, an unchanged epoch means every queue
+        // is still empty. A document created since starts with an empty one.
+        let epoch = oryn_js::v8_bindings::pending_frame_insertion_epoch();
+        if scope
+            .get_slot::<InitialFramesIdle>()
+            .is_some_and(|idle| idle.0.get() == Some(epoch))
+        {
+            return;
+        }
         let contexts = scope
             .get_slot::<NativeRealmIdentities>()
             .map(|identities| identities.contexts.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        let mut idle = true;
         for context in contexts {
             let Some(context) = context.to_local(scope) else {
                 continue;
@@ -3431,15 +3496,20 @@ mod raw_v8 {
             let Some(state) = context.get_slot::<V8BindingState>() else {
                 continue;
             };
+            let pending = state.pending_frame_insertions();
+            idle &= pending.is_empty();
             if state.execution_retired() {
                 continue;
             }
-            for frame in state.pending_frame_insertions() {
+            for frame in pending {
                 if let Err(error) = ensure_native_initial_frame(scope, context, frame) {
                     throw_type_error(scope, &error.to_string());
                     return;
                 }
             }
+        }
+        if idle && let Some(marker) = scope.get_slot::<InitialFramesIdle>() {
+            marker.0.set(Some(epoch));
         }
     }
 
@@ -7094,6 +7164,7 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             isolate.set_slot(TimerRegistry::default());
             isolate.set_slot(AgentEnvironments::default());
             isolate.set_slot(FrameLifetimes::default());
+            isolate.set_slot(InitialFramesIdle::default());
             isolate.set_slot(oryn_js::v8_bindings::DomLifecycleCheckpoint(
                 checkpoint_frame_lifetimes,
             ));
@@ -9584,12 +9655,27 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             let context = self.contexts.get(&realm).cloned().ok_or_else(|| {
                 HostError::Execution("active rendering context is unavailable".into())
             })?;
+            // A rejection notification is queued behind the posted messages
+            // that precede it (see take_unhandled_promise_rejections). Between
+            // frame callbacks that holds without the page pass only while no
+            // such message exists: none deliverable now and none posted since.
+            let message_sequence = self.oldest_deliverable_window_message().is_none()
+                .then(oryn_js::v8_bindings::window_messages::next_sequence);
+            if let Some(rejections) = self.isolate.get_slot_mut::<PromiseRejections>() {
+                rejections.frame_callback_message_sequence = message_sequence;
+            }
             let _deadline = ExecutionDeadline::arm(&self.isolate, self.execution_wall_limit);
             v8::scope!(let handle_scope, &mut self.isolate);
             let context = v8::Local::new(handle_scope, &context);
             let scope = &mut v8::ContextScope::new(handle_scope, context);
-            oryn_js::v8_bindings::run_native_animation_frames(scope, &state, rendering_time)
-                .map_err(|error| crate::host::host_execution_error(&error))
+            let result = oryn_js::v8_bindings::run_native_animation_frames(
+                scope, &state, rendering_time,
+                Some(notify_rejected_promises_after_frame_callback),
+            );
+            if let Some(rejections) = scope.get_slot_mut::<PromiseRejections>() {
+                rejections.frame_callback_message_sequence = None;
+            }
+            result.map_err(|error| crate::host::host_execution_error(&error))
         }
 
         pub fn dispatch_page_transition(
@@ -11057,10 +11143,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             &self,
         ) -> Result<Vec<(RealmId, oryn_js::v8_bindings::PreparedDynamicScript)>, HostError>
         {
+            let roots = self.active_root_realm_ids();
             Ok(self
                 .binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .flat_map(|(realm, state)| {
                     state
                         .take_pending_dynamic_scripts()
@@ -11090,10 +11177,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn take_all_pending_dynamic_stylesheets(
             &self,
         ) -> Result<Vec<(RealmId, NodeId)>, HostError> {
+            let roots = self.active_root_realm_ids();
             Ok(self
                 .binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .flat_map(|(realm, state)| {
                     state
                         .take_pending_dynamic_stylesheets()
@@ -11106,10 +11194,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn take_all_pending_referrer_policies(
             &self,
         ) -> Result<Vec<(RealmId, String)>, HostError> {
+            let roots = self.active_root_realm_ids();
             Ok(self
                 .binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .flat_map(|(realm, state)| {
                     state
                         .take_pending_referrer_policies()
@@ -11120,10 +11209,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
 
         pub fn take_all_pending_dynamic_frames(&self) -> Result<Vec<(RealmId, NodeId)>, HostError> {
+            let roots = self.active_root_realm_ids();
             Ok(self
                 .binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .flat_map(|(realm, state)| {
                     state
                         .take_pending_dynamic_frames()
@@ -11136,10 +11226,11 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn take_pending_default_actions(
             &self,
         ) -> Result<Vec<(RealmId, PendingDefaultAction)>, HostError> {
+            let roots = self.active_root_realm_ids();
             Ok(self
                 .binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .flat_map(|(realm, state)| {
                     state
                         .take_pending_default_actions()
@@ -11492,16 +11583,18 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
 
         pub fn set_native_device_pixel_ratio(&mut self, ratio: f64) {
             self.native_device_pixel_ratio = ratio;
+            let roots = self.active_root_realm_ids();
             for (realm, state) in &self.binding_states {
-                if self.active_root_realm_ids().contains(realm) {
+                if roots.contains(realm) {
                     state.set_native_device_pixel_ratio(ratio);
                 }
             }
         }
         pub fn set_native_media(&mut self, dark: bool, reduced: bool) {
             self.native_media = (dark, reduced);
+            let roots = self.active_root_realm_ids();
             for (realm, state) in &self.binding_states {
-                if self.active_root_realm_ids().contains(realm) {
+                if roots.contains(realm) {
                     state.set_native_media(dark, reduced);
                 }
             }
@@ -11573,8 +11666,9 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 ));
             }
             self.native_scrollbar_width = width;
+            let roots = self.active_root_realm_ids();
             for (realm, state) in &self.binding_states {
-                if self.active_root_realm_ids().contains(realm) {
+                if roots.contains(realm) {
                     state.set_native_scrollbar_width(width);
                 }
             }
@@ -13466,9 +13560,10 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         pub fn take_document_write_parser_gates(
             &self,
         ) -> Vec<(RealmId, Rc<oryn_js::v8_bindings::DocumentParserGate>)> {
+            let roots = self.active_root_realm_ids();
             self.binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .filter_map(|(realm, state)| {
                     state
                         .take_unclaimed_document_parser_gate()
@@ -13478,9 +13573,10 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
 
         pub fn take_closed_document_streams(&self) -> Vec<(RealmId, u64, u64)> {
+            let roots = self.active_root_realm_ids();
             self.binding_states
                 .iter()
-                .filter(|(realm, _)| self.active_root_realm_ids().contains(realm))
+                .filter(|(realm, _)| roots.contains(realm))
                 .filter_map(|(realm, state)| {
                     state
                         .take_closed_document_stream()
@@ -18525,6 +18621,97 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             host.install_dom(replacement,2).unwrap();assert!(!Rc::ptr_eq(host.binding_states.get(&RealmId(0)).unwrap(),&previous));
         }
         #[test]
+        fn lifetime_checkpoint_skips_only_what_its_counters_cover() {
+            use super::*;
+            let mut host = RawV8Host::new();
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse(
+                    "<iframe id=plain></iframe><object id=owner><iframe id=fallback></iframe></object>",
+                )
+                .into_runtime()
+                .unwrap(),
+            ));
+            host.install_dom(dom.clone(), 1).unwrap();
+            let parent = host.contexts[&RealmId(0)].clone();
+            let (plain, fallback, owner) = {
+                let dom = dom.borrow();
+                (
+                    dom.find_by_id("plain").unwrap(),
+                    dom.find_by_id("fallback").unwrap(),
+                    dom.find_by_id("owner").unwrap(),
+                )
+            };
+            v8::scope!(let handles, &mut host.isolate);
+            let parent = v8::Local::new(handles, &parent);
+            let origin = parent.get_slot::<RealmDescriptor>().unwrap().origin.clone();
+            let (realm, child) = create_native_realm_context(
+                handles,
+                origin.clone(),
+                1,
+                Some(1),
+                None,
+                RealmEndpoints::default(),
+            )
+            .unwrap();
+            let child = v8::Local::new(handles, &child);
+            let child_dom = Rc::new(RefCell::new(oryn_dom::DomRuntime::new()));
+            let document = child_dom.borrow().document();
+            install_native_document(handles, child, child_dom, realm, 1, document, None).unwrap();
+            bind_native_frame_lifetime(handles, parent, child, plain).unwrap();
+            let plain_lifetime = child.get_slot::<FrameLifetime>().unwrap();
+            {
+                let scope = &mut v8::ContextScope::new(handles, parent);
+                checkpoint_frame_lifetimes(scope).unwrap();
+                let registry = scope.get_slot::<FrameLifetimes>().unwrap();
+                assert_eq!(registry.live.len(), 1);
+                // The scan found the frame held and recorded what it read.
+                assert!(registry.verified.get().is_some());
+                // A change the counters do not report leaves the frame alone.
+                let paragraph = dom.borrow_mut().create_element("p");
+                dom.borrow_mut().append_child(owner, paragraph).unwrap();
+                checkpoint_frame_lifetimes(scope).unwrap();
+                assert_eq!(scope.get_slot::<FrameLifetimes>().unwrap().live.len(), 1);
+                assert!(!plain_lifetime.closed.get());
+            }
+            let (realm, child) = create_native_realm_context(
+                handles,
+                origin,
+                1,
+                Some(2),
+                None,
+                RealmEndpoints::default(),
+            )
+            .unwrap();
+            let child = v8::Local::new(handles, &child);
+            let child_dom = Rc::new(RefCell::new(oryn_dom::DomRuntime::new()));
+            let document = child_dom.borrow().document();
+            install_native_document(handles, child, child_dom, realm, 1, document, None).unwrap();
+            bind_native_frame_lifetime(handles, parent, child, fallback).unwrap();
+            let fallback_lifetime = child.get_slot::<FrameLifetime>().unwrap();
+            let scope = &mut v8::ContextScope::new(handles, parent);
+            checkpoint_frame_lifetimes(scope).unwrap();
+            let registry = scope.get_slot::<FrameLifetimes>().unwrap();
+            assert_eq!(registry.live.len(), 2);
+            // Fallback content of an object is scanned at every checkpoint.
+            assert!(registry.verified.get().is_none());
+            // The object starts a resource: its fallback content is no longer
+            // admitted, and no counter reports the attribute.
+            dom.borrow_mut()
+                .set_attribute(owner, "data", "/resource")
+                .unwrap();
+            checkpoint_frame_lifetimes(scope).unwrap();
+            assert!(fallback_lifetime.closed.get());
+            assert!(!plain_lifetime.closed.get());
+            let registry = scope.get_slot::<FrameLifetimes>().unwrap();
+            assert_eq!(registry.live.len(), 1);
+            assert!(registry.verified.get().is_some());
+            // Removal is reported and retires the remaining frame.
+            dom.borrow_mut().remove(plain).unwrap();
+            checkpoint_frame_lifetimes(scope).unwrap();
+            assert!(plain_lifetime.closed.get());
+            assert!(scope.get_slot::<FrameLifetimes>().unwrap().live.is_empty());
+        }
+        #[test]
         fn child_retirement_failure_keeps_lifetime_environment_before_retry(){
             use super::*;
             let mut host=RawV8Host::new();let dom=Rc::new(RefCell::new(oryn_dom::html::parse("<iframe id=frame></iframe>").into_runtime().unwrap()));host.install_dom(dom.clone(),1).unwrap();
@@ -18540,6 +18727,36 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             assert!(matches!(checkpoint_frame_lifetimes(scope),Err(oryn_js::v8_bindings::V8BindingError::Allocation("injected child retirement failure"))));
             assert!(lifetime.closed.get());assert!(child_state.execution_retired());assert!(!scope.get_slot::<FrameLifetimes>().unwrap().live.is_empty());assert!(scope.get_slot::<AgentEnvironments>().unwrap().is_live(&environment));
             checkpoint_frame_lifetimes(scope).unwrap();assert!(scope.get_slot::<FrameLifetimes>().unwrap().live.is_empty());
+        }
+        #[test]
+        fn initial_frame_pass_is_skipped_only_while_no_queue_was_written() {
+            use super::*;
+            let mut host = RawV8Host::new();
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse("<p>text</p>").into_runtime().unwrap(),
+            ));
+            host.install_dom(dom.clone(), 1).unwrap();
+            let state = host.binding_states.get(&RealmId(0)).unwrap().clone();
+            let parent = host.contexts[&RealmId(0)].clone();
+            v8::scope!(let handles, &mut host.isolate);
+            let parent = v8::Local::new(handles, &parent);
+            let scope = &mut v8::ContextScope::new(handles, parent);
+            let _ = state.take_pending_dynamic_frames();
+            checkpoint_initial_frames(scope);
+            let idle = scope.get_slot::<InitialFramesIdle>().unwrap().0.get();
+            assert!(idle.is_some());
+            // A detached container is queued but gets no context, so the pass
+            // has to keep visiting it: the marker stays behind the epoch.
+            let frame = dom.borrow_mut().create_element("iframe");
+            state.schedule_dynamic_frame(frame);
+            assert_eq!(state.pending_frame_insertions(), vec![frame]);
+            checkpoint_initial_frames(scope);
+            assert_eq!(scope.get_slot::<InitialFramesIdle>().unwrap().0.get(), idle);
+            assert!(idle < Some(oryn_js::v8_bindings::pending_frame_insertion_epoch()));
+            // Draining the queue is a write; the next pass finds it empty.
+            assert_eq!(state.take_pending_dynamic_frames(), vec![frame]);
+            checkpoint_initial_frames(scope);
+            assert!(scope.get_slot::<InitialFramesIdle>().unwrap().0.get() > idle);
         }
         #[test]
         fn parser_memory_phases_preserve_exception_and_observe_exact_release() {

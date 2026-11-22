@@ -448,7 +448,7 @@ pub(super) fn create_state(
         prepared_stylesheets: RefCell::new(BTreeMap::new()),
         pending_referrer_policies: RefCell::new(VecDeque::new()),
         document_referrer_policy: RefCell::new("strict-origin-when-cross-origin".into()),
-        pending_dynamic_frames: RefCell::new(VecDeque::new()),
+        pending_dynamic_frames: PendingFrameQueue::default(),
         prepared_frames: RefCell::new(BTreeSet::new()),
         frame_referrer_snapshots: RefCell::new(BTreeMap::new()),
         pending_default_actions: RefCell::new(VecDeque::new()),
