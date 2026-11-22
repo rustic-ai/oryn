@@ -6814,8 +6814,20 @@ impl V8BindingState {
             }
         }
         *self.joint_history.borrow_mut() = group;
-        self.joint_attach_step
-            .set(parent.joint_history.borrow().borrow().cursor());
+        // HTML "create a new child navigable": the initial entry takes the
+        // step of the parent document's first entry, not the current step.
+        // The two differ when another navigable of the page added the later
+        // steps; joining the current step left this navigable without an
+        // entry once the page traversed back over them, and its next
+        // document could then neither attach nor replace one.
+        let attach_step = {
+            let group = parent.joint_history.borrow();
+            let group = group.borrow();
+            group
+                .selected_document_step(&parent.joint_route.borrow())
+                .unwrap_or_else(|| group.cursor())
+        };
+        self.joint_attach_step.set(attach_step);
         let document = parent
             .navigation_history_snapshot()
             .map(|entry| entry.document_id)
@@ -6831,7 +6843,12 @@ impl V8BindingState {
         );
         let group = self.joint_history.borrow().clone();
         let route = self.joint_route.borrow().clone();
+        // A route the timeline already holds belongs to the navigable's
+        // earlier documents. When none of its entries is selected at the
+        // current step there is nothing for this document to attach to or
+        // replace here; its own commit synchronizes the route.
         if group.borrow().selected(&route).is_none()
+            && !group.borrow().has_route(&route)
             && let Some(snapshot) = self.navigation_history_snapshot()
         {
             group

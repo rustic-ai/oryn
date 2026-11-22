@@ -597,6 +597,66 @@ impl RawV8Host {
         self.drain_native_tasks(wait, terminal, true)
     }
 
+    /// Runs the oldest posted-message task of `realms` that was queued before
+    /// `barrier` (a value of `window_messages::next_sequence`), followed by
+    /// its microtask checkpoint, as the control loop of `drain_native_tasks`
+    /// does. Only realms that loop delivers to are considered. Returns
+    /// whether a task was consumed; `false` also when the oldest one cannot
+    /// be delivered now (its queue is already delivering, or its delivery was
+    /// not completed), so a caller never waits on it.
+    pub(crate) fn deliver_window_message_queued_before(
+        &mut self,
+        barrier: u64,
+        realms: &[RealmId],
+    ) -> Result<bool, HostError> {
+        if self.worker_tasks_stopped() {
+            return Ok(false);
+        }
+        let oldest = self
+            .binding_states
+            .iter()
+            .filter(|(realm, state)| {
+                realms.contains(realm)
+                    && self.contexts.contains_key(*realm)
+                    && !self.realm_is_parked(**realm)
+                    && !state.is_unloading()
+                    && !state.execution_suspended()
+                    && !state.execution_retired()
+            })
+            .filter_map(|(realm, state)| {
+                state
+                    .oldest_pending_window_message()
+                    .filter(|sequence| *sequence < barrier)
+                    .map(|sequence| (sequence, *realm))
+            })
+            .min();
+        let Some((_, realm)) = oldest else {
+            return Ok(false);
+        };
+        let (Some(context), Some(state)) = (
+            self.contexts.get(&realm).cloned(),
+            self.binding_states.get(&realm).cloned(),
+        ) else {
+            return Ok(false);
+        };
+        let deadline = ExecutionDeadline::arm(&self.isolate, self.execution_wall_limit);
+        v8::scope!(let handle_scope, &mut self.isolate);
+        let context = v8::Local::new(handle_scope, &context);
+        let scope = &mut v8::ContextScope::new(handle_scope, context);
+        let delivered = oryn_js::v8_bindings::window_messages::deliver(scope, &state)
+            .map_err(|error| crate::host::host_execution_error(&error))?;
+        queue_mutation_observer_microtask(scope);
+        scope.perform_microtask_checkpoint();
+        if deadline.expired() || scope.is_execution_terminating() {
+            scope.cancel_terminate_execution();
+            reset_mutation_observer_microtask_after_termination(scope);
+            return Err(HostError::LimitExceeded {
+                resource: "control event task wall time".into(),
+            });
+        }
+        Ok(delivered)
+    }
+
     fn drain_native_tasks(
         &mut self,
         wait: bool,

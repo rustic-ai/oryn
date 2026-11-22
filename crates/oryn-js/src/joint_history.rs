@@ -595,6 +595,31 @@ impl Timeline {
     pub fn selected(&self, route: &str) -> Option<&NavigationHistorySnapshot> {
         self.at(route, self.current).map(|entry| &entry.snapshot)
     }
+    pub fn has_route(&self, route: &str) -> bool {
+        self.routes.contains_key(route)
+    }
+    /// HTML "create a new child navigable": the child's initial entry takes
+    /// the step of the first session history entry of its parent that holds
+    /// the parent's current document. That is the first entry of the run of
+    /// same-document entries ending at `route`'s selected entry, and it can
+    /// be older than the cursor when another navigable added the later steps.
+    /// An entry without a document identity stands for itself.
+    pub fn selected_document_step(&self, route: &str) -> Option<u64> {
+        let entries = self.routes.get(route)?;
+        let selected = entries
+            .iter()
+            .rposition(|entry| entry.step <= self.current)?;
+        let document = &entries[selected].snapshot.document_id;
+        let first = if document.is_empty() {
+            selected
+        } else {
+            entries[..selected]
+                .iter()
+                .rposition(|entry| entry.snapshot.document_id != *document)
+                .map_or(0, |other| other + 1)
+        };
+        Some(entries[first].step)
+    }
     fn at(&self, route: &str, step: u64) -> Option<&Entry> {
         self.routes
             .get(route)?
@@ -918,6 +943,71 @@ mod tests {
         let plan = history.plan(-1).unwrap().unwrap();
         assert_eq!(plan.destinations.len(), 1);
         assert_eq!(plan.destinations[0].0, "root");
+    }
+    #[test]
+    fn child_created_after_a_sibling_step_joins_its_parent_document_step() {
+        let mut history = Timeline::default();
+        history.attach("root".into(), entry("a")).unwrap();
+        history.attach("sibling".into(), entry("s0")).unwrap();
+        history.push("sibling", entry("s1")).unwrap();
+        assert_eq!(history.cursor(), 1);
+        // The root document's entry is older than the cursor: a frame created
+        // now belongs to that step, as the root document itself does.
+        let step = history.selected_document_step("root").unwrap();
+        assert_eq!(step, 0);
+        history
+            .attach_at("frame".into(), entry("blank"), step)
+            .unwrap();
+        history.replace("frame", entry("loading")).unwrap();
+        assert_eq!(history.len(), 2);
+        // Going back moves only the sibling. The frame keeps its entry, so a
+        // replacement that commits after the traversal still has an entry to
+        // replace and adds no step.
+        let plan = history.plan(-1).unwrap().unwrap();
+        assert_eq!(plan.destinations.len(), 1);
+        assert_eq!(plan.destinations[0].0, "sibling");
+        assert!(history.commit(&plan).unwrap());
+        assert_eq!(history.selected("frame").unwrap().id, "loading");
+        history.replace("frame", entry("replacement")).unwrap();
+        assert_eq!(history.selected("frame").unwrap().id, "replacement");
+        assert_eq!(history.len(), 2);
+        // A frame that joined the cursor's step instead has no entry here.
+        history.select("sibling", "s1").unwrap();
+        history.attach("late".into(), entry("l0")).unwrap();
+        history.select("sibling", "s0").unwrap();
+        assert!(history.has_route("late"));
+        assert!(history.selected("late").is_none());
+        assert!(history.replace("late", entry("l1")).is_err());
+    }
+    #[test]
+    fn document_step_is_the_first_entry_of_the_selected_document() {
+        let other = |id: &str| NavigationHistorySnapshot {
+            document_id: "other".into(),
+            ..entry(id)
+        };
+        let mut history = Timeline::default();
+        history.attach("root".into(), entry("a")).unwrap();
+        assert_eq!(history.selected_document_step("missing"), None);
+        // Same-document entries share the step of the first of them.
+        history.push("root", entry("a1")).unwrap();
+        history.push("root", entry("a2")).unwrap();
+        assert_eq!(history.selected_document_step("root"), Some(0));
+        // Another document starts its own run.
+        history.push("root", other("b")).unwrap();
+        history.push("root", other("b1")).unwrap();
+        assert_eq!(history.selected_document_step("root"), Some(3));
+        let plan = history.plan(-2).unwrap().unwrap();
+        assert!(history.commit(&plan).unwrap());
+        assert_eq!(history.selected_document_step("root"), Some(0));
+        // Without a document identity an entry stands for itself.
+        let mut anonymous = Timeline::default();
+        let blank = |id: &str| NavigationHistorySnapshot {
+            document_id: String::new(),
+            ..entry(id)
+        };
+        anonymous.attach("root".into(), blank("x")).unwrap();
+        anonymous.push("root", blank("x1")).unwrap();
+        assert_eq!(anonymous.selected_document_step("root"), Some(1));
     }
     #[test]
     fn push_truncates_forward_steps_across_routes_and_stale_plan_cannot_commit() {

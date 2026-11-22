@@ -14,6 +14,10 @@ pub(super) struct PendingDocumentPublication {
     // load receipt was issued. Window.stop and document.open advance them and
     // retire every parser receipt of that parent, including this one.
     parent_epochs: Cell<(Option<u64>, Option<u64>)>,
+    // Posted-message sequence sampled when nothing delayed the window load
+    // any more, which is when HTML queues the load task. Message tasks with a
+    // smaller sequence were queued before it.
+    message_barrier: Cell<Option<u64>>,
 }
 impl PendingDocumentPublication {
     fn new(generation: u64, stream: u64, stage: u8) -> Self {
@@ -26,6 +30,7 @@ impl PendingDocumentPublication {
             active: Cell::new(false),
             parent: Cell::new(None),
             parent_epochs: Cell::new((None, None)),
+            message_barrier: Cell::new(None),
         }
     }
 }
@@ -598,6 +603,30 @@ impl RustExecutableDocument {
                     if self.document_load_barrier(realm) {
                         return Ok(false);
                     }
+                    // HTML queues the load event as a task once nothing
+                    // delays it, behind the posted-message tasks that are
+                    // already queued. The load is dispatched from this
+                    // publication and messages from the page's task turn, so
+                    // a message posted by the document's last script reached
+                    // its target after the load event whenever both became
+                    // ready in one checkpoint. Run the messages of this page
+                    // that were queued before the load, oldest first. One
+                    // queued from here on (a reply) stays behind the load.
+                    // Each handler can retire this document or delay its
+                    // load again: the loop rechecks both.
+                    let barrier = pending.message_barrier.get().unwrap_or_else(|| {
+                        let barrier = oryn_js::v8_bindings::window_messages::next_sequence();
+                        pending.message_barrier.set(Some(barrier));
+                        barrier
+                    });
+                    let page_realms = self.agent.host.active_root_realm_ids();
+                    if self
+                        .agent
+                        .host
+                        .deliver_window_message_queued_before(barrier, &page_realms)?
+                    {
+                        continue;
+                    }
                     // Nothing delays this document's load any more: it is
                     // "ready for post-load tasks" from here on, also across
                     // later document.open() streams of the same document.
@@ -956,6 +985,42 @@ mod tests {
         assert_eq!(
             page.agent.host.evaluate_string("calls.join(',')").unwrap(),
             "dom,load"
+        );
+    }
+    #[test]
+    fn window_load_follows_posted_messages_queued_before_it() {
+        let mut page =
+            RustExecutableDocument::load("<iframe srcdoc='<p>child</p>'></iframe>").unwrap();
+        let parent = page.top_realm;
+        let child = *page.frame_realms.keys().next().unwrap();
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent
+            .host
+            .execute(
+                "globalThis.order=[];addEventListener('message',event=>{order.push('message:'+event.data);if(event.data==='first')frames[0].postMessage('reply','*')})",
+            )
+            .unwrap();
+        reset(&mut page, child);
+        // The message is posted while the document is still loading (from a
+        // DOMContentLoaded listener, as a last parser script would post it).
+        page.agent
+            .host
+            .execute(
+                "addEventListener('DOMContentLoaded',()=>parent.postMessage('first','*'));addEventListener('load',()=>parent.order.push('load'));addEventListener('message',event=>parent.order.push('child:'+event.data))",
+            )
+            .unwrap();
+        page.queue_document_load(child).unwrap();
+        // Raw host execution leaves the image-selection phase to the driver.
+        prepare_images(&mut page, child);
+        resume(&mut page);
+        page.agent.host.activate_realm(parent).unwrap();
+        // The parent hears the message before the frame's load event. Its
+        // reply was queued after the load and is not delivered ahead of it.
+        assert_eq!(
+            page.agent.host.evaluate_string("order.join(',')").unwrap(),
+            "message:first,load",
+            "{}",
+            publication_state(&page, child)
         );
     }
     #[test]
