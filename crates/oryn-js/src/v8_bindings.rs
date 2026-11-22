@@ -8448,6 +8448,12 @@ fn focus_html_element(
     if unavailable || css_suppresses_focus_in_scope(scope, state, node)? {
         return Ok(());
     }
+    focus_embedding_frame_of_separate_dom(scope, state)?;
+    // The embedder's listeners ran: they may have retired this document or
+    // detached the target.
+    if state.execution_retired() || !state.dom.borrow().is_connected(node)? {
+        return Ok(());
+    }
     let previous = state.dom.borrow().focused();
     if pointer_focus && previous != Some(node) {
         // Text-input focus indicators are derived from the current control
@@ -8501,6 +8507,59 @@ fn focus_html_element(
     initialize_focused_caret(state, node)?;
     interest::poll(scope, state)?;
     Ok(())
+}
+
+/// A frame document with a DOM of its own (a cross-origin frame) shares no
+/// focused area with its embedder, so focus moving into it has to make the
+/// embedding frame element the focused area of the embedder's document, as a
+/// frame document inside the embedder's DOM gets through `document_host`.
+/// Without it the document never is on the focus chain of its page:
+/// `hasFocus()` stays false and system focus changes are not published to it.
+/// The embedder runs its ordinary transition in its own realm, and the same
+/// step repeats there for its own embedder. Nothing happens for the root
+/// document, for a frame inside its embedder's DOM, or when the embedder's
+/// focus already is at or inside the frame.
+fn focus_embedding_frame_of_separate_dom(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<(), V8BindingError> {
+    let relation = state.frame_viewport_parent.borrow().clone();
+    let Some((parent, frame, connection)) = relation else {
+        return Ok(());
+    };
+    let Some(parent) = parent.upgrade() else {
+        return Ok(());
+    };
+    if Rc::ptr_eq(&parent, state)
+        || Rc::ptr_eq(&parent.dom, &state.dom)
+        || parent.execution_retired()
+        || state
+            .document_focus_admission
+            .get()
+            .is_some_and(|admit| !admit(scope, state))
+    {
+        return Ok(());
+    }
+    {
+        let dom = parent.dom.borrow();
+        if !dom.is_connected(frame)?
+            || dom.frame_context_generation(frame) != connection
+            || dom.embedded_content_kind(frame).is_none()
+            || !dom.embedded_content_allowed(frame)
+            || focus_path_contains(&dom, frame)?
+        {
+            return Ok(());
+        }
+    }
+    let Some(context) = parent
+        .global_object
+        .to_local(scope)
+        .and_then(|global| global.get_creation_context(scope))
+    else {
+        return Ok(());
+    };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    focus_html_element(scope, &parent, frame, false)
 }
 
 fn initialize_focused_caret(state: &V8BindingState, node: NodeId) -> Result<(), V8BindingError> {
@@ -52101,6 +52160,94 @@ fn owned_schema_publication_rejects_wrong_owner_before_any_mutation() {
         child_a.retire_execution();
         assert!(!focus_in(a_context, &child_a));
         assert!(dom.borrow().is_connected(a).unwrap());
+    }
+
+    #[test]
+    fn element_focus_in_a_frame_with_its_own_dom_focuses_the_embedding_frame() {
+        fn run(scope: &mut v8::PinScope, source: &str) -> String {
+            let source = v8::String::new(scope, source).unwrap();
+            let value = v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            value.to_rust_string_lossy(scope)
+        }
+        initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            html::parse("<body><input id=own><iframe id=a></iframe></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        // A cross-origin frame document is committed into a DOM of its own.
+        let child_dom = Rc::new(RefCell::new(
+            html::parse("<body><input id=field></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let own = dom.borrow().find_by_id("own").unwrap();
+        let a = dom.borrow().find_by_id("a").unwrap();
+        let field = child_dom.borrow().find_by_id("field").unwrap();
+        dom.borrow_mut().track_frame_context(a);
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let root_context = v8::Context::new(scope, Default::default());
+        let root = {
+            let scope = &mut v8::ContextScope::new(scope, root_context);
+            install_generated_bindings(scope, root_context, dom.clone(), RealmId(0), 1).unwrap()
+        };
+        let child_context = v8::Context::new(scope, Default::default());
+        let child = {
+            let scope = &mut v8::ContextScope::new(scope, child_context);
+            install_generated_bindings(scope, child_context, child_dom.clone(), RealmId(1), 1)
+                .unwrap()
+        };
+        child.set_frame_viewport_parent(&root, a).unwrap();
+        dom.borrow_mut().focus(Some(own)).unwrap();
+        {
+            let scope = &mut v8::ContextScope::new(scope, root_context);
+            run(
+                scope,
+                "globalThis.seen=[];document.getElementById('own').addEventListener('blur',()=>seen.push('own:blur'));document.getElementById('a').addEventListener('focus',()=>seen.push('frame:focus'));",
+            );
+            assert!(document_has_focus(scope, &root).unwrap());
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, child_context);
+            // The embedder's focus is elsewhere: not on the focus chain.
+            assert!(!document_has_focus(scope, &child).unwrap());
+            assert_eq!(system_focus_update(scope, &child, false).unwrap(), 0);
+            notify_native_control(scope, &child, field, NativeControlNotification::Focus).unwrap();
+        }
+        assert_eq!(child_dom.borrow().focused(), Some(field));
+        assert_eq!(dom.borrow().focused(), Some(a));
+        {
+            let scope = &mut v8::ContextScope::new(scope, root_context);
+            assert_eq!(run(scope, "seen.splice(0).join(',')"), "own:blur,frame:focus");
+            assert!(document_has_focus(scope, &root).unwrap());
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, child_context);
+            assert!(document_has_focus(scope, &child).unwrap());
+            // System focus changes now reach the frame's focused element:
+            // blur, focusout and the Window's blur, then the reverse.
+            assert_eq!(system_focus_update(scope, &child, false).unwrap(), 3);
+            assert_eq!(system_focus_update(scope, &child, true).unwrap(), 3);
+            // Focusing the same element again leaves the embedder alone.
+            notify_native_control(scope, &child, field, NativeControlNotification::Focus).unwrap();
+        }
+        {
+            let scope = &mut v8::ContextScope::new(scope, root_context);
+            assert_eq!(run(scope, "seen.splice(0).join(',')"), "");
+        }
+        // The embedder moves its focus out of the frame: the frame document
+        // keeps its focused element but leaves the focus chain.
+        dom.borrow_mut().focus(Some(own)).unwrap();
+        {
+            let scope = &mut v8::ContextScope::new(scope, child_context);
+            assert_eq!(child_dom.borrow().focused(), Some(field));
+            assert!(!document_has_focus(scope, &child).unwrap());
+            assert_eq!(system_focus_update(scope, &child, false).unwrap(), 0);
+        }
     }
 
     #[test]
