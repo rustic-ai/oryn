@@ -43,6 +43,30 @@ pub(super) struct Message {
     target_origin: Option<Origin>,
     source: Option<Source>,
     admitted: bool,
+    sequence: u64,
+}
+
+// Queue order across the realms of an agent: every posted-message task takes
+// the next value when it is queued, whichever Window's queue receives it.
+static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn take_sequence() -> u64 {
+    NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The value the next queued message will take. Every message queued so far
+/// has a smaller one.
+pub fn next_sequence() -> u64 {
+    NEXT_SEQUENCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl V8BindingState {
+    /// Sequence of the oldest posted-message task still queued for this
+    /// global. A message whose delivery was not consumed returns to the front
+    /// with its original value, so the front is always the oldest.
+    pub fn oldest_pending_window_message(&self) -> Option<u64> {
+        self.window_messages.borrow().tasks.front().map(|message| message.sequence)
+    }
 }
 
 pub(super) fn install(
@@ -231,6 +255,7 @@ fn enqueue(
         target_origin,
         source: source.map(Source::Local),
         admitted: false,
+        sequence: take_sequence(),
     });
     Ok(())
 }
@@ -544,6 +569,7 @@ fn queue_external(
         target_origin: None,
         source: Some(source),
         admitted: false,
+        sequence: take_sequence(),
     });
     Ok(())
 }
@@ -609,6 +635,7 @@ pub(super) fn connect(
         target_origin: None,
         source: None,
         admitted: false,
+        sequence: take_sequence(),
     });
     drop(queue);
     deliver(scope, state).map(|_| ())

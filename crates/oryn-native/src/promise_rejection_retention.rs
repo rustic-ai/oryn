@@ -105,6 +105,7 @@ fn retain_weak_promise_rejection(
             phase: crate::promise_rejection_lifecycle::RejectionPhase::Fresh,
             diagnostic_ready: false,
             handled_during_dispatch: false,
+            message_barrier: None,
             promise: weak,
             environment: Some(environment.id),
             authority_epoch,

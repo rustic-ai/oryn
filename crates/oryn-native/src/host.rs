@@ -1029,6 +1029,9 @@ mod raw_v8 {
         phase: crate::promise_rejection_lifecycle::RejectionPhase,
         diagnostic_ready: bool,
         handled_during_dispatch: bool,
+        // Posted-message sequence captured when the notification pass first
+        // saw this rejection; messages queued before it are delivered first.
+        message_barrier: Option<u64>,
         promise: v8::Weak<v8::Promise>,
         environment: Option<EnvironmentId>,
         authority_epoch: u64,
@@ -14672,9 +14675,29 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
 
         pub fn take_unhandled_promise_rejections(&mut self) -> Vec<String> {
+            // The notification task is queued after the posted-message tasks
+            // that were already queued when the promise was rejected. Those
+            // live in per-Window queues which the scheduler serves after
+            // platform tasks, so a notification queued now would overtake
+            // them. Keep the record Fresh until every message that was queued
+            // when this pass first saw it has been delivered; a handler
+            // attached meanwhile removes the record as for any Fresh one.
+            // Only realms the scheduler delivers to can hold a record back.
+            let oldest_message = self.binding_states.iter()
+                .filter(|(realm, state)| !self.realm_is_parked(**realm) && !state.is_unloading())
+                .filter_map(|(_, state)| state.oldest_pending_window_message())
+                .min();
+            let message_barrier = oryn_js::v8_bindings::window_messages::next_sequence();
             let Some(rejections) = self.isolate.get_slot_mut::<PromiseRejections>() else { return Vec::new() };
             if let Some(records) = &mut rejections.records {
                 records.retain(|record| !record.promise.is_empty());
+                for record in records.as_mut_slice() {
+                    if record.phase == crate::promise_rejection_lifecycle::RejectionPhase::Fresh
+                        && record.message_barrier.is_none()
+                    {
+                        record.message_barrier = Some(message_barrier);
+                    }
+                }
             }
             // Bound this drain to records already admitted. Extract one Fresh
             // record at a time, leaving queued/outstanding lifecycle ownership
@@ -14693,6 +14716,10 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                         .and_then(|records| {
                             let index = records.as_slice().iter().position(|record|
                                 record.notification_id <= ceiling
+                                    && !(record.phase == crate::promise_rejection_lifecycle::RejectionPhase::Fresh
+                                        && record.payload_visible
+                                        && record.message_barrier.is_some_and(|barrier|
+                                            oldest_message.is_some_and(|oldest| oldest < barrier)))
                                     && (record.phase == crate::promise_rejection_lifecycle::RejectionPhase::Fresh
                                         || record.diagnostic_ready
                                         || record.phase == crate::promise_rejection_lifecycle::RejectionPhase::Complete))?;
@@ -19990,6 +20017,61 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             turn(&mut host);
             assert_eq!(host.evaluate_string("JSON.stringify(lateOrder)").unwrap(),
                 "[\"unhandled\",\"after catch\",\"catch\",\"task before catch\",\"handled\",\"task after catch\"]");
+        }
+
+        #[test]
+        fn promise_creation_origin_notifications_follow_already_queued_window_messages() {
+            fn turn(host: &mut RawV8Host, message: bool) {
+                v8::scope!(let handles, &mut host.isolate);
+                let context = v8::Local::new(handles, host.contexts.get(&host.active_realm).unwrap());
+                let scope = &mut v8::ContextScope::new(handles, context);
+                let state = context.get_slot::<V8BindingState>().unwrap();
+                if message {
+                    assert!(oryn_js::v8_bindings::window_messages::deliver(scope, &state).unwrap());
+                } else {
+                    state.drain_platform_completions(scope, 64).unwrap();
+                }
+                scope.perform_microtask_checkpoint();
+            }
+            let mut host = host();
+            dynamic_import_continuation_tests::install_document(&mut host);
+            host.execute(r#"
+                globalThis.messageOrder=[];
+                addEventListener('message',e=>{
+                    messageOrder.push('message:'+e.data);
+                    if(e.data==='handle') handledLater.catch(()=>messageOrder.push('catch'));
+                });
+                addEventListener('unhandledrejection',e=>{
+                    e.preventDefault();
+                    messageOrder.push(e.promise===handledLater?'unhandled:handledLater':'unhandled:neverHandled');
+                });
+                postMessage('first','*');
+                postMessage('handle','*');
+                globalThis.handledLater=Promise.reject();
+                globalThis.neverHandled=Promise.reject();
+            "#).unwrap();
+            // Both messages were queued before the rejections. However the
+            // host interleaves notification passes with message tasks, neither
+            // notification may run ahead of them.
+            assert!(host.take_unhandled_promise_rejections().is_empty());
+            turn(&mut host, false);
+            assert_eq!(host.evaluate_string("JSON.stringify(messageOrder)").unwrap(), "[]");
+            assert_eq!(host.isolate.get_slot::<PromiseRejections>().unwrap().len(), 2);
+            turn(&mut host, true);
+            // A message posted after the first pass does not extend the wait.
+            host.execute("postMessage('later','*');").unwrap();
+            assert!(host.take_unhandled_promise_rejections().is_empty());
+            turn(&mut host, false);
+            assert_eq!(host.evaluate_string("JSON.stringify(messageOrder)").unwrap(), "[\"message:first\"]");
+            turn(&mut host, true);
+            // The handler attached by the second message settles its promise
+            // without any event; only the other one is still to be notified.
+            assert_eq!(host.isolate.get_slot::<PromiseRejections>().unwrap().len(), 1);
+            assert!(host.take_unhandled_promise_rejections().is_empty());
+            turn(&mut host, false);
+            turn(&mut host, true);
+            assert_eq!(host.evaluate_string("JSON.stringify(messageOrder)").unwrap(),
+                "[\"message:first\",\"message:handle\",\"catch\",\"unhandled:neverHandled\",\"message:later\"]");
         }
 
         #[test]
