@@ -271,7 +271,9 @@ async fn system_focus_loss_and_return_fire_blur_and_focus_on_the_focused_frame_e
         "true|true|true"
     );
     // Another page takes system focus: every frame reports no focus, the
-    // focused element stays focused in its document and receives blur.
+    // focused element stays focused in its document and receives blur, and
+    // so does the focused window, the Window of its document. The embedder
+    // is not the focused window of the page and hears nothing.
     context.activate_page(other.page_id()).unwrap();
     let mut lost = String::new();
     for _ in 0..40 {
@@ -279,12 +281,12 @@ async fn system_focus_loss_and_return_fire_blur_and_focus_on_the_focused_frame_e
             .evaluate("[document.hasFocus(),inner.contentDocument.hasFocus(),inner.contentDocument.activeElement===field,seen.filter(entry=>entry.endsWith(':blur')).sort().join(',')].join('|')")
             .await
             .unwrap();
-        if lost.contains("outer:blur") && lost.contains("inner:blur") {
+        if lost.contains("field:blur") && lost.contains("inner:blur") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(lost, "false|false|true|field:blur,inner:blur,outer:blur");
+    assert_eq!(lost, "false|false|true|field:blur,inner:blur");
     // System focus returns: the same element receives focus again.
     outer.evaluate("seen.splice(0)").await.unwrap();
     context.activate_page(outer.page_id()).unwrap();
@@ -294,12 +296,12 @@ async fn system_focus_loss_and_return_fire_blur_and_focus_on_the_focused_frame_e
             .evaluate("[document.hasFocus(),inner.contentDocument.hasFocus(),inner.contentDocument.activeElement===field,seen.filter(entry=>entry.endsWith(':focus')).sort().join(',')].join('|')")
             .await
             .unwrap();
-        if regained.contains("outer:focus") && regained.contains("field:focus") {
+        if regained.contains("inner:focus") && regained.contains("field:focus") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(regained, "true|true|true|field:focus,inner:focus,outer:focus");
+    assert_eq!(regained, "true|true|true|field:focus,inner:focus");
     outer.close().await.unwrap();
     other.close().await.unwrap();
 }

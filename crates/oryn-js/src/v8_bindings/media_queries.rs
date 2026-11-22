@@ -88,7 +88,7 @@ pub(super) fn legacy_listener(
         });
     }
     {
-        let mut all = state.platform_listeners.borrow_mut();
+        let mut all = state.platform_listeners.borrow_mut_for(id);
         let listeners = all.entry((id, "change".into())).or_default();
         if add {
             if !listeners.iter().any(|entry| {
@@ -219,7 +219,7 @@ pub fn poll(scope: &mut v8::PinScope, state: &Rc<V8BindingState>) -> Result<usiz
             .native_media_matches(&query)
             .map_err(V8BindingError::EventCallback)?;
         if let Some(PlatformObjectRecord::MediaQueryList { observed, .. }) =
-            state.platform_objects.borrow_mut().get_mut(&id)
+            state.platform_objects.borrow_mut_for(id).get_mut(&id)
         {
             *observed = next;
         }

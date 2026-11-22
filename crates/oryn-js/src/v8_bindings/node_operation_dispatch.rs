@@ -4081,6 +4081,7 @@ pub(super) fn dispatch_htmlelement_blur<'s>(
             dispatch_event(scope, state, node, event)?;
             let event = create_focus_event_object(scope, state, "focusout", None)?;
             dispatch_event(scope, state, node, event)?;
+            focused_window::frame_blurred(scope, state, node)?;
         }
         interest::poll(scope, state)?;
         Ok(None)

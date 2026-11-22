@@ -111,8 +111,10 @@ pub(in super::super) fn start(
     // signals and the reason until their complete algorithm lists are drained.
     for target in &targets {
         if let Some(owner) = target.owner.upgrade()
-            && let Some(PlatformObjectRecord::AbortSignal(signal)) =
-                owner.platform_objects.borrow_mut().get_mut(&target.id)
+            && let Some(PlatformObjectRecord::AbortSignal(signal)) = owner
+                .platform_objects
+                .borrow_mut_for(target.id)
+                .get_mut(&target.id)
         {
             signal.aborted = true;
             signal.reason = Some(platform_listener_graph::Value::new(scope, reason));

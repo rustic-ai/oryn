@@ -389,7 +389,7 @@ fn finish(
     if let Some(((owner, signal), registration)) = listener {
         if let Some(listeners) = owner
             .platform_listeners
-            .borrow_mut()
+            .borrow_mut_for(signal)
             .get_mut(&(signal, "abort".into()))
         {
             listeners.retain(|listener| listener.registration_id != registration);
@@ -671,7 +671,7 @@ pub(super) fn start<'s>(
         );
         owner
             .platform_listeners
-            .borrow_mut()
+            .borrow_mut_for(signal)
             .entry((signal, "abort".into()))
             .or_default()
             .push(PlatformEventListener {

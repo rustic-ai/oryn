@@ -2237,6 +2237,54 @@ fn window_inventory_publication_current(
                     < window_inventory_republish_wait(interval, receipt.cost)
         })
 }
+/// Whether `creator` is one of the live documents `local` lists for `page`.
+fn window_inventory_lists_creator(
+    local: &BTreeMap<PageId, Vec<(String, webdriver_script::AutomationRealmSnapshot)>>,
+    page: PageId,
+    creator: &oryn_js::worker_wire::Creator,
+) -> bool {
+    use oryn_js::message_wire::WindowTarget;
+    let oryn_js::worker_wire::Creator::Window {
+        target,
+        document_generation,
+        stream_epoch,
+    } = creator
+    else {
+        return false;
+    };
+    local.get(&page).is_some_and(|forest| {
+        forest.iter().any(|(_, entry)| {
+            entry.live
+                && entry.document_generation == *document_generation
+                && entry.document_authority_epoch == *stream_epoch
+                && match target {
+                    WindowTarget::Root => {
+                        entry.parent_realm.is_none() && entry.frame_token.is_none()
+                    }
+                    WindowTarget::Frame(token) => {
+                        entry.parent_realm.is_some()
+                            && entry.frame_token.as_deref() == Some(token.as_str())
+                    }
+                }
+        })
+    })
+}
+/// Whether the receipt for `page` also stands for a periodic publication by
+/// `creator`: its own publisher, or a document its forest lists for `page`.
+/// Every document of a page publishes the same forest, and the parent files
+/// it under the root's identity after checking each listed document's
+/// identity, so a listed document that repeats an accepted publication tells
+/// the parent nothing new. The checkpoint visits every frame realm of the
+/// page in turn; comparing each with the one publisher of the receipt made
+/// an unchanged forest of N documents cost N publications per pass. A
+/// document the forest does not list is still compared exactly.
+fn window_inventory_receipt_covers(
+    receipt: &WindowInventoryReceipt,
+    page: PageId,
+    creator: &oryn_js::worker_wire::Creator,
+) -> bool {
+    &receipt.creator == creator || window_inventory_lists_creator(&receipt.local, page, creator)
+}
 /// A page with many frames pays for each publication in proportion to its
 /// forest. Republishing an unchanged forest may then take at most about a
 /// twentieth of the worker's time: the wait grows with the cost of the last
@@ -2311,7 +2359,11 @@ fn publish_local_window_inventory_when(
         && let Some(receipt) = scope
             .get_slot::<WindowInventoryReceipts>()
             .and_then(|receipts| receipts.0.get(&endpoint.page_id))
-        && receipt.creator == state.native_local_creator_identity()?
+        && window_inventory_receipt_covers(
+            receipt,
+            endpoint.page_id,
+            &state.native_local_creator_identity()?,
+        )
         && window_inventory_sample_current(Some(receipt), Instant::now(), interval)
     {
         return Ok(());
@@ -2331,15 +2383,24 @@ fn publish_local_window_inventory_when(
     let sample_cost = sampled.saturating_duration_since(sample_started);
     if unchanged_may_wait
         && let Some((creator, inventory)) = &local
-        && window_inventory_publication_current(
-            scope
+        && {
+            let receipt = scope
                 .get_slot::<WindowInventoryReceipts>()
-                .and_then(|receipts| receipts.0.get(&endpoint.page_id)),
-            creator,
-            inventory,
-            Instant::now(),
-            interval,
-        )
+                .and_then(|receipts| receipts.0.get(&endpoint.page_id));
+            // A document the receipt lists stands for the receipt's publisher.
+            let publisher = receipt
+                .filter(|receipt| {
+                    window_inventory_receipt_covers(receipt, endpoint.page_id, creator)
+                })
+                .map_or(creator, |receipt| &receipt.creator);
+            window_inventory_publication_current(
+                receipt,
+                publisher,
+                inventory,
+                Instant::now(),
+                interval,
+            )
+        }
     {
         if let Some(receipt) = scope
             .get_slot_mut::<WindowInventoryReceipts>()
@@ -2467,5 +2528,87 @@ mod window_inventory_receipt_tests {
         assert!(sample(Some(&costly), now + Duration::from_millis(49), interval));
         assert!(!sample(Some(&costly), now + Duration::from_millis(50), interval));
         assert!(!sample(Some(&costly), now, none));
+    }
+    #[test]
+    fn receipt_stands_for_every_document_its_forest_lists() {
+        use oryn_js::{message_wire::WindowTarget, worker_wire::Creator};
+        let window = |target, generation, epoch| Creator::Window {
+            target,
+            document_generation: generation,
+            stream_epoch: epoch,
+        };
+        let entry = |realm, token: Option<&str>, generation, epoch, live| {
+            (
+                String::new(),
+                webdriver_script::AutomationRealmSnapshot {
+                    realm: RealmId(realm),
+                    parent_realm: token.map(|_| RealmId(1)),
+                    frame: token.map(|_| NodeId {
+                        slot: realm,
+                        generation: 1,
+                    }),
+                    frame_generation: token.map(|_| 1),
+                    frame_token: token.map(str::to_owned),
+                    document_root: NodeId {
+                        slot: 0,
+                        generation: 1,
+                    },
+                    document_generation: generation,
+                    stream_epoch: 0,
+                    document_authority_epoch: epoch,
+                    url: String::new(),
+                    live,
+                },
+            )
+        };
+        let forest = BTreeMap::from([
+            (
+                PageId(1),
+                vec![
+                    entry(1, None, 3, 7, true),
+                    entry(2, Some("a"), 1, 4, true),
+                    entry(3, Some("gone"), 1, 5, false),
+                ],
+            ),
+            (PageId(2), vec![entry(9, None, 8, 8, true)]),
+        ]);
+        let lists = window_inventory_lists_creator;
+        let frame = |token: &str| WindowTarget::Frame(token.to_owned());
+        assert!(lists(&forest, PageId(1), &window(WindowTarget::Root, 3, 7)));
+        assert!(lists(&forest, PageId(1), &window(frame("a"), 1, 4)));
+        // Another generation or authority epoch, an unlisted or retired
+        // frame, another page's document and a worker are not listed.
+        assert!(!lists(&forest, PageId(1), &window(WindowTarget::Root, 4, 7)));
+        assert!(!lists(&forest, PageId(1), &window(WindowTarget::Root, 3, 8)));
+        assert!(!lists(&forest, PageId(1), &window(frame("a"), 2, 4)));
+        assert!(!lists(&forest, PageId(1), &window(frame("b"), 1, 4)));
+        assert!(!lists(&forest, PageId(1), &window(frame("gone"), 1, 5)));
+        assert!(!lists(&forest, PageId(1), &window(WindowTarget::Root, 8, 8)));
+        assert!(!lists(&forest, PageId(3), &window(WindowTarget::Root, 3, 7)));
+        let now = Instant::now();
+        let receipt = WindowInventoryReceipt {
+            creator: window(WindowTarget::Root, 3, 7),
+            local: forest.clone(),
+            published: now,
+            cost: Duration::ZERO,
+            sampled: now,
+            sample_cost: Duration::ZERO,
+        };
+        let covers = window_inventory_receipt_covers;
+        assert!(covers(&receipt, PageId(1), &window(WindowTarget::Root, 3, 7)));
+        assert!(covers(&receipt, PageId(1), &window(frame("a"), 1, 4)));
+        assert!(!covers(&receipt, PageId(1), &window(frame("b"), 1, 4)));
+        // A listed frame republishes only what the pure rule lets the
+        // receipt's own publisher skip: the same forest, inside the interval.
+        let interval = Duration::from_millis(250);
+        let soon = now + Duration::from_millis(249);
+        let current = window_inventory_publication_current;
+        let listed = window(frame("a"), 1, 4);
+        assert!(!current(Some(&receipt), &listed, &forest, soon, interval));
+        assert!(current(Some(&receipt), &receipt.creator, &forest, soon, interval));
+        let mut changed = forest.clone();
+        changed.get_mut(&PageId(1)).unwrap()[1].1.url = "about:blank#x".into();
+        assert!(!current(Some(&receipt), &receipt.creator, &changed, soon, interval));
+        assert!(!current(Some(&receipt), &receipt.creator, &forest, now + interval, interval));
     }
 }

@@ -40,13 +40,20 @@ fn flush_autofocus(
     {
         return Ok(());
     }
-    // Only a top-level document flushes; a nested document's candidates are
-    // dropped. Something already focused, or a `:target` selected by the URL
-    // fragment, also ends autofocus for the document.
+    // A top-level document flushes its own candidates. A nested document
+    // flushes its own while autofocus is still open for its page (see
+    // `focused_window::autofocus_page`); otherwise they are dropped.
+    // Something already focused, or a `:target` selected by the URL fragment,
+    // also ends autofocus for the document.
     let top_level = state.global_object.to_local(scope).is_some_and(|window| {
         window_document::native_parent(scope, window).strict_equals(window.into())
     });
-    let settled = !top_level || {
+    let page = if top_level {
+        None
+    } else {
+        focused_window::autofocus_page(state)?
+    };
+    let settled = (!top_level && page.is_none()) || {
         let dom = state.dom.borrow();
         dom.focused().is_some_and(|node| node != document)
             || dom.document_target(document)?.is_some()
@@ -64,6 +71,11 @@ fn flush_autofocus(
             continue;
         }
         state.dom.borrow_mut().set_autofocus_processed(document);
+        if let Some(page) = &page {
+            // Autofocus is processed once for the whole page.
+            let root = page.document_root();
+            page.dom.borrow_mut().set_autofocus_processed(root);
+        }
         focus_html_element(scope, state, node, false)?;
         if scope.is_execution_terminating() {
             return Err(V8BindingError::JavaScriptException);

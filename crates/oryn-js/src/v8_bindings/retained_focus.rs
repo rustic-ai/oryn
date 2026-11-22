@@ -181,6 +181,13 @@ impl Transition {
                     let Some(target) = target else {
                         return Ok(true);
                     };
+                    // Focusing steps of a frame document reach its embedders
+                    // and the focused window of the page; their listeners
+                    // run before the checks below.
+                    focus_moves_into_document(scope, state, target)?;
+                    if state.execution_retired() {
+                        return Ok(true);
+                    }
                     refresh_layout_in_scope(scope, state)?;
                     if self.revision != Some(state.focus_transition_revision.get())
                         || state.dom.borrow().is_inert(target)?

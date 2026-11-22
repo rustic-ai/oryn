@@ -90,7 +90,7 @@ pub(super) fn transferable(
 pub(super) fn detach(state: &V8BindingState, id: u64, port: &Port) {
     state
         .platform_objects
-        .borrow_mut()
+        .borrow_mut_for(id)
         .insert(id, PlatformObjectRecord::DetachedMessagePort);
     // Tasks queued for the old wrapper have not started, so they follow the
     // endpoint: its queue is rescheduled by the recipient's start(), and a
@@ -879,7 +879,7 @@ pub(super) fn release_collected(state: &V8BindingState, id: u64) {
     };
     if owned {
         disentangle(&port, true);
-        state.platform_objects.borrow_mut().remove(&id);
+        state.platform_objects.borrow_mut_for(id).remove(&id);
         // A message or close task can have been queued for this port after
         // its wrapper died and before this release ran (the finalizer only
         // queues the release). Those tasks name a record that is now gone.

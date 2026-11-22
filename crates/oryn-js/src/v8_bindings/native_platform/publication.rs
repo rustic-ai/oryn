@@ -1136,7 +1136,7 @@ impl Notification {
                         if let Some(target) = platform {
                             if let Some(list) = state
                                 .platform_listeners
-                                .borrow_mut()
+                                .borrow_mut_for(target)
                                 .get_mut(&(target, key.clone()))
                             {
                                 list.retain(|item| item.registration_id != registration);

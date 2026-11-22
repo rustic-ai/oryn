@@ -94,6 +94,13 @@ impl Transition {
                     }
                 }
                 4 => {
+                    // Focusing steps of a frame document reach its embedders
+                    // and the focused window of the page; their listeners
+                    // run before the checks below.
+                    focus_moves_into_document(scope, state, self.target)?;
+                    if state.execution_retired() {
+                        return Ok(true);
+                    }
                     if self.revision != Some(state.focus_transition_revision.get())
                         || !state.dom.borrow().is_connected(self.target)?
                         || state.dom.borrow().is_inert(self.target)?

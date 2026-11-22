@@ -40,6 +40,11 @@ struct Entry {
     current_src: String,
     events: VecDeque<(NodeId, &'static str)>,
     duration: Option<f64>,
+    // A media element with a fetch in flight or resource events still queued
+    // must outlive its JavaScript wrapper: a detached element whose only
+    // reference is its own event handler still receives those events. The
+    // lease is released as soon as the load has settled and drained.
+    root: Option<submissions::RootedTarget>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
@@ -201,10 +206,11 @@ pub(super) fn request_load(state: &V8BindingState, node: NodeId) -> Result<(), V
     Ok(())
 }
 pub(super) fn cancel(state: &V8BindingState, node: NodeId) -> Result<(), V8BindingError> {
-    {
+    let removed = {
         let mut media = state.native_media.borrow_mut();
-        media.resources.entries.remove(&node);
-    }
+        media.resources.entries.remove(&node)
+    };
+    drop(removed);
     let ids = state
         .pending_platform_operations
         .borrow()
@@ -482,7 +488,11 @@ pub(super) fn poll(
         .borrow_mut()
         .resources
         .detached
-        .retain(|node| !state.dom.borrow().is_connected(*node).unwrap_or(false));
+        .retain(|node| {
+            // Reclaimed nodes must not occupy the bounded detached inventory.
+            let dom = state.dom.borrow();
+            dom.arena().get(*node).is_ok() && !dom.is_connected(*node).unwrap_or(false)
+        });
     state
         .native_media
         .borrow_mut()
@@ -508,6 +518,11 @@ pub(super) fn poll(
             .resources
             .play_requests
             .contains(&node);
+        let root = if key.preload == "none" {
+            None
+        } else {
+            Some(submissions::RootedTarget::new(state, node)?)
+        };
         media_element::url_reset_for_selection(state, node, preserve_play)?;
         let token = {
             let mut media = state.native_media.borrow_mut();
@@ -529,6 +544,7 @@ pub(super) fn poll(
                     current_src: key.url.clone(),
                     events: VecDeque::new(),
                     duration: None,
+                    root,
                 },
             );
             token
@@ -659,7 +675,22 @@ pub(super) fn poll(
             }
         }
     }
+    release_settled_roots(state);
     Ok(count)
+}
+// Settled loads with no queued event no longer need native element custody.
+// Leases are dropped only after the media borrow ends.
+fn release_settled_roots(state: &V8BindingState) {
+    let released = state
+        .native_media
+        .borrow_mut()
+        .resources
+        .entries
+        .values_mut()
+        .filter(|entry| entry.network != 2 && entry.events.is_empty())
+        .filter_map(|entry| entry.root.take())
+        .collect::<Vec<_>>();
+    drop(released);
 }
 fn poll_delivery(
     scope: &mut v8::PinScope,
@@ -1490,6 +1521,140 @@ mod tests {
                 .events
                 .contains(&(parent, "error"))
         );
+    }
+    #[test]
+    fn detached_loading_media_survives_wrapper_collection_until_error_is_delivered() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<!doctype html><body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom.clone(), RealmId(0), 1).unwrap();
+        let host = Rc::new(Host::default());
+        state.set_platform_host(host.clone());
+        // The element is reachable only through the engine once this returns.
+        {
+            v8::scope!(let temporary, scope);
+            let source = v8::String::new(
+                temporary,
+                "globalThis.fired=0;globalThis.count=()=>{fired++};(()=>{const audio=document.createElement('audio');audio.setAttribute('src','https://media.test/empty');audio.onload=audio.onerror=count;})();",
+            )
+            .unwrap();
+            v8::Script::compile(temporary, source, None)
+                .unwrap()
+                .run(temporary)
+                .unwrap();
+            poll(temporary, &state).unwrap();
+        }
+        let node = state
+            .native_media
+            .borrow()
+            .resources
+            .entries
+            .keys()
+            .next()
+            .copied()
+            .unwrap();
+        assert!(
+            state.native_media.borrow().resources.entries[&node]
+                .root
+                .is_some()
+        );
+        let mutations = dom.borrow_mut().drain_mutations();
+        dom.borrow_mut().release_mutation_roots(&mutations).unwrap();
+        scope.low_memory_notification();
+        scope.low_memory_notification();
+        state.process_weak_releases().unwrap();
+        assert!(dom.borrow().arena().get(node).is_ok());
+        {
+            v8::scope!(let temporary, scope);
+            poll(temporary, &state).unwrap();
+        }
+        // The selection and its fetch survived the collection.
+        assert_eq!(
+            state.native_media.borrow().resources.entries[&node].network,
+            2
+        );
+        complete(&state, take(&state), started(1, 200, None)).unwrap();
+        complete(
+            &state,
+            take(&state),
+            Ok(PlatformHostResult::HttpChunk {
+                encoded_body_size: None,
+                stream_id: 1,
+                bytes: Vec::new(),
+                done: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            state.native_media.borrow().resources.entries[&node].network,
+            3
+        );
+        // Still rooted: the error task has not been delivered yet.
+        assert!(
+            state.native_media.borrow().resources.entries[&node]
+                .root
+                .is_some()
+        );
+        scope.low_memory_notification();
+        state.process_weak_releases().unwrap();
+        assert!(dom.borrow().arena().get(node).is_ok());
+        assert!(ready(&state));
+        {
+            v8::scope!(let temporary, scope);
+            poll(temporary, &state).unwrap();
+            let check = v8::String::new(temporary, "fired===1").unwrap();
+            assert!(
+                v8::Script::compile(temporary, check, None)
+                    .unwrap()
+                    .run(temporary)
+                    .unwrap()
+                    .is_true()
+            );
+        }
+        // Settled and drained: the element is collectable again.
+        assert!(
+            state.native_media.borrow().resources.entries[&node]
+                .root
+                .is_none()
+        );
+    }
+    #[test]
+    fn collected_detached_media_does_not_occupy_detached_inventory() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<!doctype html><body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom.clone(), RealmId(0), 1).unwrap();
+        state.set_platform_host(Rc::new(Host::default()));
+        let live = dom.borrow_mut().create_element("audio");
+        dom.borrow_mut().retain_native(live).unwrap();
+        let stale = dom.borrow_mut().create_element("audio");
+        dom.borrow_mut().retain_native(stale).unwrap();
+        selection_changed(&state, live);
+        selection_changed(&state, stale);
+        let mutations = dom.borrow_mut().drain_mutations();
+        dom.borrow_mut().release_mutation_roots(&mutations).unwrap();
+        dom.borrow_mut().release_native(stale).unwrap();
+        assert!(dom.borrow().arena().get(stale).is_err());
+        poll(scope, &state).unwrap();
+        let media = state.native_media.borrow();
+        assert!(media.resources.detached.contains(&live));
+        assert!(!media.resources.detached.contains(&stale));
+        drop(media);
+        dom.borrow_mut().release_native(live).unwrap();
     }
     #[test]
     fn media_stop_cancels_pending_header_admission_without_retiring_document() {

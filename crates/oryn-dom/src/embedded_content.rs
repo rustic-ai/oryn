@@ -43,10 +43,21 @@ impl DomRuntime {
     /// resource algorithm selected fallback, including an absent data URL.
     pub fn embedded_content_allowed(&self, node: NodeId) -> bool {
         let mut parent = self.parent(node).ok().flatten();
-        let mut seen = std::collections::BTreeSet::new();
+        // A parent chain that returns to a node it already passed is refused.
+        // The frame lifetime checkpoint asks this for every live frame after
+        // every DOM operation, so the walk allocates nothing: `marker` is an
+        // ancestor already passed, moved up at doubling distances, and only a
+        // cyclic chain can reach it again.
+        let (mut marker, mut steps, mut stride) = (None, 0usize, 1usize);
         while let Some(ancestor) = parent {
-            if !seen.insert(ancestor) {
+            if marker == Some(ancestor) {
                 return false;
+            }
+            steps += 1;
+            if steps == stride {
+                marker = Some(ancestor);
+                steps = 0;
+                stride = stride.saturating_mul(2);
             }
             if self.is_element(ancestor, "http://www.w3.org/1999/xhtml", "audio")
                 || self.is_element(ancestor, "http://www.w3.org/1999/xhtml", "video")
@@ -121,6 +132,29 @@ mod tests {
         assert!(sources.contains(&""));
         let dom = parsed.into_runtime().unwrap();
         assert!(!dom.embedded_content_allowed(dom.find_by_id("blocked").unwrap()));
+    }
+    #[test]
+    fn admission_walks_deep_ancestry_to_the_blocking_ancestor() {
+        // Deeper than several marker strides, with the blocker at the top.
+        let nested = "<div>".repeat(70);
+        let open = crate::html::parse(&format!("{nested}<iframe id=frame></iframe>"))
+            .into_runtime()
+            .unwrap();
+        assert!(open.embedded_content_allowed(open.find_by_id("frame").unwrap()));
+        let blocked = crate::html::parse(&format!(
+            "<object data='/resource'>{nested}<iframe id=frame></iframe></object>"
+        ))
+        .into_runtime()
+        .unwrap();
+        let frame = blocked.find_by_id("frame").unwrap();
+        assert!(!blocked.embedded_content_allowed(frame));
+        let mut depth = 0;
+        let mut ancestor = blocked.parent(frame).unwrap();
+        while let Some(node) = ancestor {
+            depth += 1;
+            ancestor = blocked.parent(node).unwrap();
+        }
+        assert!(depth > 70);
     }
     #[test]
     fn source_and_initial_document_are_native_tag_properties() {

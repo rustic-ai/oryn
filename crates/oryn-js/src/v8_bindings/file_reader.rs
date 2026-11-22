@@ -148,7 +148,7 @@ impl Delivery {
                     if listener.once {
                         if let Some(listeners) = state
                             .platform_listeners
-                            .borrow_mut()
+                            .borrow_mut_for(id)
                             .get_mut(&(id, self.name.into()))
                         {
                             listeners

@@ -37,7 +37,7 @@ pub(super) fn register_record(
         .map_err(|_| V8BindingError::Allocation("unpublished edges borrow"))?;
     let mut objects = state
         .platform_objects
-        .try_borrow_mut()
+        .try_borrow_mut_noting()
         .map_err(|_| V8BindingError::Allocation("unpublished objects borrow"))?;
     let id = state.next_platform_object_id.get();
     let next = id
@@ -49,6 +49,7 @@ pub(super) fn register_record(
     }
     edges.registered(id, &record);
     edges.unpublished_candidates.insert(id, status.clone());
+    state.platform_objects.note(id);
     objects.insert(id, record);
     state.next_platform_object_id.set(next);
     let ready = edges.unpublished_ready.clone();
@@ -105,7 +106,7 @@ pub(super) fn discard(state: &V8BindingState, id: u64) {
     objects.remove(&id);
 }
 pub(super) fn drain(state: &V8BindingState) {
-    let Ok(mut objects) = state.platform_objects.try_borrow_mut() else {
+    let Ok(mut objects) = state.platform_objects.try_borrow_mut_noting() else {
         return;
     };
     let Ok(mut edges) = state.platform_edges.try_borrow_mut() else {
@@ -139,6 +140,7 @@ pub(super) fn drain(state: &V8BindingState) {
             Status::Rejected => {
                 if !watchers.contains_key(&id) {
                     edges.discard_unpublished(id);
+                    state.platform_objects.note(id);
                     objects.remove(&id);
                     retire(&mut edges, id);
                 } else {

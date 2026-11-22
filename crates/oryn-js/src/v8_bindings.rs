@@ -293,6 +293,7 @@ mod custom_state_iterator;
 mod data_transfer;
 mod file_picker;
 mod focus_navigation;
+mod focused_window;
 mod form_activation;
 mod form_data;
 mod interest;
@@ -2982,7 +2983,7 @@ pub struct V8BindingState {
     pending_history_traversal: RefCell<VecDeque<Rc<history_tasks::Entry>>>,
     storage_fallback: RefCell<[BTreeMap<String, String>; 2]>,
     next_platform_object_id: Cell<u64>,
-    platform_objects: RefCell<BTreeMap<u64, PlatformObjectRecord>>,
+    platform_objects: platform_listener_graph::Tracked<BTreeMap<u64, PlatformObjectRecord>>,
     canvas_blob_custody: RefCell<canvas_encoding::Custody>,
     text_encoding_releases: RefCell<Vec<u64>>,
     security_origin: RefCell<Option<String>>,
@@ -2996,7 +2997,7 @@ pub struct V8BindingState {
     form_data_iterator_prototype: RefCell<Option<v8::Weak<v8::Object>>>,
     headers_iterator_prototype: RefCell<Option<v8::Weak<v8::Object>>>,
     request_constructor: RefCell<Option<v8::Weak<v8::Function>>>,
-    platform_wrappers: RefCell<BTreeMap<u64, v8::Weak<v8::Object>>>,
+    platform_wrappers: platform_listener_graph::Tracked<BTreeMap<u64, v8::Weak<v8::Object>>>,
     platform_edges: RefCell<platform_listener_graph::Edges>,
     idb_payload_ledger: std::sync::Arc<crate::idb_owned_admission::Ledger>,
     retained_allocation: RefCell<Option<std::sync::Arc<BindingRetainedAllocation>>>,
@@ -3019,13 +3020,15 @@ pub struct V8BindingState {
     deferred_task_queue_storage: RefCell<Option<(usize, Arc<dyn Send + Sync>)>>,
     prefer_deferred_platform_tasks: Cell<bool>,
     cancelled_platform_operations: RefCell<BTreeSet<HostOperationId>>,
-    platform_listeners: RefCell<PlatformListenerMap>,
+    platform_listeners: platform_listener_graph::Tracked<PlatformListenerMap>,
     platform_listener_roots: RefCell<BTreeMap<u64, v8::Global<v8::Object>>>,
     platform_listener_watchers: RefCell<BTreeMap<u64, (u64, v8::Weak<v8::Object>)>>,
     platform_listener_watch_serial: Cell<u64>,
     platform_listener_releases: Rc<RefCell<Vec<(u64, u64)>>>,
     global_handler_sources: RefCell<BTreeMap<String, String>>,
-    platform_handlers: RefCell<BTreeMap<(u64, String), platform_listener_graph::Callback>>,
+    platform_handlers: platform_listener_graph::Tracked<
+        BTreeMap<(u64, String), platform_listener_graph::Callback>,
+    >,
     secure_context: Cell<bool>,
     service_workers: RefCell<service_workers::Bindings>,
     audio_worklet: RefCell<audio_worklet::WindowState>,
@@ -3041,6 +3044,9 @@ pub struct V8BindingState {
     layout_provider: RefCell<Option<Rc<dyn BindingLayoutProvider>>>,
     frame_viewport_parent: RefCell<Option<FrameViewportParent>>,
     document_focus_admission: Cell<Option<DocumentFocusAdmission>>,
+    // On the root document of a page: the Window last told that it holds the
+    // focus of the page. Unset while that is the root Window itself.
+    page_focused_window: RefCell<Option<RcWeak<V8BindingState>>>,
     paint_environment: RefCell<(Vec<u8>, u64)>,
     page_paint_environment: RefCell<(Vec<u8>, u64)>,
     frame_roots: RefCell<BTreeMap<NodeId, NodeId>>,
@@ -3330,6 +3336,7 @@ struct BindingStateRegistry {
     realms: RefCell<BTreeMap<RealmId, RcWeak<V8BindingState>>>,
     instances: RefCell<BTreeMap<u64, RcWeak<V8BindingState>>>,
     cross_realm_wrappers: Cell<bool>,
+    agent_wrapper_graph: RefCell<Option<wrapper_graphs::AgentGraphStamp>>,
 }
 
 /// A script navigation request consumed at the page scheduler checkpoint.
@@ -4557,7 +4564,7 @@ impl V8BindingState {
                     }
                 }
             }
-            platform_listener_graph::refresh_all(scope, self)?;
+            platform_listener_graph::refresh_changed(scope, self)?;
             Ok(count)
         })();
         platform_listener_graph::reconcile_activity(scope, self);
@@ -8424,6 +8431,20 @@ fn focus_html_element(
     node: NodeId,
     pointer_focus: bool,
 ) -> Result<(), V8BindingError> {
+    focus_html_element_in(scope, state, node, pointer_focus, false)
+}
+
+/// `propagated` marks the transition of an embedder whose frame element takes
+/// the focus because focus moves to a document inside that frame: it changes
+/// the embedder's focused node and tells its elements, and leaves the focused
+/// window of the page to the transition that started it.
+fn focus_html_element_in(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    node: NodeId,
+    pointer_focus: bool,
+    propagated: bool,
+) -> Result<(), V8BindingError> {
     let Some(node) = focus_navigation::delegated_target(scope, state, node)? else {
         return Ok(());
     };
@@ -8465,11 +8486,17 @@ fn focus_html_element(
         state.focus_transition_revision.set(revision);
         if let Some(previous) = previous {
             state.dom.borrow_mut().focus(None)?;
-            commit_control_change(scope, state, previous)?;
-            let event = create_focus_event_object(scope, state, "blur", Some(node))?;
-            dispatch_event(scope, state, previous, event)?;
-            let event = create_focus_event_object(scope, state, "focusout", Some(node))?;
-            dispatch_event(scope, state, previous, event)?;
+            if focused_window::in_other_document(state, previous) {
+                // The focus leaves a frame document of this DOM: its element
+                // is told by its own realm, and learns nothing about `node`.
+                focused_window::notify_displaced(scope, state, previous)?;
+            } else {
+                commit_control_change(scope, state, previous)?;
+                let event = create_focus_event_object(scope, state, "blur", Some(node))?;
+                dispatch_event(scope, state, previous, event)?;
+                let event = create_focus_event_object(scope, state, "focusout", Some(node))?;
+                dispatch_event(scope, state, previous, event)?;
+            }
         }
         // A callback may focus another target, focus and then blur it, or
         // detach this target. The interrupted transition must not overwrite
@@ -8482,6 +8509,17 @@ fn focus_html_element(
             return Ok(());
         }
         if css_suppresses_focus_in_scope(scope, state, node)? {
+            return Ok(());
+        }
+        // The Window that is about to hold the focus is told before its
+        // element, after the element and Window that lose it. Their
+        // listeners are callbacks like the ones above.
+        if !propagated
+            && (!focused_window::enter_for(scope, state, node)?
+                || state.execution_retired()
+                || state.focus_transition_revision.get() != revision
+                || !state.dom.borrow().is_connected(node)?)
+        {
             return Ok(());
         }
         let selected_control = selection_text::prepare_control(state, node)?;
@@ -8503,9 +8541,32 @@ fn focus_html_element(
         {
             return Ok(());
         }
+    } else if !propagated {
+        // The node already is the focused node of its DOM while the focus of
+        // the page may be in another document.
+        focused_window::enter_for(scope, state, node)?;
+        if state.execution_retired() || state.dom.borrow().focused() != Some(node) {
+            return Ok(());
+        }
     }
     initialize_focused_caret(state, node)?;
     interest::poll(scope, state)?;
+    Ok(())
+}
+
+/// Focus is about to move to `node` of `state`'s document through a retained
+/// transition, which changes the focused node of the DOM by itself: the
+/// embedders and the focused window of the page follow as they do for
+/// `focus_html_element`. The caller rechecks its own liveness afterwards.
+fn focus_moves_into_document(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    node: NodeId,
+) -> Result<(), V8BindingError> {
+    focus_embedding_frame_of_separate_dom(scope, state)?;
+    if !state.execution_retired() {
+        focused_window::enter_for(scope, state, node)?;
+    }
     Ok(())
 }
 
@@ -8516,30 +8577,47 @@ fn focus_html_element(
 /// Without it the document never is on the focus chain of its page:
 /// `hasFocus()` stays false and system focus changes are not published to it.
 /// The embedder runs its ordinary transition in its own realm, and the same
-/// step repeats there for its own embedder. Nothing happens for the root
-/// document, for a frame inside its embedder's DOM, or when the embedder's
-/// focus already is at or inside the frame.
+/// step repeats there for its own embedder. Embedders that share the DOM of
+/// the document share its focused node and are passed over: the frame element
+/// that takes the focus belongs to the nearest embedder with a DOM of its
+/// own. Nothing happens when there is none, or when that embedder's focus
+/// already is at or inside the frame.
 fn focus_embedding_frame_of_separate_dom(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
 ) -> Result<(), V8BindingError> {
-    let relation = state.frame_viewport_parent.borrow().clone();
-    let Some((parent, frame, connection)) = relation else {
-        return Ok(());
+    let mut current = state.clone();
+    let mut passed = 0;
+    let (parent, frame, connection) = loop {
+        let relation = current.frame_viewport_parent.borrow().clone();
+        let Some((parent, frame, connection)) = relation else {
+            return Ok(());
+        };
+        let Some(parent) = parent.upgrade() else {
+            return Ok(());
+        };
+        passed += 1;
+        if passed > 64
+            || Rc::ptr_eq(&parent, &current)
+            || parent.execution_retired()
+            || current
+                .document_focus_admission
+                .get()
+                .is_some_and(|admit| !admit(scope, &current))
+        {
+            return Ok(());
+        }
+        if !Rc::ptr_eq(&parent.dom, &current.dom) {
+            break (parent, frame, connection);
+        }
+        {
+            let dom = parent.dom.borrow();
+            if !dom.is_connected(frame)? || dom.frame_context_generation(frame) != connection {
+                return Ok(());
+            }
+        }
+        current = parent;
     };
-    let Some(parent) = parent.upgrade() else {
-        return Ok(());
-    };
-    if Rc::ptr_eq(&parent, state)
-        || Rc::ptr_eq(&parent.dom, &state.dom)
-        || parent.execution_retired()
-        || state
-            .document_focus_admission
-            .get()
-            .is_some_and(|admit| !admit(scope, state))
-    {
-        return Ok(());
-    }
     {
         let dom = parent.dom.borrow();
         if !dom.is_connected(frame)?
@@ -8559,7 +8637,7 @@ fn focus_embedding_frame_of_separate_dom(
         return Ok(());
     };
     let scope = &mut v8::ContextScope::new(scope, context);
-    focus_html_element(scope, &parent, frame, false)
+    focus_html_element_in(scope, &parent, frame, false, true)
 }
 
 fn initialize_focused_caret(state: &V8BindingState, node: NodeId) -> Result<(), V8BindingError> {
@@ -13709,7 +13787,7 @@ fn register_platform_object(state: &V8BindingState, record: PlatformObjectRecord
         .next_platform_object_id
         .set(id.saturating_add(1).max(1));
     state.platform_edges.borrow_mut().registered(id, &record);
-    state.platform_objects.borrow_mut().insert(id, record);
+    state.platform_objects.borrow_mut_for(id).insert(id, record);
     id
 }
 
@@ -13723,7 +13801,7 @@ fn reserve_platform_object_id(state: &V8BindingState) -> u64 {
 
 fn insert_platform_object(state: &V8BindingState, id: u64, record: PlatformObjectRecord) {
     state.platform_edges.borrow_mut().registered(id, &record);
-    state.platform_objects.borrow_mut().insert(id, record);
+    state.platform_objects.borrow_mut_for(id).insert(id, record);
 }
 
 fn bind_platform_object(
@@ -13736,7 +13814,7 @@ fn bind_platform_object(
     object.set_internal_field(1, v8::BigInt::new_from_u64(scope, state.instance_id).into());
     state
         .platform_wrappers
-        .borrow_mut()
+        .borrow_mut_for(id)
         .insert(id, v8::Weak::new(scope, object));
     platform_listener_graph::watch(scope, state, id, object);
     if native_errors::capture_dom(scope, state, id, object).is_none() {
@@ -13810,7 +13888,7 @@ fn new_platform_object<'s>(
         .ok_or(V8BindingError::Allocation("DOMException stack"))?;
     state
         .platform_wrappers
-        .borrow_mut()
+        .borrow_mut_for(id)
         .insert(id, v8::Weak::new(scope, object));
     platform_listener_graph::watch(scope, state, id, object);
     platform_listener_graph::materialized(scope, state, id)?;
@@ -13829,7 +13907,7 @@ fn platform_object_mut<'a>(
     state: &'a V8BindingState,
     id: u64,
 ) -> Result<std::cell::RefMut<'a, PlatformObjectRecord>, V8BindingError> {
-    std::cell::RefMut::filter_map(state.platform_objects.borrow_mut(), |objects| {
+    std::cell::RefMut::filter_map(state.platform_objects.borrow_mut_for(id), |objects| {
         objects.get_mut(&id)
     })
     .map_err(|_| V8BindingError::Allocation("platform object record"))
@@ -15533,7 +15611,7 @@ fn initialize_platform_constructor<'s>(
             .number_value(scope)
             .ok_or(V8BindingError::JavaScriptException)?;
         let id = reserve_platform_object_id(state);
-        state.platform_objects.borrow_mut().insert(
+        state.platform_objects.borrow_mut_for(id).insert(
             id,
             PlatformObjectRecord::QueuingStrategy {
                 byte_length: name == "ByteLengthQueuingStrategy",
@@ -20382,7 +20460,7 @@ fn call_platform_event_target_id<'s>(
                 && (callback.is_function() || callback.is_object())
                 && !signal_aborted
             {
-                let mut listeners = state.platform_listeners.borrow_mut();
+                let mut listeners = state.platform_listeners.borrow_mut_for(id);
                 let listeners = listeners.entry((id, event_type)).or_default();
                 if !listeners.iter().any(|candidate| {
                     !candidate.global_handler
@@ -20432,7 +20510,7 @@ fn call_platform_event_target_id<'s>(
             };
             if let Some(listeners) = state
                 .platform_listeners
-                .borrow_mut()
+                .borrow_mut_for(id)
                 .get_mut(&(id, event_type))
             {
                 listeners.retain(|candidate| {
@@ -20760,7 +20838,7 @@ fn dispatch_platform_event_capturing(
         if listener.once
             && let Some(listeners) = state
                 .platform_listeners
-                .borrow_mut()
+                .borrow_mut_for(id)
                 .get_mut(&(id, event_type.into()))
         {
             listeners.retain(|candidate| candidate.registration_id != listener.registration_id);
@@ -20949,7 +21027,7 @@ fn invoke_native_platform_event_phase(
         if listener.once
             && let Some(listeners) = state
                 .platform_listeners
-                .borrow_mut()
+                .borrow_mut_for(current)
                 .get_mut(&(current, event_type.clone()))
         {
             listeners.retain(|entry| entry.registration_id != listener.registration_id);
@@ -28401,7 +28479,7 @@ fn set_platform_attribute(
                 | PlatformObjectRecord::MediaTrackList { .. }
                 | PlatformObjectRecord::PictureInPictureWindow(_)
         ) {
-            let mut all_listeners = state.platform_listeners.borrow_mut();
+            let mut all_listeners = state.platform_listeners.borrow_mut_for(id);
             let listeners = all_listeners.entry((id, event_type.into())).or_default();
             if value.is_null_or_undefined() {
                 listeners.retain(|listener| !listener.global_handler);
@@ -33309,7 +33387,7 @@ pub fn wrap_node<'s>(
     let kind = state.dom.borrow().arena().get(node)?.kind.clone();
     if let Some(object) = existing_agent_wrapper(scope, state, node) {
         wrapper_graphs::refresh(scope, state);
-        wrapper_graphs::refresh_agent(scope, state);
+        wrapper_graphs::refresh_agent_after_shared_read(scope, state);
         return Ok(object);
     }
     let brand = most_derived_brand(&kind);
@@ -46877,7 +46955,7 @@ fn clear_document_stream_listeners(
         if owner.document_root() == document {
             owner
                 .platform_listeners
-                .borrow_mut()
+                .borrow_mut_for(global_events::GLOBAL_TARGET)
                 .retain(|(target, _), _| *target != global_events::GLOBAL_TARGET);
             owner.global_handler_sources.borrow_mut().clear();
             platform_listener_graph::refresh(scope, &owner, global_events::GLOBAL_TARGET)?;
@@ -47643,7 +47721,7 @@ pub fn execute_classic_script_with_started<'text>(
         let source =
             v8::String::new_from_two_byte(scope, &source.units(), v8::NewStringType::Normal)
                 .ok_or(V8BindingError::Allocation("inline classic script source"))?;
-        let (exception, message) = {
+        let (exception, message, terminated) = {
             v8::tc_scope!(let tc, scope);
             let name = v8::String::new(tc, resource_name)
                 .ok_or(V8BindingError::Allocation("classic script resource name"))?;
@@ -47688,8 +47766,16 @@ pub fn execute_classic_script_with_started<'text>(
                 state.commit_parser_author_effect();
                 script.run(tc)
             });
+            // Termination that unwound the outermost frame is no longer
+            // "terminating", and its TryCatch holds null, not an exception an
+            // author threw. It is the host's limit, never an ErrorEvent.
+            let terminated = tc.has_terminated();
             let exception = tc.exception();
-            if value.is_none() && exception.is_none() && !tc.is_execution_terminating() {
+            if value.is_none()
+                && exception.is_none()
+                && !terminated
+                && !tc.is_execution_terminating()
+            {
                 return Err(V8BindingError::Allocation(
                     "classic script execution returned without a result",
                 ));
@@ -47698,9 +47784,9 @@ pub fn execute_classic_script_with_started<'text>(
             if !tc.is_execution_terminating() {
                 tc.reset();
             }
-            (exception, message)
+            (exception, message, terminated)
         };
-        if scope.is_execution_terminating() {
+        if terminated || scope.is_execution_terminating() {
             return Err(V8BindingError::JavaScriptException);
         }
         if let Some(exception) = exception {
@@ -47727,6 +47813,70 @@ pub fn execute_classic_script_with_started<'text>(
         },
     );
     result
+}
+
+#[cfg(test)]
+mod classic_script_termination_tests {
+    use super::*;
+
+    #[test]
+    fn terminated_classic_script_reports_no_error_event() {
+        tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<script id=source></script>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let node = dom.borrow().find_by_id("source").unwrap();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        state.commit_location("https://example.test/").unwrap();
+        fn halt(
+            scope: &mut v8::PinScope,
+            _args: v8::FunctionCallbackArguments,
+            _rv: v8::ReturnValue,
+        ) {
+            scope.terminate_execution();
+        }
+        let halt = v8::Function::new(scope, halt).unwrap();
+        let key = v8::String::new(scope, "halt").unwrap();
+        context.global(scope).set(scope, key.into(), halt.into());
+        test_eval::eval(
+            scope,
+            "globalThis.errors=0;addEventListener('error',()=>{errors++})",
+        );
+        fn run(
+            scope: &mut v8::PinScope,
+            state: &Rc<V8BindingState>,
+            node: NodeId,
+            source: &str,
+        ) -> Result<Option<String>, V8BindingError> {
+            execute_classic_script_with_started(
+                scope,
+                state,
+                node,
+                source,
+                StartedClassicScriptInputs {
+                    resource_name: "https://example.test/source.js",
+                    muted_errors: false,
+                    include_credentials: false,
+                    referrer_policy: "no-referrer",
+                    base_url: "https://example.test/",
+                    started: &mut || {},
+                },
+            )
+        }
+        // The host's wall limit ends the script; that is not a thrown null.
+        assert!(run(scope, &state, node, "halt();for(;;){}").is_err());
+        scope.cancel_terminate_execution();
+        assert!(test_eval::eval(scope, "errors===0").is_true());
+        // An author exception, including a thrown null, is still reported.
+        assert!(run(scope, &state, node, "throw null").unwrap().is_some());
+        assert!(test_eval::eval(scope, "errors===1").is_true());
+    }
 }
 
 /// Run connected inline classic scripts synchronously at the DOM insertion
@@ -49782,14 +49932,17 @@ fn dispatch_system_focus_window_event(
 /// HTML focus update steps of one document for a change of its page's system
 /// focus. The focused area of the document is not changed: a page that loses
 /// system focus keeps its focused element, and the same element is notified
-/// again when system focus returns. A document that is not on the focus chain
-/// of its page is not notified. Returns the number of dispatched events.
+/// again when system focus returns. Only the focused window of the page is
+/// notified: a document that is not on the focus chain of its page hears
+/// nothing, and neither do the embedders of the focused window, whose focused
+/// area is the frame element that leads to it. Returns the number of
+/// dispatched events.
 fn system_focus_update(
     scope: &mut v8::PinScope,
     state: &Rc<V8BindingState>,
     focused: bool,
 ) -> Result<usize, V8BindingError> {
-    if !document_in_focus_chain(scope, state)? {
+    if !document_in_focus_chain(scope, state)? || !focused_window::holds_page_focus(scope, state) {
         return Ok(0);
     }
     let root = state.document_root();
@@ -49856,19 +50009,21 @@ pub fn focus_browsing_context(
             .flatten()
             == Some(state.document_root())
     });
-    if !belongs {
+    // A focused frame element stands for the Window inside the frame, so it
+    // is not a focus of this document either.
+    if !belongs || !focused_window::is_own_focus(scope, state, focused) {
         state.dom.borrow_mut().focus(Some(state.document_root()))?;
+        if let Some(node) = focused {
+            focused_window::notify_displaced(scope, state, node)?;
+        }
+        if state.execution_retired() {
+            return Ok(());
+        }
     }
-    let event =
-        create_event_object_with_interface(scope, state, "FocusEvent", "focus", false, false)?;
-    let id = event_id(scope, event)?;
-    state
-        .events
-        .borrow_mut()
-        .get_mut(&id)
-        .ok_or(V8BindingError::Allocation("focus event"))?
-        .is_trusted = true;
-    global_events::dispatch(scope, state, event)?;
+    // The Window is told `focus` when it becomes the focused window of its
+    // page, after the Window that held the focus is told `blur`; a Window
+    // that already holds it is not told again.
+    focused_window::enter(scope, state)?;
     Ok(())
 }
 /// Private host operations after a native semantic control mutation. These are
@@ -49959,7 +50114,12 @@ pub fn focus_embedding_frame(
     {
         return Err(V8BindingError::Allocation("retired focus frame"));
     }
-    focus_html_element(scope, state, frame, false)
+    // Focus that already is at or inside the frame stays where it is; the
+    // focused window of the page is decided by the caller's last step.
+    if focus_path_contains(&state.dom.borrow(), frame)? {
+        return Ok(());
+    }
+    focus_html_element_in(scope, state, frame, false, true)
 }
 
 pub fn dispatch_print_event(
@@ -59830,12 +59990,17 @@ fn document_head_body_getters_keep_foreign_owner_and_namespace() {
             const marker={};let converted=false;
             throws('TypeError',()=>location.assign.call({}, {toString(){converted=true;throw marker}}));
             eq(converted,false,'brand before conversion');
-            location.hash='hello world';eq(location.hash,'#hello%20world','hash encoding');
-            location.pathname='/a/../b c';eq(location.pathname,'/b%20c','path parsing');
+            // A requested cross-document navigation is not observable through
+            // Location until the loader commits the next Document. (This
+            // harness's history entry stays on about:blank, so each of these
+            // is such a request, the fragment one included.)
+            location.hash='hello world';
+            location.pathname='/a/../b c';
             throws('SyntaxError',()=>{location.protocol=':'});
             throws('SyntaxError',()=>location.assign('http://:'));
             location.replace('/replacement?q=one');
-            eq(location.href,'https://example.test/replacement?q=one','replace URL');
+            eq(location.href,'https://example.test/a/start','requested navigation not committed');
+            eq(document.URL,location.href,'Location reports the Document URL');
             return 'ok';
           })()
         "#).unwrap();

@@ -529,7 +529,7 @@ pub(super) fn retire(state: &V8BindingState) {
 /// Finalizers only enqueue identities. Actual native record removal and host
 /// cancellation happen at ordinary checkpoints, never while V8 is collecting.
 pub(super) fn reclaim(state: &V8BindingState) {
-    let Ok(mut records) = state.platform_objects.try_borrow_mut() else {
+    let Ok(mut records) = state.platform_objects.try_borrow_mut_noting() else {
         return;
     };
     let releases = std::mem::take(&mut *state.stream_anchor_releases.borrow_mut());
@@ -544,6 +544,7 @@ pub(super) fn reclaim(state: &V8BindingState) {
         {
             continue;
         }
+        state.platform_objects.note(id);
         if let Some(PlatformObjectRecord::ReadableStream(stream)) = records.remove(&id)
             && let Some(host) = stream.host_stream_id
         {

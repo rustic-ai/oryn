@@ -268,7 +268,7 @@ fn attach(
     for name in ["message", "messageerror", "close"] {
         state
             .platform_listeners
-            .borrow_mut()
+            .borrow_mut_for(port)
             .entry((port, name.into()))
             .or_default()
             .push(PlatformEventListener {

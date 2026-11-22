@@ -499,6 +499,11 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
     let mut released = 0;
     let mut nodes = BTreeMap::new();
     let mut groups = BTreeMap::<NodeId, Vec<(NodeId, v8::Local<v8::Object>)>>::new();
+    // The agent step below republishes only the retention trees of wrappers
+    // this pass rewrote. A new Document wrapper adds an ownerDocument edge to
+    // trees this pass did not select, so it keeps the complete publication.
+    let mut agent_complete = complete_rebuild || new_owner_document;
+    let mut agent_roots = BTreeSet::new();
     {
         for id in selected {
             let Some(object) = objects.get_mut(&id) else {
@@ -519,6 +524,8 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
             if let Some(root) = object.retention_component {
                 components.entry(root).or_default().insert(id);
             }
+            agent_complete |= object.retention_component.is_none();
+            agent_roots.extend(object.retention_component);
             let Some(local) = object.handle.to_local(scope) else {
                 continue;
             };
@@ -609,8 +616,294 @@ fn rebuild(scope: &mut v8::PinScope, state: &V8BindingState) -> usize {
             object.set_internal_field(5, references.into());
         }
     }
-    refresh_agent(scope, state);
+    if agent_complete || !publish_agent_groups(scope, state, agent_roots) {
+        refresh_agent(scope, state);
+    }
     released
+}
+
+/// What the last complete agent publication read: the shared DOM, its journal
+/// position and the realms whose wrappers were united.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AgentGraphStamp {
+    dom: usize,
+    arena: oryn_dom::ArenaId,
+    revision: u64,
+    states: Vec<(u64, NodeId)>,
+}
+
+fn agent_stamp(
+    dom: &DomRuntime,
+    state: &V8BindingState,
+    states: &[Rc<V8BindingState>],
+) -> AgentGraphStamp {
+    let mut members = states
+        .iter()
+        .map(|other| (other.instance_id, other.document_root()))
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    AgentGraphStamp {
+        dom: Rc::as_ptr(&state.dom) as usize,
+        arena: dom.arena().id(),
+        revision: dom.mutation_cursor().0,
+        states: members,
+    }
+}
+
+fn set_agent_stamp(scope: &mut v8::PinScope, stamp: Option<AgentGraphStamp>) {
+    if let Some(registry) = scope.get_slot::<BindingStateRegistry>() {
+        *registry.agent_wrapper_graph.borrow_mut() = stamp;
+    }
+}
+
+// Test-only: [complete publications, restricted publications, skipped reads].
+#[cfg(test)]
+thread_local! {static AGENT_REFRESHES:Cell<[u64;3]>=const{Cell::new([0;3])};}
+#[cfg(test)]
+fn count_agent_refresh(kind: usize) {
+    AGENT_REFRESHES.with(|counts| {
+        let mut next = counts.get();
+        next[kind] += 1;
+        counts.set(next);
+    });
+}
+#[cfg(not(test))]
+fn count_agent_refresh(_kind: usize) {}
+
+/// `wrap_node` returned a wrapper another realm owns. That read changes no
+/// wrapper and no tree, so the united arrays are still exact when nothing was
+/// journaled since the last complete publication, the same realms share the
+/// DOM and no realm holds a wrapper its own rebuild has not published yet
+/// (every wrapper insertion stays in `wrapper_graph_new_nodes` until then).
+pub(super) fn refresh_agent_after_shared_read(scope: &mut v8::PinScope, state: &V8BindingState) {
+    let stamp = scope
+        .get_slot::<BindingStateRegistry>()
+        .filter(|registry| registry.cross_realm_wrappers.get())
+        .and_then(|registry| registry.agent_wrapper_graph.borrow().clone());
+    if let Some(stamp) = stamp {
+        let states = shared_document_states(scope, state);
+        let current = states.iter().all(|other| {
+            other
+                .wrapper_graph_new_nodes
+                .try_borrow()
+                .is_ok_and(|nodes| nodes.is_empty())
+        }) && state
+            .dom
+            .try_borrow()
+            .is_ok_and(|dom| agent_stamp(&dom, state, &states) == stamp);
+        if current {
+            count_agent_refresh(2);
+            return;
+        }
+    }
+    refresh_agent(scope, state);
+}
+
+// The inverse of retention_parent below `root`, abandoned once it has visited
+// more nodes than the complete publication would read wrappers.
+fn bounded_component_nodes(
+    dom: &DomRuntime,
+    root: NodeId,
+    budget: &mut usize,
+) -> Option<Vec<NodeId>> {
+    let mut pending = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        let Ok(record) = dom.arena().get(node) else {
+            continue;
+        };
+        if !seen.insert(node) {
+            continue;
+        }
+        *budget = budget.checked_sub(1)?;
+        for child in record
+            .children
+            .iter()
+            .copied()
+            .chain(dom.arena().attribute_node_ids(node))
+            .chain(dom.arena().hosted_document(node))
+        {
+            if dom.retention_parent(child).ok().flatten() == Some(node) {
+                pending.push(child);
+            }
+        }
+    }
+    Some(seen.into_iter().collect())
+}
+
+type AgentTable<'a> = (
+    RealmId,
+    std::cell::Ref<'a, WrapperRegistry>,
+    std::cell::Ref<'a, BTreeMap<WrapperId, WrapperObject>>,
+);
+
+// Live wrappers of one node, in realm order: the last realm wins for a node
+// two realms wrapped, as in the complete publication.
+fn agent_wrappers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tables: &[AgentTable<'_>],
+    arena: oryn_dom::ArenaId,
+    node: NodeId,
+) -> Vec<v8::Local<'s, v8::Object>> {
+    let mut found = Vec::new();
+    for (realm, wrappers, objects) in tables {
+        if let Some(local) = wrappers
+            .lookup(arena, *realm, node)
+            .and_then(|id| objects.get(&id))
+            .and_then(|object| object.handle.to_local(scope))
+        {
+            found.push(local);
+        }
+    }
+    found
+}
+
+/// The agent step of a rebuild that selected only some retention trees.
+/// Republish the united array of exactly those trees and of every tree a
+/// structural journal entry since the last publication names, reading the
+/// current tree and wrapper tables rather than any cached component. Returns
+/// false, having published nothing, whenever that set cannot be proved
+/// complete; the caller then runs the complete publication.
+fn publish_agent_groups(
+    scope: &mut v8::PinScope,
+    state: &V8BindingState,
+    mut roots: BTreeSet<NodeId>,
+) -> bool {
+    // Graph observation handles must end with this refresh, not the caller task.
+    v8::scope!(let scope, scope);
+    let Some(previous) = scope
+        .get_slot::<BindingStateRegistry>()
+        .filter(|registry| registry.cross_realm_wrappers.get())
+        .and_then(|registry| registry.agent_wrapper_graph.borrow().clone())
+    else {
+        return false;
+    };
+    let _stage = native_binding_stage(scope, "dom.wrapper_graph.agent");
+    let states = shared_document_states(scope, state);
+    if states.len() < 2 {
+        return false;
+    }
+    let Ok(dom) = state.dom.try_borrow() else {
+        return false;
+    };
+    let stamp = agent_stamp(&dom, state, &states);
+    if previous.dom != stamp.dom || previous.arena != stamp.arena || previous.states != stamp.states
+    {
+        return false;
+    }
+    let batch = dom.mutations_since(oryn_dom::MutationCursor(previous.revision));
+    if batch.truncated {
+        return false;
+    }
+    let mut endpoints = Vec::new();
+    for mutation in &batch.mutations {
+        match mutation {
+            Mutation::Inserted { node, parent, .. } => {
+                endpoints.push(*node);
+                endpoints.extend(*parent);
+            }
+            Mutation::Removed {
+                node,
+                former_parent,
+                ..
+            } => {
+                endpoints.push(*node);
+                endpoints.extend(*former_parent);
+            }
+            Mutation::ShadowAttached { host, root, .. } => endpoints.extend([*host, *root]),
+            Mutation::DocumentOwnership { node, .. } => endpoints.push(*node),
+            Mutation::Attribute {
+                node,
+                namespace,
+                new_value,
+                ..
+            } => {
+                // A detached Attr node is not named by its journal entry.
+                if namespace.is_some()
+                    || new_value.is_none()
+                    || !dom.arena().attribute_node_ids(*node).is_empty()
+                {
+                    return false;
+                }
+            }
+            Mutation::HostedDocument { .. } => return false,
+            Mutation::ChildrenReplaced { .. }
+            | Mutation::CharacterData { .. }
+            | Mutation::StyleSheets { .. }
+            | Mutation::FormState { .. }
+            | Mutation::ImageResource { .. }
+            | Mutation::EventListener { .. }
+            | Mutation::Focus { .. } => {}
+        }
+    }
+    let mut memo = BTreeMap::new();
+    for node in endpoints {
+        // A reclaimed endpoint no longer identifies the tree it left.
+        if dom.arena().get(node).is_err() {
+            return false;
+        }
+        let Some(root) = native_root(&dom, node, &mut memo) else {
+            return false;
+        };
+        roots.insert(root);
+    }
+    let arena = dom.arena().id();
+    let mut published = Vec::new();
+    {
+        let mut tables: Vec<AgentTable<'_>> = Vec::new();
+        let mut budget = 64usize;
+        for other in &states {
+            let (Ok(wrappers), Ok(objects)) =
+                (other.wrappers.try_borrow(), other.objects.try_borrow())
+            else {
+                return false;
+            };
+            budget = budget.saturating_add(objects.len());
+            tables.push((other.realm, wrappers, objects));
+        }
+        let mut owners = BTreeMap::new();
+        for root in roots {
+            let Some(component) = bounded_component_nodes(&dom, root, &mut budget) else {
+                return false;
+            };
+            let mut members = Vec::new();
+            for node in component {
+                for local in agent_wrappers(scope, &tables, arena, node) {
+                    members.push((node, local));
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
+            let mut references = BTreeMap::new();
+            for (node, object) in &members {
+                references.insert(*node, *object);
+                if let Ok(Some(owner)) = dom.arena().node_document(*node) {
+                    let object = owners
+                        .entry(owner)
+                        .or_insert_with(|| agent_wrappers(scope, &tables, arena, owner).pop());
+                    if let Some(object) = object {
+                        references.insert(owner, *object);
+                    }
+                }
+            }
+            published.push((references, members));
+        }
+    }
+    drop(dom);
+    count_agent_refresh(1);
+    for (references, members) in published {
+        let values = references
+            .values()
+            .map(|object| (*object).into())
+            .collect::<Vec<v8::Local<v8::Value>>>();
+        let array: v8::Local<v8::Value> = v8::Array::new_with_elements(scope, &values).into();
+        for (_, object) in members {
+            object.set_internal_field(5, array.into());
+        }
+    }
+    set_agent_stamp(scope, Some(stamp));
+    true
 }
 
 /// V8-traced edges for nodes that have crossed document realms in one arena.
@@ -625,19 +918,26 @@ pub(super) fn refresh_agent(scope: &mut v8::PinScope, state: &V8BindingState) {
     {
         return;
     }
+    let _stage = native_binding_stage(scope, "dom.wrapper_graph.agent");
     let states = shared_document_states(scope, state);
     if states.len() < 2 {
+        set_agent_stamp(scope, None);
         return;
     }
     let Ok(dom) = state.dom.try_borrow() else {
+        set_agent_stamp(scope, None);
         return;
     };
+    count_agent_refresh(0);
+    // Only a publication that read every realm may be extended or reused.
+    let mut complete = true;
     let mut nodes = BTreeMap::new();
     let mut roots = BTreeMap::new();
     let mut groups = BTreeMap::<NodeId, Vec<(NodeId, v8::Local<v8::Object>)>>::new();
-    for other in states {
+    for other in &states {
         let (Ok(wrappers), Ok(objects)) = (other.wrappers.try_borrow(), other.objects.try_borrow())
         else {
+            complete = false;
             continue;
         };
         for (id, object) in objects.iter() {
@@ -672,6 +972,9 @@ pub(super) fn refresh_agent(scope: &mut v8::PinScope, state: &V8BindingState) {
             object.set_internal_field(5, array.into());
         }
     }
+    let stamp = complete.then(|| agent_stamp(&dom, state, &states));
+    drop(dom);
+    set_agent_stamp(scope, stamp);
 }
 
 // Materializing another wrapper in an unchanged detached tree only adds one
@@ -807,7 +1110,15 @@ pub(super) fn attach_new_leaf(
     node: NodeId,
     object: v8::Local<v8::Object>,
 ) -> bool {
-    if !state.wrapper_graph_registry_nodes.borrow().is_empty() {
+    // Once realms share wrappers every new wrapper is published through the
+    // rebuild: this path neither unites the leaf with an ownerDocument wrapper
+    // of another realm nor leaves a trace the agent publication could follow
+    // when another realm published after the leaf was allocated.
+    if !state.wrapper_graph_registry_nodes.borrow().is_empty()
+        || scope
+            .get_slot::<BindingStateRegistry>()
+            .is_some_and(|registry| registry.cross_realm_wrappers.get())
+    {
         return false;
     }
     let Some(previous) = state.wrapper_graph_revision.get() else {
@@ -1550,5 +1861,670 @@ mod fragment_growth_tests {
                 .is_true()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_publication_tests {
+    use super::*;
+
+    fn counts() -> [u64; 3] {
+        AGENT_REFRESHES.with(Cell::get)
+    }
+
+    fn graph<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<v8::Object>,
+    ) -> v8::Local<'s, v8::Array> {
+        let field = object.get_internal_field(scope, 5).unwrap();
+        let value = v8::Local::<v8::Value>::try_from(field).unwrap();
+        v8::Local::<v8::Array>::try_from(value).unwrap()
+    }
+
+    fn contains(
+        scope: &mut v8::PinScope,
+        array: v8::Local<v8::Array>,
+        object: v8::Local<v8::Object>,
+    ) -> bool {
+        (0..array.length()).any(|index| {
+            array
+                .get_index(scope, index)
+                .is_some_and(|value| value.strict_equals(object.into()))
+        })
+    }
+
+    fn same_members(
+        scope: &mut v8::PinScope,
+        left: v8::Local<v8::Array>,
+        right: v8::Local<v8::Array>,
+    ) -> bool {
+        left.length() == right.length()
+            && (0..left.length()).all(|index| {
+                let value = left.get_index(scope, index).unwrap();
+                (0..right.length()).any(|other| {
+                    right
+                        .get_index(scope, other)
+                        .is_some_and(|candidate| candidate.strict_equals(value))
+                })
+            })
+    }
+
+    #[test]
+    fn shared_reads_reuse_the_publication_and_mutations_republish_only_their_trees() {
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let parsed = oryn_dom::html::parse("<section id=kept><span>text</span></section>");
+        let child_document = dom
+            .borrow_mut()
+            .import_subtree(&parsed.dom, parsed.document)
+            .unwrap();
+        let kept = dom
+            .borrow()
+            .get_element_by_id(child_document, "kept")
+            .unwrap()
+            .unwrap();
+        let (section, bold) = {
+            let mut dom = dom.borrow_mut();
+            let section = dom.create_element("section");
+            let bold = dom.create_element("b");
+            dom.append_child(section, bold).unwrap();
+            dom.retain_native(section).unwrap();
+            dom.retain_native(bold).unwrap();
+            (section, bold)
+        };
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let handles, &mut isolate);
+        let root_context = v8::Context::new(handles, Default::default());
+        let child_context = v8::Context::new(handles, Default::default());
+        let root_state = {
+            let scope = &mut v8::ContextScope::new(handles, root_context);
+            install_generated_bindings(scope, root_context, dom.clone(), RealmId(921), 1).unwrap()
+        };
+        let child_state = {
+            let scope = &mut v8::ContextScope::new(handles, child_context);
+            install_generated_bindings_with_root(
+                scope,
+                child_context,
+                dom.clone(),
+                RealmId(922),
+                2,
+                child_document,
+            )
+            .unwrap()
+        };
+        let scope = &mut v8::ContextScope::new(handles, root_context);
+
+        // One node wrapped by the root realm and then read through the child
+        // realm: the first read unites the realms, the next fifty change
+        // nothing and must not read every wrapper again.
+        let first = wrap_node(scope, &root_state, kept).unwrap();
+        let before = counts();
+        let shared = wrap_node(scope, &child_state, kept).unwrap();
+        assert!(shared.strict_equals(first.into()));
+        let published = counts();
+        assert_eq!(published[0], before[0] + 1);
+        for _ in 0..50 {
+            let again = wrap_node(scope, &child_state, kept).unwrap();
+            assert!(again.strict_equals(first.into()));
+        }
+        let reused = counts();
+        assert_eq!(reused[0], published[0]);
+        assert_eq!(reused[1], published[1]);
+        assert_eq!(reused[2], published[2] + 50);
+
+        // A detached tree wrapped by both realms: each new wrapper republishes
+        // that tree only, and both wrappers share one united array.
+        let section_wrapper = wrap_node(scope, &root_state, section).unwrap();
+        let bold_wrapper = wrap_node(scope, &child_state, bold).unwrap();
+        let joined = counts();
+        assert_eq!(joined[0], reused[0]);
+        assert_eq!(joined[1], reused[1] + 2);
+        let united = graph(scope, section_wrapper);
+        assert!(united.strict_equals(graph(scope, bold_wrapper).into()));
+        assert!(contains(scope, united, section_wrapper));
+        assert!(contains(scope, united, bold_wrapper));
+        assert!(!contains(scope, united, first));
+
+        // Splitting the tree names both halves in the journal: neither half
+        // may keep tracing the other.
+        dom.borrow_mut().remove_child(section, bold).unwrap();
+        refresh(scope, &root_state);
+        let split = counts();
+        assert_eq!(split[0], joined[0]);
+        assert_eq!(split[1], joined[1] + 1);
+        let alone = graph(scope, bold_wrapper);
+        assert!(contains(scope, alone, bold_wrapper));
+        assert!(!contains(scope, alone, section_wrapper));
+        let rest = graph(scope, section_wrapper);
+        assert!(contains(scope, rest, section_wrapper));
+        assert!(!contains(scope, rest, bold_wrapper));
+
+        // The complete publication computes the same members.
+        refresh_agent(scope, &root_state);
+        assert_eq!(counts()[0], split[0] + 1);
+        let complete = graph(scope, bold_wrapper);
+        assert!(same_members(scope, alone, complete));
+        let complete = graph(scope, section_wrapper);
+        assert!(same_members(scope, rest, complete));
+
+        // It is reusable in turn: the child realm first consumes the removal
+        // for its own wrapper, then the shared read finds nothing to publish.
+        let again = wrap_node(scope, &child_state, kept).unwrap();
+        assert!(again.strict_equals(first.into()));
+        let last = counts();
+        assert_eq!(last[0], split[0] + 1);
+        assert_eq!(last[2], reused[2] + 1);
+        let alone = graph(scope, bold_wrapper);
+        assert!(contains(scope, alone, bold_wrapper));
+        assert!(!contains(scope, alone, section_wrapper));
+    }
+
+    // Two realms over one arena, entered in the root document's context: the
+    // root document's realm and the realm of an imported, unhosted document.
+    macro_rules! two_realms {
+        ($root:expr, $child:expr => $dom:ident, $child_document:ident, $root_context:ident,
+            $root_state:ident, $child_state:ident, $scope:ident) => {
+            super::super::tests::initialize_v8();
+            let $dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse($root).into_runtime().unwrap(),
+            ));
+            let parsed = oryn_dom::html::parse($child);
+            let $child_document = $dom
+                .borrow_mut()
+                .import_subtree(&parsed.dom, parsed.document)
+                .unwrap();
+            let mut isolate = v8::Isolate::new(Default::default());
+            v8::scope!(let handles, &mut isolate);
+            let $root_context = v8::Context::new(handles, Default::default());
+            let child_context = v8::Context::new(handles, Default::default());
+            let token = v8::String::new(handles, "agent-publication").unwrap();
+            $root_context.set_security_token(token.into());
+            child_context.set_security_token(token.into());
+            let $root_state = {
+                let scope = &mut v8::ContextScope::new(handles, $root_context);
+                install_generated_bindings(scope, $root_context, $dom.clone(), RealmId(931), 1)
+                    .unwrap()
+            };
+            let $child_state = {
+                let scope = &mut v8::ContextScope::new(handles, child_context);
+                install_generated_bindings_with_root(
+                    scope,
+                    child_context,
+                    $dom.clone(),
+                    RealmId(932),
+                    2,
+                    $child_document,
+                )
+                .unwrap()
+            };
+            let $scope = &mut v8::ContextScope::new(handles, $root_context);
+        };
+    }
+
+    fn registry_stamp(scope: &mut v8::PinScope) -> AgentGraphStamp {
+        scope
+            .get_slot::<BindingStateRegistry>()
+            .unwrap()
+            .agent_wrapper_graph
+            .borrow()
+            .clone()
+            .expect("a complete publication leaves a stamp")
+    }
+
+    // (binding instance, wrapper) of a node wrapper object.
+    type Member = (u64, WrapperId);
+
+    fn live_wrappers<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        states: &[&Rc<V8BindingState>],
+    ) -> Vec<(Member, v8::Local<'s, v8::Object>)> {
+        let mut live = Vec::new();
+        for state in states {
+            for (id, object) in state.objects.borrow().iter() {
+                if let Some(local) = object.handle.to_local(scope) {
+                    live.push(((state.instance_id, *id), local));
+                }
+            }
+        }
+        live
+    }
+
+    // What each wrapper traces through internal field 5; None when the field
+    // holds no array.
+    fn retention_sets(
+        scope: &mut v8::PinScope,
+        live: &[(Member, v8::Local<v8::Object>)],
+    ) -> BTreeMap<Member, Option<BTreeSet<Member>>> {
+        let mut sets = BTreeMap::new();
+        for (member, object) in live {
+            let array = object
+                .get_internal_field(scope, 5)
+                .and_then(|field| v8::Local::<v8::Value>::try_from(field).ok())
+                .and_then(|value| v8::Local::<v8::Array>::try_from(value).ok());
+            let mut traced = None;
+            if let Some(array) = array {
+                let mut members = BTreeSet::new();
+                for index in 0..array.length() {
+                    let value = array.get_index(scope, index).unwrap();
+                    let found = live
+                        .iter()
+                        .find(|(_, candidate)| value.strict_equals((*candidate).into()))
+                        .map(|(member, _)| *member)
+                        .expect("a retention array holds only live node wrappers");
+                    members.insert(found);
+                }
+                traced = Some(members);
+            }
+            sets.insert(*member, traced);
+        }
+        sets
+    }
+
+    /// The retention sets the incremental path left on every live wrapper of
+    /// `states` must be the ones a complete publication computes from the
+    /// current tree and wrapper tables. The complete publication is then in
+    /// force (same members, current stamp), so later steps start from it.
+    fn assert_matches_complete_publication(
+        scope: &mut v8::PinScope,
+        states: &[&Rc<V8BindingState>],
+        step: &str,
+    ) {
+        v8::scope!(let scope, scope);
+        let live = live_wrappers(scope, states);
+        let incremental = retention_sets(scope, &live);
+        let before = counts();
+        refresh_agent(scope, states[0]);
+        assert_eq!(
+            counts()[0],
+            before[0] + 1,
+            "no complete publication to compare with after {step}"
+        );
+        let complete = retention_sets(scope, &live);
+        assert_eq!(incremental, complete, "retention sets after {step}");
+    }
+
+    // Run in the root realm. `other` is the child realm's document, so
+    // other.createElement and methods of nodes it created run in, and wrap
+    // into, the child realm.
+    const SCRIPTED_MUTATIONS: &[(&str, &str)] = &[
+        (
+            "wrappers in both realms",
+            "globalThis.host=document.createElement('div');document.body.appendChild(host);\
+             globalThis.foreign=other.createElement('section');foreign.marker=1;\
+             globalThis.leaf=document.createElement('b');\
+             globalThis.para=other.getElementById('para');",
+        ),
+        (
+            "append",
+            "host.appendChild(foreign);foreign.appendChild(leaf);",
+        ),
+        ("remove", "host.removeChild(foreign);"),
+        (
+            "move between parents",
+            "globalThis.frag=document.createDocumentFragment();frag.appendChild(leaf);\
+             globalThis.second=other.createElement('article');second.appendChild(leaf);\
+             foreign.appendChild(second);",
+        ),
+        (
+            "adopt into the other document",
+            "other.adoptNode(foreign);para.parentNode.appendChild(foreign);",
+        ),
+        (
+            "clone",
+            "globalThis.copy=foreign.cloneNode(true);\
+             globalThis.copied=copy.firstChild.firstChild;host.appendChild(copy);",
+        ),
+        (
+            "shadow root attach",
+            "globalThis.shadow=host.attachShadow({mode:'open'});\
+             globalThis.inner=other.createElement('span');shadow.appendChild(inner);",
+        ),
+        (
+            "template content",
+            "globalThis.template=document.createElement('template');\
+             template.innerHTML='<i>inert</i>';globalThis.inert=template.content.firstChild;\
+             template.content.appendChild(other.createElement('u'));host.appendChild(template);",
+        ),
+        (
+            "text split",
+            "globalThis.text=other.createTextNode('abcdef');leaf.appendChild(text);\
+             globalThis.tail=text.splitText(3);",
+        ),
+        ("text merge", "leaf.normalize();"),
+        (
+            "replaceChildren",
+            "globalThis.emphasis=other.createElement('em');host.replaceChildren(leaf,emphasis);",
+        ),
+        (
+            "range extract",
+            "globalThis.range=document.createRange();range.selectNodeContents(host);\
+             globalThis.extracted=range.extractContents();\
+             globalThis.first=extracted.firstChild;",
+        ),
+        ("remove from the other document", "foreign.remove();"),
+        (
+            "attribute node",
+            "globalThis.attribute=document.createAttribute('data-k');attribute.value='v';\
+             leaf.setAttributeNode(attribute);",
+        ),
+        (
+            "attribute node removal",
+            "leaf.removeAttributeNode(attribute);",
+        ),
+        (
+            "reinsert",
+            "document.body.appendChild(extracted);host.appendChild(foreign);",
+        ),
+    ];
+
+    fn run_scripted_mutations(compare_each_step: bool) {
+        two_realms!("<body></body>", "<body><p id=para>text</p></body>"
+            => _dom, child_document, root_context, root_state, child_state, scope);
+        let states = [&root_state, &child_state];
+        let other = wrap_node(scope, &child_state, child_document).unwrap();
+        let key = v8::String::new(scope, "other").unwrap();
+        root_context
+            .global(scope)
+            .set(scope, key.into(), other.into());
+        // The root realm reads the child realm's wrapper: the realms are united.
+        let before = counts();
+        let shared = wrap_node(scope, &root_state, child_document).unwrap();
+        assert!(shared.strict_equals(other.into()));
+        assert!(counts()[0] > before[0]);
+        let mut restricted = 0;
+        for (step, source) in SCRIPTED_MUTATIONS {
+            let before = counts();
+            super::super::test_eval::eval(scope, source);
+            // The engine refreshes the realm that ran the operation; the other
+            // realm's graph may lag, as it does between its own operations.
+            refresh(scope, &root_state);
+            restricted += counts()[1] - before[1];
+            if compare_each_step {
+                assert_matches_complete_publication(scope, &states, step);
+            }
+        }
+        assert_matches_complete_publication(scope, &states, "the whole sequence");
+        assert!(
+            restricted > 0,
+            "the sequence never took the restricted publication"
+        );
+        assert!(
+            super::super::test_eval::eval(
+                scope,
+                "foreign.marker===1&&first===leaf&&leaf.parentNode===document.body\
+                 &&foreign.parentNode===host&&leaf.firstChild.data==='abcdef'"
+            )
+            .is_true()
+        );
+    }
+
+    #[test]
+    fn scripted_mutations_leave_the_retention_sets_of_a_complete_publication_at_each_step() {
+        run_scripted_mutations(true);
+    }
+
+    #[test]
+    fn scripted_mutations_accumulate_to_the_retention_sets_of_a_complete_publication() {
+        run_scripted_mutations(false);
+    }
+
+    #[test]
+    fn restricted_publications_keep_another_realms_wrapper_and_expando_through_gc() {
+        two_realms!("<body><section id=tree><i id=leaf></i></section></body>", "<body></body>"
+            => dom, _child_document, _root_context, root_state, child_state, scope);
+        let (tree, leaf) = {
+            let dom = dom.borrow();
+            (
+                dom.find_by_id("tree").unwrap(),
+                dom.find_by_id("leaf").unwrap(),
+            )
+        };
+        let body = dom.borrow().arena().get(tree).unwrap().parent.unwrap();
+        // The leaf is wrapped by the child realm and carries an expando; the
+        // test keeps the root realm's wrapper of its parent and nothing else.
+        let (held, weak) = {
+            v8::scope!(let scope, scope);
+            let tree_wrapper = wrap_node(scope, &root_state, tree).unwrap();
+            let leaf_wrapper = wrap_node(scope, &child_state, leaf).unwrap();
+            let shared = wrap_node(scope, &root_state, leaf).unwrap();
+            assert!(shared.strict_equals(leaf_wrapper.into()));
+            let key = v8::String::new(scope, "saved").unwrap();
+            let value = v8::Integer::new(scope, 73);
+            assert_eq!(
+                leaf_wrapper.set(scope, key.into(), value.into()),
+                Some(true)
+            );
+            (
+                v8::Global::new(scope, tree_wrapper),
+                v8::Weak::new(scope, leaf_wrapper),
+            )
+        };
+        scope.low_memory_notification();
+        assert!(!weak.is_empty());
+
+        // Disconnecting the tree releases the leaf's own root in the child
+        // realm. Each realm's rebuild publishes only the trees it touched.
+        let before = counts();
+        dom.borrow_mut().remove_child(body, tree).unwrap();
+        refresh(scope, &root_state);
+        refresh(scope, &child_state);
+        let after = counts();
+        assert_eq!(
+            after[0], before[0],
+            "the removal fell back to a complete publication"
+        );
+        assert_eq!(after[1], before[1] + 2);
+        let arena = dom.borrow().arena().id();
+        let id = child_state
+            .wrappers
+            .borrow()
+            .lookup(arena, child_state.realm, leaf)
+            .unwrap();
+        assert!(
+            child_state
+                .objects
+                .borrow()
+                .get(&id)
+                .unwrap()
+                .connected_root
+                .is_none()
+        );
+        scope.low_memory_notification();
+        {
+            v8::scope!(let scope, scope);
+            let survivor = weak
+                .to_local(scope)
+                .expect("the detached tree lost the other realm's wrapper");
+            let key = v8::String::new(scope, "saved").unwrap();
+            let expected = v8::Integer::new(scope, 73);
+            assert!(
+                survivor
+                    .get(scope, key.into())
+                    .is_some_and(|value| value.strict_equals(expected.into()))
+            );
+            let again = wrap_node(scope, &root_state, leaf).unwrap();
+            assert!(again.strict_equals(survivor.into()));
+            let tree_wrapper = v8::Local::new(scope, &held);
+            let united = graph(scope, tree_wrapper);
+            assert!(contains(scope, united, survivor));
+        }
+
+        // Reconnected and disconnected once more, still without a complete
+        // publication, the same object and expando survive another collection.
+        let before = counts();
+        dom.borrow_mut().append_child(body, tree).unwrap();
+        refresh(scope, &root_state);
+        refresh(scope, &child_state);
+        dom.borrow_mut().remove_child(body, tree).unwrap();
+        refresh(scope, &child_state);
+        refresh(scope, &root_state);
+        assert_eq!(counts()[0], before[0]);
+        scope.low_memory_notification();
+        {
+            v8::scope!(let scope, scope);
+            let survivor = weak
+                .to_local(scope)
+                .expect("the second removal lost the other realm's wrapper");
+            let key = v8::String::new(scope, "saved").unwrap();
+            let expected = v8::Integer::new(scope, 73);
+            assert!(
+                survivor
+                    .get(scope, key.into())
+                    .is_some_and(|value| value.strict_equals(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_publications_release_a_removed_subtree_of_another_realm() {
+        two_realms!("<body></body>", "<body></body>"
+            => dom, _child_document, _root_context, root_state, child_state, scope);
+        let (section, bold) = {
+            let mut dom = dom.borrow_mut();
+            let section = dom.create_element("section");
+            let bold = dom.create_element("b");
+            dom.append_child(section, bold).unwrap();
+            dom.retain_native(section).unwrap();
+            dom.retain_native(bold).unwrap();
+            (section, bold)
+        };
+        // One detached tree: its root wrapped by the root realm and kept, its
+        // child wrapped by the child realm and dropped.
+        let (held, weak) = {
+            v8::scope!(let scope, scope);
+            let section_wrapper = wrap_node(scope, &root_state, section).unwrap();
+            let bold_wrapper = wrap_node(scope, &child_state, bold).unwrap();
+            let shared = wrap_node(scope, &root_state, bold).unwrap();
+            assert!(shared.strict_equals(bold_wrapper.into()));
+            let united = graph(scope, section_wrapper);
+            assert!(contains(scope, united, bold_wrapper));
+            (
+                v8::Global::new(scope, section_wrapper),
+                v8::Weak::new(scope, bold_wrapper),
+            )
+        };
+        scope.low_memory_notification();
+        assert!(
+            !weak.is_empty(),
+            "the united tree must keep the other realm's wrapper"
+        );
+
+        let before = counts();
+        dom.borrow_mut().remove_child(section, bold).unwrap();
+        refresh(scope, &root_state);
+        refresh(scope, &child_state);
+        let after = counts();
+        assert_eq!(
+            after[0], before[0],
+            "the removal fell back to a complete publication"
+        );
+        assert_eq!(after[1], before[1] + 2);
+        scope.low_memory_notification();
+        assert!(
+            weak.is_empty(),
+            "the former tree still traces the removed subtree"
+        );
+        v8::scope!(let scope, scope);
+        let section_wrapper = v8::Local::new(scope, &held);
+        let rest = graph(scope, section_wrapper);
+        assert!(contains(scope, rest, section_wrapper));
+    }
+
+    #[test]
+    fn unprovable_restrictions_fall_back_to_the_complete_publication() {
+        two_realms!("<body></body>", "<body><section id=kept></section></body>"
+            => dom, child_document, _root_context, root_state, child_state, scope);
+        let kept = dom
+            .borrow()
+            .get_element_by_id(child_document, "kept")
+            .unwrap()
+            .unwrap();
+        let parsed = oryn_dom::html::parse("<body></body>");
+        let replacement = dom
+            .borrow_mut()
+            .import_subtree(&parsed.dom, parsed.document)
+            .unwrap();
+        let _replacement_custody = oryn_dom::TrackedNodeLease::new(&dom, replacement).unwrap();
+        let first = wrap_node(scope, &root_state, kept).unwrap();
+        let shared = wrap_node(scope, &child_state, kept).unwrap();
+        assert!(shared.strict_equals(first.into()));
+        // With a current stamp and nothing journaled, restricting to no tree
+        // at all is provably complete.
+        let united = counts();
+        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert_eq!(counts()[1], united[1] + 1);
+
+        // A tree larger than the walk budget (64 nodes plus the number of
+        // wrapper objects): the rebuild of its first wrapper abandons the walk.
+        let large = {
+            let mut dom = dom.borrow_mut();
+            let large = dom.create_element("ul");
+            dom.retain_native(large).unwrap();
+            for _ in 0..200 {
+                let item = dom.create_element("li");
+                dom.append_child(large, item).unwrap();
+            }
+            large
+        };
+        let before = counts();
+        let large_wrapper = wrap_node(scope, &root_state, large).unwrap();
+        let after = counts();
+        assert_eq!(after[0], before[0] + 1);
+        assert_eq!(after[1], before[1]);
+        let published = graph(scope, large_wrapper);
+        assert!(contains(scope, published, large_wrapper));
+
+        // More entries than the journal keeps (16,384) since the stamp.
+        let overflow = || {
+            let mut dom = dom.borrow_mut();
+            for _ in 0..16_400 {
+                let _ = dom.create_text("overflow");
+            }
+        };
+        overflow();
+        let before = counts();
+        assert!(!publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert_eq!(counts(), before, "a refused restriction publishes nothing");
+        refresh_agent_after_shared_read(scope, &root_state);
+        let after = counts();
+        assert_eq!(after[0], before[0] + 1);
+        assert_eq!(after[2], before[2]);
+        refresh_agent_after_shared_read(scope, &root_state);
+        assert_eq!(counts()[0], after[0]);
+        assert_eq!(counts()[2], after[2] + 1);
+        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        // The same through the engine's own path: the reading realm's rebuild
+        // meets the truncated journal and publishes completely.
+        overflow();
+        let before = counts();
+        let again = wrap_node(scope, &child_state, kept).unwrap();
+        assert!(again.strict_equals(first.into()));
+        let after = counts();
+        assert_eq!(after[0], before[0] + 1);
+        assert_eq!(after[1], before[1]);
+
+        // A changed realm set: the child realm's window now shows another
+        // document, so the stamp no longer names the realms it united.
+        refresh_agent_after_shared_read(scope, &root_state);
+        assert!(publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        let stamped = registry_stamp(scope);
+        child_state
+            .replace_initial_document(replacement, 3)
+            .unwrap();
+        assert_eq!(child_state.document_root(), replacement);
+        let before = counts();
+        assert!(!publish_agent_groups(scope, &root_state, BTreeSet::new()));
+        assert_eq!(counts(), before, "a refused restriction publishes nothing");
+        refresh_agent_after_shared_read(scope, &root_state);
+        let after = counts();
+        assert_eq!(after[0], before[0] + 1);
+        assert_eq!(after[2], before[2]);
+        let restamped = registry_stamp(scope);
+        assert!(restamped.states != stamped.states);
+        assert!(restamped.dom == stamped.dom && restamped.arena == stamped.arena);
     }
 }

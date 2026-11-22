@@ -14674,6 +14674,24 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             reports
         }
 
+        /// Sequence and realm of the oldest posted-message task the scheduler
+        /// can still run. A parked, suspended or unloading document is given
+        /// no message task, a retired one has dropped its queue, and a realm
+        /// without a context cannot be entered. None of them may hold back
+        /// work that waits for older messages: their queues resume, or are
+        /// discarded, with the document.
+        pub(crate) fn oldest_deliverable_window_message(&self) -> Option<(u64, RealmId)> {
+            self.binding_states.iter()
+                .filter(|(realm, state)| self.contexts.contains_key(*realm)
+                    && !self.realm_is_parked(**realm)
+                    && !state.is_unloading()
+                    && !state.execution_suspended()
+                    && !state.execution_retired())
+                .filter_map(|(realm, state)| state.oldest_pending_window_message()
+                    .map(|sequence| (sequence, *realm)))
+                .min()
+        }
+
         pub fn take_unhandled_promise_rejections(&mut self) -> Vec<String> {
             // The notification task is queued after the posted-message tasks
             // that were already queued when the promise was rejected. Those
@@ -14683,10 +14701,8 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             // when this pass first saw it has been delivered; a handler
             // attached meanwhile removes the record as for any Fresh one.
             // Only realms the scheduler delivers to can hold a record back.
-            let oldest_message = self.binding_states.iter()
-                .filter(|(realm, state)| !self.realm_is_parked(**realm) && !state.is_unloading())
-                .filter_map(|(_, state)| state.oldest_pending_window_message())
-                .min();
+            let oldest_message = self.oldest_deliverable_window_message()
+                .map(|(sequence, _)| sequence);
             let message_barrier = oryn_js::v8_bindings::window_messages::next_sequence();
             let Some(rejections) = self.isolate.get_slot_mut::<PromiseRejections>() else { return Vec::new() };
             if let Some(records) = &mut rejections.records {
@@ -16577,6 +16593,18 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             .iter()
             .filter_map(|(realm, (page, _, frame))| frame.is_none().then_some((*page, *realm)))
             .collect::<Vec<_>>();
+        // Frame lifetimes by owning realm and container, in registry order.
+        // The walk below asks for the lifetime of every node of every listed
+        // document; scanning all lifetimes for each node made one reading of
+        // a page cost its node count times its frame count.
+        let mut frames_by_container: BTreeMap<(RealmId, NodeId), Vec<&Rc<FrameLifetime>>> =
+            BTreeMap::new();
+        for frame in &frames {
+            frames_by_container
+                .entry((frame.parent_environment.realm, frame.frame))
+                .or_default()
+                .push(frame);
+        }
         let mut visited = BTreeSet::new();
         let mut bytes = 0usize;
         for (page, root) in roots {
@@ -16645,13 +16673,16 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 let mut children = Vec::new();
                 while let Some(node) = nodes.pop() {
                     let record = dom.arena().get(node)?;
-                    if let Some(frame) = frames.iter().find(|frame| {
-                        !frame.closed.get()
-                            && frame.parent_environment.realm == realm
-                            && frame.frame == node
-                            && dom.frame_context_generation(node)
-                                == Some(frame.connection_generation)
-                    }) {
+                    if let Some(frame) = frames_by_container
+                        .get(&(realm, node))
+                        .and_then(|candidates| {
+                            candidates.iter().find(|frame| {
+                                !frame.closed.get()
+                                    && dom.frame_context_generation(node)
+                                        == Some(frame.connection_generation)
+                            })
+                        })
+                    {
                         children.push(frame.environment.get().realm);
                     }
                     let shadow = dom.attached_shadow_root(node, false)?;
@@ -20075,6 +20106,55 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         }
 
         #[test]
+        fn promise_creation_origin_notifications_do_not_wait_for_messages_of_suspended_realms() {
+            fn platform_turn(host: &mut RawV8Host) {
+                v8::scope!(let handles, &mut host.isolate);
+                let context = v8::Local::new(handles, host.contexts.get(&host.active_realm).unwrap());
+                let scope = &mut v8::ContextScope::new(handles, context);
+                let state = context.get_slot::<V8BindingState>().unwrap();
+                state.drain_platform_completions(scope, 64).unwrap();
+                scope.perform_microtask_checkpoint();
+            }
+            let mut host = host();
+            dynamic_import_continuation_tests::install_document(&mut host);
+            let parent = host.active_realm;
+            host.execute(r#"
+                globalThis.rejectionOrder=[];
+                globalThis.frame=document.createElement('iframe');
+                document.body.append(frame);
+                addEventListener('unhandledrejection',e=>{
+                    e.preventDefault();
+                    rejectionOrder.push('unhandled');
+                });
+            "#).unwrap();
+            host.adopt_created_realms();
+            let child = host.realm_ids().into_iter().find(|realm| *realm != parent).unwrap();
+            let child_state = host.binding_states.get(&child).unwrap().clone();
+            host.activate_realm(parent).unwrap();
+            host.execute(r#"
+                frame.contentWindow.postMessage('held','*');
+                globalThis.rejected=Promise.reject();
+            "#).unwrap();
+            assert!(child_state.has_pending_window_message());
+            // While the frame can still be given its message, the rejection
+            // that follows it waits.
+            assert!(host.take_unhandled_promise_rejections().is_empty());
+            platform_turn(&mut host);
+            assert_eq!(host.evaluate_string("JSON.stringify(rejectionOrder)").unwrap(), "[]");
+            assert_eq!(host.isolate.get_slot::<PromiseRejections>().unwrap().len(), 1);
+            // A suspended document receives no posted-message task. Its queue
+            // waits with it and no longer holds the notification back.
+            child_state.set_execution_suspended(true);
+            assert!(host.oldest_deliverable_window_message().is_none());
+            assert!(host.take_unhandled_promise_rejections().is_empty());
+            platform_turn(&mut host);
+            assert_eq!(host.evaluate_string("JSON.stringify(rejectionOrder)").unwrap(),
+                "[\"unhandled\"]");
+            assert!(child_state.has_pending_window_message());
+            child_state.set_execution_suspended(false);
+        }
+
+        #[test]
         fn promise_creation_origin_queued_notifications_survive_document_open_and_release_collected_promises() {
             for collected in [false, true] {
                 let mut host = host();
@@ -23343,18 +23423,77 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             host.binding_states[&RealmId(0)]
                 .commit_location("https://encoding.test/base")
                 .unwrap();
-            assert_eq!(host.evaluate_string(r#"(()=>{
-                const f=document.createElement('iframe');document.body.append(f);const loc=f.contentWindow.location;
-                loc.href='https://encoding.test/?href=ß';if(loc.search!=='?href=%DF')return false;
-                loc.assign('https://encoding.test/?assign=ß');if(loc.search!=='?assign=%DF')return false;
-                loc.replace('https://encoding.test/?replace=ß');if(loc.search!=='?replace=%DF')return false;
-                const foreignFunction=f.contentWindow.Function('loc', "loc.href='https://encoding.test/?entry=\\u00df'");
-                foreignFunction(loc);if(loc.search!=='?entry=%DF')return false;
-                // The initial child's own encoding is UTF-8, independent of the caller.
-                loc.search='?target=ß#data';if(loc.search!=='?target=%C3%9F%23data')return false;
-                location.hash='anchor';location.search='?self=ß#data';
-                return location.search==='?self=%DF%23data'&&location.hash==='#anchor';
-            })()"#).unwrap(),"true");
+            // A requested cross-document navigation is not observable through
+            // Location, which reports the Document's URL until the loader
+            // commits the next Document. The request itself is read from the
+            // pending navigation of the realm that owns the Location.
+            fn requested(host: &mut RawV8Host, window: &str) -> Option<String> {
+                let parent = host.contexts.get(&RealmId(0)).unwrap().clone();
+                v8::scope!(let scope, &mut host.isolate);
+                let parent = v8::Local::new(scope, &parent);
+                let scope = &mut v8::ContextScope::new(scope, parent);
+                let key = v8::String::new(scope, window).unwrap();
+                let target = parent
+                    .global(scope)
+                    .get(scope, key.into())
+                    .unwrap()
+                    .to_object(scope)
+                    .unwrap();
+                let context = target.get_creation_context(scope).unwrap();
+                context
+                    .get_slot::<V8BindingState>()
+                    .and_then(|state| state.take_location_navigation())
+                    .map(|navigation| navigation.url)
+            }
+            host.execute("globalThis.f=document.createElement('iframe');document.body.append(f);globalThis.child=f.contentWindow;globalThis.loc=child.location;")
+                .unwrap();
+            for (script, expected) in [
+                (
+                    "loc.href='https://encoding.test/?href=ß'",
+                    "https://encoding.test/?href=%DF",
+                ),
+                (
+                    "loc.assign('https://encoding.test/?assign=ß')",
+                    "https://encoding.test/?assign=%DF",
+                ),
+                (
+                    "loc.replace('https://encoding.test/?replace=ß')",
+                    "https://encoding.test/?replace=%DF",
+                ),
+                (
+                    "child.Function('loc', \"loc.href='https://encoding.test/?entry=\\u00df'\")(loc)",
+                    "https://encoding.test/?entry=%DF",
+                ),
+            ] {
+                host.execute(script).unwrap();
+                assert_eq!(
+                    requested(&mut host, "child").as_deref(),
+                    Some(expected),
+                    "{script}"
+                );
+                assert_eq!(
+                    host.evaluate_string("loc.href+' '+loc.search").unwrap(),
+                    "about:blank ",
+                    "{script}"
+                );
+            }
+            // The component setters start from the Document's URL, not from an
+            // earlier request. The initial child's own encoding is UTF-8,
+            // independent of the caller.
+            host.execute("loc.search='?target=ß#data'").unwrap();
+            assert_eq!(
+                requested(&mut host, "child").as_deref(),
+                Some("about:blank?target=%C3%9F%23data")
+            );
+            host.execute("location.search='?self=ß#data'").unwrap();
+            assert_eq!(
+                requested(&mut host, "window").as_deref(),
+                Some("https://encoding.test/base?self=%DF%23data")
+            );
+            assert_eq!(
+                host.evaluate_string("location.href").unwrap(),
+                "https://encoding.test/base"
+            );
         }
 
         #[test]

@@ -224,6 +224,15 @@ pub(super) fn published_hidden(state: &V8BindingState) -> bool {
         .try_borrow()
         .is_ok_and(|platform| platform.hidden)
 }
+/// System focus of the document's page as last published to script by the
+/// focus update steps; `None` before the first parent sample.
+pub(super) fn system_focus_published(state: &V8BindingState) -> Option<bool> {
+    state
+        .native_platform
+        .try_borrow()
+        .ok()
+        .and_then(|platform| platform.system_focused)
+}
 pub(super) fn effective_hidden(state: &V8BindingState, backend: bool) -> bool {
     backend || state.native_platform.borrow().lifecycle_hidden || state.document_prerendering()
 }
@@ -237,11 +246,16 @@ pub(super) fn document_window_focused(state: &V8BindingState) -> Result<bool, V8
     }
     match request(state, Request::DocumentFocus)? {
         Response::DocumentFocus { focused } => {
-            if !focused
-                && let Ok(mut platform) = state.native_platform.try_borrow_mut()
-                && platform.system_focused == Some(true)
+            if let Ok(mut platform) = state.native_platform.try_borrow_mut()
+                && platform
+                    .system_focused
+                    .is_some_and(|published| published != focused)
             {
-                platform.system_focus_lapsed = true;
+                // Script saw a system focus change that is not published yet.
+                // The next platform pass publishes it instead of waiting out
+                // the idle interval; this answer is the only thing used.
+                platform.system_focus_lapsed |= !focused;
+                platform.idle_poll_at = None;
             }
             Ok(focused)
         }
@@ -3223,8 +3237,16 @@ mod tests {
             // A loss script observed through hasFocus() that is over before
             // the next poll is still published, as a loss and then a gain.
             system_focus(false);
+            let idle = Some(std::time::Instant::now());
+            state.native_platform.borrow_mut().idle_poll_at = idle;
             assert!(eval(scope, "document.hasFocus()").is_false());
+            // An observed change is not held back by idle pacing; an answer
+            // that agrees with what was published leaves the pacing alone.
+            assert!(state.native_platform.borrow().idle_poll_at.is_none());
             system_focus(true);
+            state.native_platform.borrow_mut().idle_poll_at = idle;
+            assert!(eval(scope, "document.hasFocus()").is_true());
+            assert_eq!(state.native_platform.borrow().idle_poll_at, idle);
             poll(scope, state).unwrap();
             assert_eq!(
                 seen(scope),

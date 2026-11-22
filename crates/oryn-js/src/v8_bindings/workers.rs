@@ -294,11 +294,13 @@ pub(super) fn terminate(state: &V8BindingState, id: u64) -> Result<(), V8Binding
         ) {
             // A lost acknowledgement may follow committed termination. Release
             // is idempotent and cannot affect a successor agent/client identity.
+            // terminate() itself never throws: the client is already
+            // suppressed, and the queued Closed releases it on the next poll.
             client
                 .borrow_mut()
                 .pending
                 .push_back(Pending::new(state, AgentEvent::Closed));
-            return Err(V8BindingError::Allocation("worker termination"));
+            return Ok(());
         }
         client.borrow_mut().connection = None;
     }
@@ -1038,6 +1040,55 @@ mod delivery_tests {
             0
         );
         assert_eq!(transport.polls.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn terminate_does_not_throw_when_agent_teardown_reports_failure() {
+        struct FailingTeardown(Arc<Transport>);
+        impl WorkerTransport for FailingTeardown {
+            fn request(
+                &self,
+                request: AgentServiceRequest,
+            ) -> Result<AgentServiceResponse, WorkerError> {
+                if matches!(request, AgentServiceRequest::Terminate { .. }) {
+                    return Err(WorkerError::new(
+                        "OperationError",
+                        "agent broker cancellation has not drained",
+                    ));
+                }
+                self.0.request(request)
+            }
+        }
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        install_fixture_source(&state);
+        let transport = transport();
+        state.set_message_transport(Arc::new(Messages));
+        state.set_worker_transport(
+            Arc::new(FailingTeardown(transport.clone())),
+            None,
+            Some("https://example.test/".into()),
+        );
+        assert!(
+            eval(
+                scope,
+                "globalThis.worker=new Worker('https://example.test/worker.js');(()=>{try{worker.terminate();worker.terminate();return true}catch(error){return false}})()",
+            )
+            .is_true()
+        );
+        // The client stays suppressed and the retained Closed releases it.
+        assert!(has_pending(&state));
+        poll(scope, &state).unwrap();
+        assert_eq!(transport.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.polls.load(Ordering::SeqCst), 0);
+        assert!(!has_pending(&state));
     }
 
     #[test]

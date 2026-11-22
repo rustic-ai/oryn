@@ -198,9 +198,9 @@ pub(super) fn abort(
             changed
         };
         let platform_changed = {
-            let mut map = state.platform_listeners.borrow_mut();
+            let mut map = state.platform_listeners.borrow_mut_noting();
             let mut changed = false;
-            for entries in map.values_mut() {
+            for ((target, _), entries) in map.iter_mut() {
                 let before = entries.len();
                 entries.retain(|entry| {
                     !entry.signal.as_ref().is_some_and(|signal| {
@@ -211,7 +211,10 @@ pub(super) fn abort(
                                 .is_some_and(|owner| owner.instance_id == signal_owner.instance_id)
                     })
                 });
-                changed |= entries.len() != before;
+                if entries.len() != before {
+                    state.platform_listeners.note(*target);
+                    changed = true;
+                }
             }
             changed
         };

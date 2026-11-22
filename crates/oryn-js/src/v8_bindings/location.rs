@@ -183,7 +183,7 @@ pub(super) fn get<'s>(
     let url = if state.execution_retired() {
         Url::parse("about:blank").expect("static Location fallback")
     } else {
-        state.location_url.borrow().clone()
+        committed_url(state)
     };
     let value = match member {
         "href" => url::quirks::href(&url),
@@ -198,6 +198,23 @@ pub(super) fn get<'s>(
         _ => return Err(error("TypeError")),
     };
     v8_string(scope, value)
+}
+/// HTML: a Location object's url is its relevant Document's URL. A requested
+/// cross-document navigation leaves that URL alone until the loader commits
+/// the next Document; `location_url` already holds the requested target then
+/// and is not what script may observe. Same-document navigations commit
+/// through `commit_location`, which updates both.
+fn committed_url(state: &V8BindingState) -> Url {
+    let committed = state
+        .dom
+        .borrow()
+        .arena()
+        .get(state.document_root())
+        .ok()
+        .and_then(|document| document.document_metadata.as_ref())
+        .and_then(|metadata| metadata.url.as_deref())
+        .and_then(|url| Url::parse(url).ok());
+    committed.unwrap_or_else(|| state.location_url.borrow().clone())
 }
 fn resolve(scope: &mut v8::PinScope, state: &V8BindingState, value: &str) -> Result<Url> {
     // URL parsing uses entry settings. A same-origin function from another
@@ -473,7 +490,7 @@ pub(super) fn set(
     if member != "href" {
         check(scope, state)?;
     }
-    let mut url = state.location_url.borrow().clone();
+    let mut url = committed_url(state);
     match member {
         "href" => url = resolve(scope, state, &value)?,
         "protocol" => {
@@ -607,6 +624,66 @@ mod installation_tests {
             assert!(state.take_location_navigation().is_none());
             assert_eq!(state.location_url.borrow().as_str(), initial);
         }
+    }
+    #[test]
+    fn requested_cross_document_navigation_is_not_observable_before_commit() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(
+            scope,
+            context,
+            Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body>").into_runtime().unwrap(),
+            )),
+            RealmId(324),
+            1,
+        )
+        .unwrap();
+        const COMMITTED: &str = "https://example.test/path?q#hash";
+        state.commit_location(COMMITTED).unwrap();
+        // Every getter keeps reporting the Document's URL while another
+        // document is only requested, whoever requested it.
+        assert!(
+            eval(
+                scope,
+                r#"(()=>{
+                const before=[location.href,location.origin,location.protocol,location.host,
+                    location.hostname,location.port,location.pathname,location.search,
+                    location.hash,String(location),document.URL].join(' ');
+                location.href='https://other.test:8443/requested?secret=1#x';
+                const after=[location.href,location.origin,location.protocol,location.host,
+                    location.hostname,location.port,location.pathname,location.search,
+                    location.hash,String(location),document.URL].join(' ');
+                return before===after&&location.href==='https://example.test/path?q#hash';
+            })()"#
+            )
+            .is_true()
+        );
+        assert_eq!(
+            state.take_location_navigation().unwrap().url,
+            "https://other.test:8443/requested?secret=1#x"
+        );
+        // A component setter starts from the Document's URL, not from the
+        // earlier request.
+        assert!(eval(scope, "location.pathname='/next';location.href").is_string());
+        assert_eq!(
+            state.take_location_navigation().unwrap().url,
+            "https://example.test/next?q#hash"
+        );
+        // The loader's commit is what Location reports next.
+        state
+            .commit_location("https://example.test/next?q#hash")
+            .unwrap();
+        assert!(
+            eval(
+                scope,
+                "location.href==='https://example.test/next?q#hash'&&location.pathname==='/next'"
+            )
+            .is_true()
+        );
     }
     #[test]
     fn javascript_url_pre_navigation_runs_default_policy_and_asks_policy_owner() {

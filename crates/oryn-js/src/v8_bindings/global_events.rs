@@ -440,7 +440,7 @@ fn compile_content_handler<'s>(
     // an error: an error handler can replace/remove this slot reentrantly.
     if let Some(handler) = state
         .platform_listeners
-        .borrow_mut()
+        .borrow_mut_for(GLOBAL_TARGET)
         .get_mut(&(GLOBAL_TARGET, event_type.to_owned()))
         .and_then(|list| list.iter_mut().find(|entry| entry.global_handler))
     {
@@ -505,7 +505,7 @@ pub(super) fn set_handler_value(
 ) {
     state.global_handler_sources.borrow_mut().remove(event_type);
     {
-        let mut listeners = state.platform_listeners.borrow_mut();
+        let mut listeners = state.platform_listeners.borrow_mut_for(GLOBAL_TARGET);
         let list = listeners
             .entry((GLOBAL_TARGET, event_type.into()))
             .or_default();
@@ -754,7 +754,7 @@ impl V8BindingState {
         }
         let mut listener_count = 0;
         {
-            let mut registered = self.platform_listeners.borrow_mut();
+            let mut registered = self.platform_listeners.borrow_mut_for(GLOBAL_TARGET);
             for (event_type, mut entries) in adopted {
                 let list = registered.entry((GLOBAL_TARGET, event_type)).or_default();
                 if list.iter().any(|entry| entry.global_handler) {
@@ -921,7 +921,10 @@ pub(super) fn phase<'s>(
             continue;
         }
         if listener.once
-            && let Some(list) = state.platform_listeners.borrow_mut().get_mut(&key)
+            && let Some(list) = state
+                .platform_listeners
+                .borrow_mut_for(GLOBAL_TARGET)
+                .get_mut(&key)
         {
             list.retain(|entry| entry.registration_id != listener.registration_id);
         }

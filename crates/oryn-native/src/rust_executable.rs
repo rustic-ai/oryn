@@ -16197,6 +16197,32 @@ impl RustExecutableDocument {
                 HostError::Execution("frame-navigation parent DOM is unavailable".into())
             })?;
             self.agent.host.capture_frame_navigation_blob(&href)?;
+            // One record per Location/traversal request of a frame document
+            // that is handed to the frame job with its navigation context.
+            // A frame_navigation_first_take without a context and without
+            // this record before it means the request never reached this
+            // queue. Realm numbers, booleans and the scheme: no URL.
+            crate::native_timing::point(
+                "frame_location_navigation_queued",
+                serde_json::json!({
+                    "parent_realm": owner.parent_realm.0,
+                    "registered_frame_realm": self.frame_realms.values().any(|registered| {
+                        registered.parent_realm == owner.parent_realm
+                            && registered.frame == owner.frame
+                    }),
+                    "scheme": Url::parse(&href)
+                        .map(|url| url.scheme().to_owned())
+                        .unwrap_or_default(),
+                    "replace": replace,
+                    "reload": reload,
+                    "traversal": destination.is_some(),
+                    "script_authority": script_authority.is_some(),
+                    "replaced_pending_context": self
+                        .pending_frame_navigations
+                        .contains_key(&(owner.parent_realm, owner.frame)),
+                    "completion_inferred": false
+                }),
+            );
             self.pending_frame_navigations.insert(
                 (owner.parent_realm, owner.frame),
                 FrameNavigationContext {
@@ -17509,6 +17535,25 @@ impl RustExecutableDocument {
                                 "load_stage": self.frame_attribute_navigation_load_stage(previous),
                                 "load_delayed": load_delayed,
                                 "attribute_replace": attribute_driven && load_delayed,
+                                // What the previous document still has to
+                                // do before its load can be queued, when it
+                                // has no load publication yet (load_stage
+                                // null). Structural counters only.
+                                "previous_construction": self
+                                    .frame_script_preparations
+                                    .iter()
+                                    .find(|owner| owner.load.realm == previous)
+                                    .map(|owner| owner.construction_progress()),
+                                "previous_construction_retrying": self
+                                    .frame_script_preparations
+                                    .iter()
+                                    .any(|owner| {
+                                        owner.load.realm == previous
+                                            && owner.retrying(&self.agent.host)
+                                    }),
+                                "previous_load_queued": self
+                                    .pending_document_loads
+                                    .contains_key(&previous),
                                 // Where a missing context could be: stored
                                 // for this frame under another scheduling
                                 // realm, or not stored by this document at

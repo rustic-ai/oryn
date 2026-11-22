@@ -301,6 +301,14 @@ pub(super) fn operation<'s>(
     let place = record.location.borrow().clone();
     let native = place.dom.borrow().node_iterator(place.id)?;
     let owner = endpoint_owner(scope, &place)?;
+    let filter_key = key(scope, "oryn.iterator.filter")?;
+    if object
+        .get_private(scope, filter_key)
+        .ok_or(V8BindingError::JavaScriptException)?
+        .is_null()
+    {
+        return unfiltered(scope, object, &record, &place, &owner, native, forward);
+    }
     let candidate_id = place.dom.borrow_mut().create_node_iterator(native.root)?;
     let candidate_place = Rc::new(RefCell::new(Location {
         id: candidate_id,
@@ -376,6 +384,60 @@ pub(super) fn operation<'s>(
             return Ok(Some(candidate.into()));
         }
     }
+}
+/// Traverse without a NodeFilter callback. whatToShow is tested natively and
+/// no author code runs, so the tree cannot change under the traversal: the
+/// private candidate cursor that tracks removals during a callback is not
+/// needed, and the reference is committed once, for the accepted node.
+fn unfiltered<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<v8::Object>,
+    record: &Record,
+    place: &Location,
+    owner: &Rc<V8BindingState>,
+    native: oryn_dom::NodeIteratorState,
+    forward: bool,
+) -> Result<Option<v8::Local<'s, v8::Value>>, V8BindingError> {
+    let root = oryn_dom::NodeRef {
+        arena: place.dom.borrow().arena().id(),
+        node: native.root,
+    };
+    let accepted = {
+        let dom = owner.dom.borrow();
+        let (mut node, mut before) = (native.reference, native.before);
+        loop {
+            let next = if forward {
+                if before {
+                    Some(node)
+                } else {
+                    dom.iterator_following_from(root, node, false)?
+                }
+            } else if !before {
+                Some(node)
+            } else {
+                dom.iterator_preceding_from(root, node)?
+            };
+            let Some(next) = next else {
+                break None;
+            };
+            (node, before) = (next, !forward);
+            if record.what & (1 << (traversal_node_type(&dom, next)? - 1)) != 0 {
+                break Some(next);
+            }
+        }
+    };
+    let Some(accepted) = accepted else {
+        return Ok(Some(v8::null(scope).into()));
+    };
+    let reference = wrap_node(scope, owner, accepted)?;
+    let key = key(scope, "oryn.iterator.reference")?;
+    if object.set_private(scope, key, reference.into()) != Some(true) {
+        return Err(V8BindingError::JavaScriptException);
+    }
+    DomRuntime::set_node_iterator_reference_from(
+        &place.dom, place.id, &owner.dom, accepted, !forward,
+    )?;
+    Ok(Some(reference.into()))
 }
 pub(super) struct Prepared {
     records: Vec<(
@@ -728,6 +790,65 @@ mod tests {
             .unwrap()
             .run(scope)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unfiltered_traversal_tests {
+    use super::*;
+    #[test]
+    fn unfiltered_traversal_matches_filtered_and_allocates_no_candidate_cursor() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(
+                "<body><div id='r'>t<span id='a'><!--c--><b id='a1'></b></span><span id='b'><i id='b1'></i></span><span id='c'></span></div></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let source=v8::String::new(scope,r#"(()=>{
+            const check=(v,m)=>{if(!v)throw Error(m)},root=document.getElementById('r'),id=n=>n&&(n.id||n.nodeName);
+            // The same walk with and without a callback, forwards then backwards.
+            for(const what of [NodeFilter.SHOW_ALL,NodeFilter.SHOW_ELEMENT,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_COMMENT,0]){
+                const plain=document.createNodeIterator(root,what),filtered=document.createNodeIterator(root,what,()=>NodeFilter.FILTER_ACCEPT);
+                for(const step of ['nextNode','previousNode'])for(let i=0;i<9;i++){
+                    const a=plain[step](),b=filtered[step]();
+                    check(a===b,what+' '+step+' '+i+': '+id(a)+' vs '+id(b));
+                    check(plain.referenceNode===filtered.referenceNode&&plain.pointerBeforeReferenceNode===filtered.pointerBeforeReferenceNode,what+' state '+step+' '+i);
+                }
+            }
+            const none=document.createNodeIterator(root,0);
+            check(none.nextNode()===null&&none.referenceNode===root&&none.pointerBeforeReferenceNode,'exhausted walk keeps the reference');
+            // Removal retargets a reference the unfiltered walk committed.
+            const b=document.getElementById('b'),b1=document.getElementById('b1'),it=document.createNodeIterator(root);
+            while(it.referenceNode!==b1)it.nextNode();
+            check(!it.pointerBeforeReferenceNode&&it.previousNode()===b1&&it.pointerBeforeReferenceNode,'backed up');
+            b.remove();
+            check(it.referenceNode.id==='c'&&it.pointerBeforeReferenceNode,'following node within root');
+            const last=document.createNodeIterator(root);
+            while(last.nextNode());
+            check(last.referenceNode.id==='c'&&!last.pointerBeforeReferenceNode,'at the end');
+            last.referenceNode.remove();
+            check(last.referenceNode.id==='a1'&&!last.pointerBeforeReferenceNode,'preceding node');
+            globalThis.keep=[it,last,none];
+            return true;
+        })()"#).unwrap();
+        assert!(
+            v8::Script::compile(scope, source, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .is_true()
+        );
+        // Only callback traversals take a private cursor, and each released it.
+        for record in state.node_iterators.borrow().values() {
+            assert!(record.candidate.borrow().is_none());
+        }
     }
 }
 

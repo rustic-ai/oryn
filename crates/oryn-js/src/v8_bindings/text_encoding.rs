@@ -15,9 +15,10 @@ pub(super) struct DecoderRecord {
 pub(super) fn collect(state: &V8BindingState) {
     let ids = std::mem::take(&mut *state.text_encoding_releases.borrow_mut());
     if !ids.is_empty() {
-        let mut objects = state.platform_objects.borrow_mut();
-        let mut wrappers = state.platform_wrappers.borrow_mut();
+        let mut objects = state.platform_objects.borrow_mut_noting();
+        let mut wrappers = state.platform_wrappers.borrow_mut_noting();
         for id in ids {
+            state.platform_objects.note(id);
             objects.remove(&id);
             wrappers.remove(&id);
         }
@@ -159,7 +160,7 @@ pub(super) fn construct<'s>(
             }
         }),
     );
-    state.platform_wrappers.borrow_mut().insert(id, weak);
+    state.platform_wrappers.borrow_mut_for(id).insert(id, weak);
     Ok(())
 }
 
