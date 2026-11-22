@@ -85,6 +85,35 @@ fn flush_autofocus(
     }
     Ok(())
 }
+/// Whether the DOM of this Window records a candidate for any document. Same
+/// origin documents of a page share that DOM, so a false answer on the root
+/// Window means no document of the page that may autofocus has one.
+pub(super) fn autofocus_recorded(state: &V8BindingState) -> bool {
+    state
+        .dom
+        .try_borrow()
+        .is_ok_and(|dom| dom.autofocus_candidates_recorded())
+}
+/// HTML update-the-rendering reveals every document and flushes the autofocus
+/// candidates of the page before it runs the animation frame callbacks of
+/// any document. The host calls this for each document of the page ahead of
+/// the callbacks, so a callback of an embedding document observes the focus
+/// an element of a nested document took in the same rendering step. A
+/// document without a recorded candidate is left untouched; `run` reveals it
+/// in its own turn as before.
+pub(super) fn flush_autofocus_before_callbacks(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<(), V8BindingError> {
+    if !autofocus_pending(state)
+        || !rendering_allowed(state)
+        || !native_platform::rendering_visible(state)?
+        || !reveal(scope, state)?
+    {
+        return Ok(());
+    }
+    flush_autofocus(scope, state)
+}
 
 struct Reveal {
     identity: Rc<()>,

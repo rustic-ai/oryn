@@ -1243,6 +1243,186 @@ async fn selected_action_handoff_preserves_receipt_across_post_redirect_without_
     immediate_selected_frame_action(302).await;
 }
 
+/// Serves a child document whose button navigates its own frame from the
+/// named event handler, and an immediately complete destination.
+struct InputNavigatesFrameBroker {
+    requests: Arc<Mutex<Vec<NetworkRequest>>>,
+}
+impl NetworkBroker for InputNavigatesFrameBroker {
+    fn send(&self, _: NetworkRequest) -> Result<NetworkResponse, NetworkError> {
+        unreachable!("selected frame navigation uses owned operations")
+    }
+    fn start_operation(&self, request: NetworkRequest) -> Result<NetworkOperation, NetworkError> {
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        let id = request.request_id;
+        let source = if request.url.ends_with("/landed") {
+            "<!doctype html><title>Landed</title><body>Complete</body>".to_string()
+        } else {
+            let handler = if request.url.ends_with("/on-down") {
+                "onmousedown"
+            } else {
+                "onclick"
+            };
+            format!(
+                "<!doctype html><title>Child</title><button id=go style='position:fixed;left:0;top:0;width:200px;height:100px' {handler}=\"location.href='/landed'\">Go</button>"
+            )
+        };
+        self.requests.lock().unwrap().push(request);
+        sender.try_send(headers(id, 200, Vec::new())).unwrap();
+        sender
+            .try_send(NetworkEvent::Chunk {
+                request_id: id,
+                bytes: source.into_bytes().into(),
+            })
+            .unwrap();
+        sender.try_send(complete(id)).unwrap();
+        Ok(NetworkOperation {
+            body_demand_pending: Default::default(),
+            prefetched: Default::default(),
+            request_id: id,
+            events,
+            demand: None,
+        })
+    }
+}
+
+/// Runs one WebDriver pointer sequence in a selected child frame through the
+/// page actor, the route Element Click and Perform Actions take. Returns the
+/// command result and the number of destination requests the frame made.
+async fn selected_frame_pointer_sequence(
+    child: &str,
+    actions: &str,
+) -> (Result<(), crate::host::webdriver_script::ScriptError>, usize) {
+    use crate::host::webdriver_script::{
+        AutomationRealmSnapshot, FrameCommand, FrameResponse, ScriptContext, ScriptError,
+        ScriptValue,
+    };
+    use crate::webdriver_actions::{ActionCommand, ActionsRequest};
+    async fn inventory(page: &PageHandle) -> Vec<AutomationRealmSnapshot> {
+        let FrameResponse::Inventory(realms) = page
+            .webdriver_frames(FrameCommand::Inventory)
+            .await
+            .unwrap()
+        else {
+            panic!("frame inventory")
+        };
+        realms
+    }
+    async fn perform(
+        page: &PageHandle,
+        actions: &str,
+        selected: AutomationRealmSnapshot,
+    ) -> Result<(), ScriptError> {
+        let request = ActionsRequest::parse(
+            &ScriptValue::from_json_text(&format!(
+                r#"{{"actions":[{{"id":"mouse","type":"pointer","actions":[{actions}]}}]}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        page.execute_webdriver_actions_in_context(
+            ActionCommand::Perform(request),
+            ScriptContext {
+                selected: Some(selected),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let context = Browser::in_process_with_config(Default::default()).new_context_with_broker(
+        ContextOptions::default(),
+        SharedNetworkBroker::new(InputNavigatesFrameBroker {
+            requests: requests.clone(),
+        }),
+    );
+    let page = context.new_page();
+    page.load_html(
+        "https://input-navigation.test/root",
+        format!(
+            "<!doctype html><title>Root</title><iframe src='https://input-navigation.test/{child}'></iframe>"
+        ),
+    )
+    .await
+    .unwrap();
+    let original = inventory(&page)
+        .await
+        .into_iter()
+        .find(|entry| entry.parent_realm.is_some() && entry.live)
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        perform(&page, actions, original.clone()),
+    )
+    .await
+    .expect("the input command settles when its document is replaced");
+    let landed = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.ends_with("/landed"))
+            .count()
+    };
+    // The handler ran in the original document and its navigation commits.
+    let mut replacement = None;
+    for _ in 0..500 {
+        replacement = inventory(&page)
+            .await
+            .into_iter()
+            .find(|entry| entry.same_navigable_as(&original) && entry.live)
+            .filter(|entry| !entry.same_document_as(&original));
+        if replacement.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let replacement = replacement.expect("the delivered input navigated the selected frame");
+    assert_eq!(replacement.url, "https://input-navigation.test/landed");
+    // The original selection never reaches the replacement document.
+    let stale = perform(&page, actions, original).await.unwrap_err();
+    assert_eq!(stale.code, "no such frame");
+    assert_eq!(landed(), 1, "no input was replayed into the replacement");
+    let count = landed();
+    page.close().await.unwrap();
+    (result, count)
+}
+
+const FRAME_CLICK: &str = r#"{"type":"pointerMove","x":40,"y":30,"duration":0},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn element_click_that_navigates_its_selected_frame_completes_without_error() {
+    // The generated Element Click sequence: the click handler navigates the
+    // frame, and the commit may land before or after the command returns.
+    let (result, landed) = selected_frame_pointer_sequence("on-click", FRAME_CLICK).await;
+    result.unwrap();
+    assert_eq!(landed, 1);
+    // Only a pause is left when the document is replaced: the command stays
+    // pending across actor turns until the commit and then completes.
+    let (result, landed) = selected_frame_pointer_sequence(
+        "on-click",
+        &format!(r#"{FRAME_CLICK},{{"type":"pause","duration":5000}}"#),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(landed, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undelivered_input_still_fails_when_its_selected_frame_navigates() {
+    // The press navigates the frame; the release was never delivered and is
+    // not sent to the replacement document.
+    let (result, landed) = selected_frame_pointer_sequence(
+        "on-down",
+        r#"{"type":"pointerMove","x":40,"y":30,"duration":0},{"type":"pointerDown","button":0},{"type":"pause","duration":5000},{"type":"pointerUp","button":0}"#,
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "no such frame");
+    assert_eq!(error.message, "selected input document changed");
+    assert_eq!(landed, 1);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn page_action_ids_interleave_root_nested_replacement_and_dispatched_error() {
     use crate::host::webdriver_script::{FrameCommand, FrameResponse};

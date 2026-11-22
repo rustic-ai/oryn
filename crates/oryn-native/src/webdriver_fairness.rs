@@ -327,9 +327,9 @@ impl Pending {
                 Ok(None) => Ok(None),
                 result => {
                     let result = result.map(|value| value.expect("completed command owns a value"));
-                    if result.is_err() {
-                        self.cleanup = self.work.take_cleanup();
-                    }
+                    // A sequence settled by the loss of its document can still
+                    // own a paint worker; a finished one otherwise owns none.
+                    self.cleanup = self.work.take_cleanup();
                     self.work.finish(page, result.is_err(), false);
                     let (feedback, receipts) = if matches!(&self.work, Work::Actions(_)) {
                         (
@@ -580,6 +580,8 @@ struct Actions {
     operation: Option<ActionExecution>,
     release: Option<ReleaseExecution>,
     cancel: Option<CancelExecution>,
+    /// The sequence delivered its last input and its document then went away.
+    selected_replaced: bool,
 }
 impl Actions {
     fn new(command: ActionCommand, context: ScriptContext) -> Self {
@@ -596,7 +598,24 @@ impl Actions {
             operation: None,
             release: None,
             cancel: None,
+            selected_replaced: false,
         }
+    }
+    /// WebDriver reports no error when the delivered events of a click or an
+    /// action sequence navigate the selected document or remove its frame.
+    /// Nothing is dispatched after this holds: the command only completes.
+    fn settled_by_document_change(operation: Option<&ActionExecution>, state: &PageState) -> bool {
+        operation.is_some_and(|operation| {
+            state
+                .executable
+                .as_ref()
+                .is_some_and(|page| operation.settled_by_document_change(page))
+        })
+    }
+    fn complete(state: &mut PageState) -> Result<bool, ScriptError> {
+        state.sync_executable_semantics().map_err(script_runtime)?;
+        state.refresh_layout().map_err(script_runtime)?;
+        Ok(true)
     }
     fn poll(
         &mut self,
@@ -630,11 +649,19 @@ impl Actions {
             return Err(ScriptError::retired());
         }
         let selected = self.selected.as_ref().ok_or_else(ScriptError::retired)?;
-        state
+        let context = state
             .executable
             .as_ref()
             .ok_or_else(ScriptError::retired)?
-            .validate_action_context(selected)?;
+            .validate_action_context(selected);
+        if let Err(error) = context {
+            // The document was replaced between two turns of this command.
+            if !Self::settled_by_document_change(self.operation.as_ref(), state) {
+                return Err(error);
+            }
+            self.selected_replaced = true;
+            return Self::complete(state);
+        }
         if self.prepare_paint
             && self.paint.is_none()
             && state
@@ -646,8 +673,16 @@ impl Actions {
             self.paint = Some(Paint::new(state)?);
         }
         if let Some(paint) = self.paint.as_mut() {
-            if !paint.poll(state, selected, cancellation)? {
-                return Ok(false);
+            match paint.poll(state, selected, cancellation) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    if !Self::settled_by_document_change(self.operation.as_ref(), state) {
+                        return Err(error);
+                    }
+                    self.selected_replaced = true;
+                    return Self::complete(state);
+                }
             }
             self.paint_stamp = paint.stamp;
             self.paint = None;
@@ -666,7 +701,13 @@ impl Actions {
         }
         let executable = state.executable.as_mut().ok_or_else(ScriptError::retired)?;
         let done = if let Some(operation) = self.operation.as_mut() {
-            operation.poll(executable, input, Instant::now())?
+            match operation.poll(executable, input, Instant::now()) {
+                Err(_) if operation.settled_by_document_change(executable) => {
+                    self.selected_replaced = true;
+                    true
+                }
+                polled => polled?,
+            }
         } else if let Some(release) = self.release.as_mut() {
             release.poll(executable, input, Instant::now())?
         } else if let Some(cancel) = self.cancel.as_mut() {
@@ -687,28 +728,40 @@ impl Actions {
             .ok_or_else(ScriptError::retired)?
             .publish_drag_feedback_checkpoint()?;
         state.poll_page_tasks().map_err(script_runtime)?;
-        state
+        let context = state
             .executable
             .as_ref()
             .ok_or_else(ScriptError::retired)?
-            .validate_action_context(selected)?;
-        if done {
-            state.sync_executable_semantics().map_err(script_runtime)?;
-            state.refresh_layout().map_err(script_runtime)?;
+            .validate_action_context(selected);
+        if !self.selected_replaced
+            && let Err(error) = context
+        {
+            // The events just delivered navigated the selected document or
+            // removed its frame.
+            if !Self::settled_by_document_change(self.operation.as_ref(), state) {
+                return Err(error);
+            }
+            self.selected_replaced = true;
         }
-        Ok(done)
+        if done || self.selected_replaced {
+            return Self::complete(state);
+        }
+        Ok(false)
     }
     fn finish(&mut self, state: &mut PageState, failed: bool, cancelled: bool) {
         self.paint = None;
-        let interrupted = failed
-            && (cancelled
-                || self.explicit_cancel
-                || self.generation != Some(state.document_generation)
-                || state.executable.as_ref().is_none_or(|page| {
-                    self.selected
-                        .as_ref()
-                        .is_some_and(|selected| page.validate_action_context(selected).is_err())
-                }));
+        // A completed sequence whose document is gone leaves no pointer or
+        // held-input state to carry into the replacement document.
+        let interrupted = self.selected_replaced
+            || (failed
+                && (cancelled
+                    || self.explicit_cancel
+                    || self.generation != Some(state.document_generation)
+                    || state.executable.as_ref().is_none_or(|page| {
+                        self.selected.as_ref().is_some_and(|selected| {
+                            page.validate_action_context(selected).is_err()
+                        })
+                    })));
         if let Some(mut input) = self.input.take() {
             if interrupted {
                 if let Some(page) = state.executable.as_ref() {

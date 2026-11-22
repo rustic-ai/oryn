@@ -9590,6 +9590,31 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
         ) -> Result<(), HostError> {
             let _profile = crate::native_timing::stage("deep.animation_tree");
             let root_identity = self.automation_realm_identity(root);
+            // HTML flushes the autofocus candidates of the page before the
+            // animation frame callbacks of any of its documents. Documents
+            // are visited parent first, so without this pass a callback of
+            // an embedding document ran before a nested document focused its
+            // candidate in the same step. Same origin documents share the
+            // root's DOM, which makes the gate one emptiness test.
+            if self
+                .binding_states
+                .get(&root)
+                .is_some_and(|state| state.native_autofocus_candidates_recorded())
+            {
+                let _close_phase =
+                    crate::ipc_progress::close_admission::phase("animation_tree_autofocus");
+                self.visit_native_document_tree(root, |host, realm| {
+                    if host.realm_is_parked(realm) {
+                        return Ok(());
+                    }
+                    host.flush_document_autofocus_candidates(realm)
+                })?;
+                if self.automation_realm_identity(root) != root_identity
+                    || self.realm_is_parked(root)
+                {
+                    return Ok(());
+                }
+            }
             {
                 let _close_phase =
                     crate::ipc_progress::close_admission::phase("animation_tree_callbacks");
@@ -9639,6 +9664,24 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 oryn_js::v8_bindings::publish_native_animation_samples(scope, &state, rendering_time)
                     .map_err(|error| crate::host::host_execution_error(&error))
             })
+        }
+
+        fn flush_document_autofocus_candidates(
+            &mut self,
+            realm: RealmId,
+        ) -> Result<(), HostError> {
+            let (Some(state), Some(context)) = (
+                self.binding_states.get(&realm).cloned(),
+                self.contexts.get(&realm).cloned(),
+            ) else {
+                return Ok(());
+            };
+            let _deadline = ExecutionDeadline::arm(&self.isolate, self.execution_wall_limit);
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let context = v8::Local::new(handle_scope, &context);
+            let scope = &mut v8::ContextScope::new(handle_scope, context);
+            oryn_js::v8_bindings::flush_native_autofocus_candidates(scope, &state)
+                .map_err(|error| crate::host::host_execution_error(&error))
         }
 
         fn run_document_animation_frames(
@@ -22186,6 +22229,48 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             host.run_native_animation_frame_tree(RealmId(0), Instant::now())
                 .unwrap();
             assert_eq!(host.evaluate_string("trace.join(',')").unwrap(), "root");
+        }
+
+        #[test]
+        fn nested_document_autofocus_is_flushed_before_embedder_frame_callbacks() {
+            let mut host = host();
+            let dom = Rc::new(RefCell::new(
+                oryn_dom::html::parse("<body></body>")
+                    .into_runtime()
+                    .unwrap(),
+            ));
+            host.install_dom(dom, 1).unwrap();
+            // The candidate is in the nested document; the callback belongs
+            // to the embedding document, which the tree visits first.
+            host.execute("globalThis.trace=[];globalThis.frame=document.createElement('iframe');document.body.append(frame);const inner=frame.contentDocument;if(!inner.body){if(!inner.documentElement)inner.append(inner.createElement('html'));inner.documentElement.append(inner.createElement('body'))}globalThis.field=inner.createElement('input');field.autofocus=true;field.addEventListener('focus',()=>trace.push('focus'));inner.body.append(field);requestAnimationFrame(()=>trace.push('callback:'+(document.activeElement===frame)+':'+(inner.activeElement===field)))").unwrap();
+            host.adopt_created_realms();
+            assert!(
+                host.binding_states
+                    .get(&RealmId(0))
+                    .unwrap()
+                    .native_autofocus_candidates_recorded()
+            );
+            host.run_native_animation_frame_tree(RealmId(0), Instant::now())
+                .unwrap();
+            host.activate_realm(RealmId(0)).unwrap();
+            assert_eq!(
+                host.evaluate_string("trace.join(',')").unwrap(),
+                "focus,callback:true:true"
+            );
+            // The flush consumed the page's candidates: a later step has no
+            // autofocus pass and the callbacks run as before.
+            assert!(
+                !host
+                    .binding_states
+                    .get(&RealmId(0))
+                    .unwrap()
+                    .native_autofocus_candidates_recorded()
+            );
+            host.execute("trace=[];requestAnimationFrame(()=>trace.push('next'))")
+                .unwrap();
+            host.run_native_animation_frame_tree(RealmId(0), Instant::now())
+                .unwrap();
+            assert_eq!(host.evaluate_string("trace.join(',')").unwrap(), "next");
         }
 
         #[test]

@@ -3975,6 +3975,11 @@ impl V8BindingState {
     pub fn next_rendering_delay(&self) -> Option<std::time::Duration> {
         animation_frames::delay(self)
     }
+    /// Whether this Window's DOM records an autofocus candidate for any of
+    /// its documents; see `flush_native_autofocus_candidates`.
+    pub fn native_autofocus_candidates_recorded(&self) -> bool {
+        animation_frames::autofocus_recorded(self)
+    }
     pub fn document_rendering_allowed(&self) -> bool {
         animation_frames::rendering_allowed(self)
     }
@@ -49844,6 +49849,17 @@ pub fn run_native_animation_frames(
 ) -> Result<(), V8BindingError> {
     let _retained_scope = state.enter_retained_allocation(scope)?;
     animation_frames::run_with_callback_checkpoint(scope, state, rendering_time, after_callback)
+}
+
+/// The reveal and autofocus steps of a rendering step for one document, run
+/// for every document of a page before the animation frame callbacks of any.
+/// Does nothing for a document without a recorded autofocus candidate.
+pub fn flush_native_autofocus_candidates(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+) -> Result<(), V8BindingError> {
+    let _retained_scope = state.enter_retained_allocation(scope)?;
+    animation_frames::flush_autofocus_before_callbacks(scope, state)
 }
 
 /// Host steps of the microtask checkpoint that ends one animation frame

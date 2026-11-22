@@ -59,6 +59,12 @@ impl DomRuntime {
         self.autofocus_processed.contains(&document)
     }
 
+    /// Whether a candidate is recorded for any document of this runtime.
+    /// One emptiness test; it does not say which document would flush it.
+    pub fn autofocus_candidates_recorded(&self) -> bool {
+        !self.autofocus_candidates.is_empty()
+    }
+
     /// Set the document's autofocus processed flag and empty its candidates.
     /// Later insertions into this document record nothing.
     pub fn set_autofocus_processed(&mut self, document: NodeId) {
@@ -123,6 +129,7 @@ mod tests {
         let detached = dom.create_element("input");
         dom.set_attribute(detached, "autofocus", "").unwrap();
         assert!(dom.autofocus_candidates.is_empty());
+        assert!(!dom.autofocus_candidates_recorded());
         assert!(!dom.has_autofocus_candidates(document));
         assert!(dom.take_autofocus_candidates(document).is_empty());
     }
@@ -137,6 +144,7 @@ mod tests {
         let a = dom.find_by_id("a").unwrap();
         let b = dom.find_by_id("b").unwrap();
         assert_eq!(dom.autofocus_candidates, vec![a, b]);
+        assert!(dom.autofocus_candidates_recorded());
         assert!(dom.has_autofocus_candidates(document));
         // A subtree insertion records its autofocus descendants.
         let wrapper = dom.create_element("div");
