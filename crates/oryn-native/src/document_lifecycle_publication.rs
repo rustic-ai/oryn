@@ -168,6 +168,23 @@ impl RustExecutableDocument {
                 self.document_load_barrier(realm)
             })
     }
+    /// Whether the realm's document is still being parsed: its readiness is
+    /// "loading" until the parser reaches the end of its input.
+    fn document_parser_active(&self, realm: RealmId) -> bool {
+        let Some((document, _, _, true)) = self.agent.host.automation_realm_identity(realm) else {
+            return false;
+        };
+        self.agent.host.automation_dom(realm).is_some_and(|dom| {
+            let dom = dom.borrow();
+            dom.arena()
+                .get(document)
+                .ok()
+                .and_then(|node| node.document_metadata.as_ref())
+                .is_some_and(|metadata| {
+                    metadata.ready_state == oryn_dom::DocumentReadyState::Loading
+                })
+        })
+    }
     pub(super) fn queue_document_load(&mut self, realm: RealmId) -> Result<(), HostError> {
         if self.agent.host.realm_document_load_stopped(realm) {
             return Ok(());
@@ -614,12 +631,23 @@ impl RustExecutableDocument {
                     // queued from here on (a reply) stays behind the load.
                     // Each handler can retire this document or delay its
                     // load again: the loop rechecks both.
+                    //
+                    // A target whose parser has not reached the end is left
+                    // out. Its parser hands over one script per page task, so
+                    // a script that follows this frame's element in input
+                    // that was already available has not run yet, although
+                    // HTML runs it in the parser task that precedes every
+                    // task this document queues. A message run here would
+                    // reach the target before the handler such a script
+                    // installs and be lost. It stays queued for the page's
+                    // task turn, as every message did before this step.
                     let barrier = pending.message_barrier.get().unwrap_or_else(|| {
                         let barrier = oryn_js::v8_bindings::window_messages::next_sequence();
                         pending.message_barrier.set(Some(barrier));
                         barrier
                     });
-                    let page_realms = self.agent.host.active_root_realm_ids();
+                    let mut page_realms = self.agent.host.active_root_realm_ids();
+                    page_realms.retain(|target| !self.document_parser_active(*target));
                     if self
                         .agent
                         .host
@@ -1021,6 +1049,67 @@ mod tests {
             "message:first,load",
             "{}",
             publication_state(&page, child)
+        );
+    }
+    #[test]
+    fn window_load_leaves_posted_messages_queued_for_a_parsing_target() {
+        let mut page =
+            RustExecutableDocument::load("<iframe srcdoc='<p>child</p>'></iframe>").unwrap();
+        let parent = page.top_realm;
+        let child = *page.frame_realms.keys().next().unwrap();
+        // The parent is still being parsed: the script that installs its
+        // message handler follows the frame element and has not run yet.
+        page.agent.host.activate_realm(parent).unwrap();
+        page.agent
+            .host
+            .set_document_readiness(oryn_dom::DocumentReadyState::Loading)
+            .unwrap();
+        page.agent.host.execute("globalThis.order=[]").unwrap();
+        reset(&mut page, child);
+        page.agent
+            .host
+            .execute(
+                "addEventListener('DOMContentLoaded',()=>parent.postMessage('loaded','*'));addEventListener('load',()=>parent.order.push('load'));addEventListener('message',event=>parent.postMessage('reply:'+event.data,'*'))",
+            )
+            .unwrap();
+        page.queue_document_load(child).unwrap();
+        prepare_images(&mut page, child);
+        resume(&mut page);
+        page.agent.host.activate_realm(parent).unwrap();
+        // The frame's load is not held, and its message was not run in a
+        // document that could not have installed a handler yet.
+        assert_eq!(
+            page.agent.host.evaluate_string("order.join(',')").unwrap(),
+            "load",
+            "{}",
+            publication_state(&page, child)
+        );
+        assert_eq!(
+            page.agent
+                .host
+                .oldest_deliverable_window_message()
+                .map(|(_, realm)| realm),
+            Some(parent)
+        );
+        // The parser reaches the later script; the page's task turn then
+        // runs the message, the parent's answer and the frame's reply.
+        page.agent
+            .host
+            .execute(
+                "addEventListener('message',event=>{order.push('message:'+event.data);if(event.data==='loaded')frames[0].postMessage('ping','*')})",
+            )
+            .unwrap();
+        page.agent
+            .host
+            .set_document_readiness(oryn_dom::DocumentReadyState::Interactive)
+            .unwrap();
+        for _ in 0..4 {
+            page.agent.host.drain_scheduled_timers(false).unwrap();
+        }
+        page.agent.host.activate_realm(parent).unwrap();
+        assert_eq!(
+            page.agent.host.evaluate_string("order.join(',')").unwrap(),
+            "load,message:loaded,message:reply:ping"
         );
     }
     #[test]
