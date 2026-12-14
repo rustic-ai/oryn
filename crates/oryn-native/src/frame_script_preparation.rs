@@ -1960,6 +1960,16 @@ impl FrameScriptPreparation {
                         }
                     )
                 });
+            // A frame element only schedules its navigation; nothing in this
+            // document waits for it and no author code runs for it here.
+            let frames_only = !no_events
+                && events.iter().all(|event| {
+                    matches!(
+                        event,
+                        html::ParserEvent::FrameDiscovered { .. }
+                            | html::ParserEvent::FrameLocalDocument { .. }
+                    )
+                });
             // Transfer every consumed tokenizer event before touching wrappers,
             // resource admission, or author callbacks. Retrying publication
             // resumes this queue and never tokenizes the consumed prefix again.
@@ -2010,6 +2020,27 @@ impl FrameScriptPreparation {
                         && parser.input.is_empty()
                         && !parser.parser.has_input()
                         && !parser.parser.pending_events()
+                })
+            {
+                return Ok(Some(progress.consumed_bytes));
+            }
+            // An HTML parser does not yield at a frame element: the input
+            // that follows it and is already retained (or the end of an
+            // input that has already ended) belongs to this parser task.
+            // Stopping here left the document "loading" with its tail
+            // unread while the frame it had just inserted loaded and its
+            // messages ran, so a navigation started by such a message found
+            // this document not completely loaded and replaced its session
+            // history entry. Scripts and style sheets keep their boundary;
+            // the caller's byte and iteration budgets still apply.
+            if frames_only
+                && self.live(&page.agent.host)
+                && self.ordered.is_empty()
+                && self.parser_events.is_empty()
+                && self.live_parser.as_ref().is_some_and(|parser| {
+                    !parser.input.is_empty()
+                        || parser.parser.has_input()
+                        || parser.source.finished()
                 })
             {
                 return Ok(Some(progress.consumed_bytes));
@@ -3615,10 +3646,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unclosed_author_stream_does_not_hide_retained_network_script_work() {
-        let mut page=RustExecutableDocument::load(r#"<iframe id=child srcdoc='<body>initial'></iframe><script>
+        let mut page=RustExecutableDocument::load(r#"<script>globalThis.openChild=()=>{
             const child=document.getElementById('child').contentDocument;
             child.open();child.write('<body>unclosed');
-        </script><iframe id=sibling srcdoc='<script>parent.healthySibling=true</script>'></iframe>"#).unwrap();
+        };</script><iframe id=child srcdoc="<body>initial<script>addEventListener('DOMContentLoaded',()=>parent.openChild())</script>"></iframe><iframe id=sibling srcdoc='<script>parent.healthySibling=true</script>'></iframe>"#).unwrap();
         assert!(!page.document_load_complete());
         assert!(!page.construction_pending());
         assert_eq!(
@@ -5090,10 +5121,10 @@ mod tests {
     #[test]
     fn passive_author_input_does_not_hide_deferred_preparation_or_execute_it_early() {
         let mut page = RustExecutableDocument::load(
-            r#"<iframe id=child srcdoc='<body>initial'></iframe><script>
+            r#"<script>globalThis.openChild=()=>{
             const child=document.getElementById('child').contentDocument;
             child.open();child.write('<body>unclosed');
-        </script>"#,
+        };</script><iframe id=child srcdoc="<body>initial<script>addEventListener('DOMContentLoaded',()=>parent.openChild())</script>"></iframe>"#,
         )
         .unwrap();
         assert!(!page.construction_pending());
@@ -6454,6 +6485,82 @@ mod streamed_xml_input_tests {
                 .evaluate_string("String(independent)")
                 .unwrap(),
             "7"
+        );
+    }
+    #[test]
+    fn html_parser_reads_retained_input_after_a_frame_element_in_the_same_parser_turn() {
+        struct Input {
+            sent: bool,
+            release: Rc<std::cell::Cell<bool>>,
+            turn: Rc<std::cell::Cell<u32>>,
+            chunk_turn: Rc<std::cell::Cell<Option<u32>>>,
+            end_turn: Rc<std::cell::Cell<Option<u32>>>,
+        }
+        impl crate::host::DocumentInput for Input {
+            fn poll_next(&mut self) -> std::task::Poll<Option<Result<String, HostError>>> {
+                if !self.release.get() {
+                    return std::task::Poll::Pending;
+                }
+                if !self.sent {
+                    self.sent = true;
+                    self.chunk_turn.set(Some(self.turn.get()));
+                    return std::task::Poll::Ready(Some(Ok(
+                        "<!doctype html><iframe srcdoc='<p>child</p>'></iframe><p id=tail>tail</p>"
+                            .into(),
+                    )));
+                }
+                if self.end_turn.get().is_none() {
+                    self.end_turn.set(Some(self.turn.get()));
+                }
+                std::task::Poll::Ready(None)
+            }
+            fn finished(&self) -> bool {
+                self.sent
+            }
+        }
+        let release = Rc::new(std::cell::Cell::new(false));
+        let turn = Rc::new(std::cell::Cell::new(0u32));
+        let chunk_turn = Rc::new(std::cell::Cell::new(None));
+        let end_turn = Rc::new(std::cell::Cell::new(None));
+        let stream = crate::host::DocumentStream {
+            content_language: None,
+            chunks: Box::new(Input {
+                sent: false,
+                release: release.clone(),
+                turn: turn.clone(),
+                chunk_turn: chunk_turn.clone(),
+                end_turn: end_turn.clone(),
+            }),
+            content_type: Some("text/html".into()),
+            encoding: Default::default(),
+        };
+        let mut page = RustExecutableDocument::load_stream_with_limits(
+            stream,
+            &BTreeMap::new(),
+            None,
+            Some(Url::parse("https://example.test/stream.html").unwrap()),
+            64 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        release.set(true);
+        for step in 1..=16u32 {
+            turn.set(step);
+            page.resume_pending_parser_step().unwrap();
+            if end_turn.get().is_some() {
+                break;
+            }
+        }
+        let chunk: u32 = chunk_turn.get().expect("chunk taken");
+        let end: u32 = end_turn.get().expect("end of input taken");
+        assert_eq!(
+            end, chunk,
+            "the input after a frame element is read in the parser turn that inserted the frame"
+        );
+        assert_eq!(
+            page.evaluate("String(document.getElementById('tail')!==null)")
+                .unwrap(),
+            "true"
         );
     }
     #[test]

@@ -224,6 +224,7 @@ impl DocumentReadyState {
 /// browser parent; author properties and URL strings cannot grant its authority.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DocumentProvenance {
+    #[serde(with = "provenance_capability_wire")]
     pub capability: Vec<u8>,
     pub origin: String,
     pub origin_key: String,
@@ -235,6 +236,154 @@ impl std::fmt::Debug for DocumentProvenance {
             .field("origin", &self.origin)
             .field("inert", &self.inert)
             .finish_non_exhaustive()
+    }
+}
+
+/// Serialized form of [`DocumentProvenance::capability`]: hexadecimal text.
+/// The derived form of a `Vec<u8>` is a JSON array with one decimal number
+/// per byte, three to four characters each, so a capability of a few
+/// kilobytes became a message larger than one local socket buffer every time
+/// a document's provenance crossed a process boundary. Only the encoding of
+/// the bytes changes: they are still opaque here and still authenticated by
+/// the parent that sealed them. The array form is still read.
+mod provenance_capability_wire {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    pub(super) fn encode(bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+            text.push(char::from(DIGITS[usize::from(byte & 15)]));
+        }
+        text
+    }
+
+    fn digit(character: u8) -> Option<u8> {
+        match character {
+            b'0'..=b'9' => Some(character - b'0'),
+            b'a'..=b'f' => Some(character - b'a' + 10),
+            b'A'..=b'F' => Some(character - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
+        let text = text.as_bytes();
+        if !text.len().is_multiple_of(2) {
+            return None;
+        }
+        text.chunks_exact(2)
+            .map(|pair| Some((digit(pair[0])? << 4) | digit(pair[1])?))
+            .collect()
+    }
+
+    #[allow(clippy::ptr_arg)]
+    pub(super) fn serialize<S: serde::Serializer>(
+        bytes: &Vec<u8>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    struct Capability;
+    impl<'de> serde::de::Visitor<'de> for Capability {
+        type Value = Vec<u8>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("hexadecimal text or an array of bytes")
+        }
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            decode(text).ok_or_else(|| E::custom("invalid hexadecimal capability"))
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Vec<u8>, A::Error> {
+            // No size hint is trusted for the allocation.
+            let mut bytes = Vec::new();
+            while let Some(byte) = sequence.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_any(Capability)
+    }
+}
+
+#[cfg(test)]
+mod provenance_capability_wire_tests {
+    use super::*;
+
+    fn provenance(capability: Vec<u8>) -> DocumentProvenance {
+        DocumentProvenance {
+            capability,
+            origin: "https://source.test".into(),
+            origin_key: "tuple:https://source.test".into(),
+            inert: false,
+        }
+    }
+
+    #[test]
+    fn capability_is_hexadecimal_text_and_round_trips_every_byte() {
+        let source = provenance((0..=255).collect());
+        let value = serde_json::to_value(&source).unwrap();
+        let text = value["capability"].as_str().unwrap();
+        assert_eq!(text.len(), 512);
+        assert!(text.starts_with("000102") && text.ends_with("fdfeff"));
+        assert_eq!(value["origin"], "https://source.test");
+        assert_eq!(value["inert"], false);
+        let wire = serde_json::to_vec(&source).unwrap();
+        assert!(wire.len() < 512 + 128, "{}", wire.len());
+        assert_eq!(
+            serde_json::from_slice::<DocumentProvenance>(&wire).unwrap(),
+            source
+        );
+        assert_eq!(
+            serde_json::from_value::<DocumentProvenance>(value).unwrap(),
+            source
+        );
+        let empty = provenance(Vec::new());
+        assert_eq!(
+            serde_json::from_slice::<DocumentProvenance>(&serde_json::to_vec(&empty).unwrap())
+                .unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn capability_reads_the_array_form_and_upper_case_and_rejects_other_text() {
+        let read = |capability: serde_json::Value| {
+            serde_json::from_value::<DocumentProvenance>(serde_json::json!({
+                "capability": capability,
+                "origin": "https://source.test",
+                "origin_key": "tuple:https://source.test",
+                "inert": false,
+            }))
+        };
+        assert_eq!(
+            read(serde_json::json!([0, 7, 255])).unwrap(),
+            provenance(vec![0, 7, 255])
+        );
+        assert_eq!(
+            read(serde_json::json!("0007Ff")).unwrap(),
+            provenance(vec![0, 7, 255])
+        );
+        for invalid in [
+            serde_json::json!("0"),
+            serde_json::json!("0g"),
+            serde_json::json!("00 7"),
+            serde_json::json!("\u{e9}00"),
+            serde_json::json!([256]),
+            serde_json::json!([-1]),
+            serde_json::json!(7),
+            serde_json::json!(null),
+        ] {
+            assert!(read(invalid.clone()).is_err(), "{invalid}");
+        }
     }
 }
 
@@ -2671,15 +2820,25 @@ impl DomRuntime {
 
     /// SVG href takes precedence over the legacy XLink href, including an
     /// explicitly empty href. HTML scripts use only their null-namespace src.
+    ///
+    /// The value has its leading and trailing ASCII whitespace removed, so
+    /// an attribute of only whitespace is the empty source whose preparation
+    /// fails, instead of a URL that resolves to the document itself. The
+    /// HTML text tests the attribute value as written; Chromium and WebKit
+    /// strip it first and web-platform-tests require that. URL parsing
+    /// removes the same characters, so no other source changes.
     pub fn script_external_source(&self, node: NodeId) -> Result<Option<&str>, DomError> {
-        if self.is_element(node, "http://www.w3.org/2000/svg", "script") {
-            if let Some(value) = self.attribute_in_null_namespace(node, "href")? {
-                return Ok(Some(value));
+        let value = if self.is_element(node, "http://www.w3.org/2000/svg", "script") {
+            match self.attribute_in_null_namespace(node, "href")? {
+                Some(value) => Some(value),
+                None => self.attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")?,
             }
-            self.attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")
         } else {
-            self.attribute_in_null_namespace(node, "src")
-        }
+            self.attribute_in_null_namespace(node, "src")?
+        };
+        Ok(value.map(|value| {
+            value.trim_matches(|character| matches!(character, '\t' | '\n' | '\x0C' | '\r' | ' '))
+        }))
     }
 
     /// The `language` content attribute as script preparation may use it.

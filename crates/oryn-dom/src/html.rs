@@ -3610,6 +3610,15 @@ mod parser_script_document_tests {
         assert_eq!(dom.script_external_source(svg).unwrap(), Some(""));
         dom.remove_attribute_ns(svg, None, "href").unwrap();
         assert_eq!(dom.script_external_source(svg).unwrap(), Some("legacy.js"));
+        // Only ASCII whitespace is an empty source, not the document URL.
+        dom.set_attribute(html, "src", " \t\n\x0C\r ").unwrap();
+        assert_eq!(dom.script_external_source(html).unwrap(), Some(""));
+        dom.set_attribute(html, "src", "\n html.js ").unwrap();
+        assert_eq!(dom.script_external_source(html).unwrap(), Some("html.js"));
+        dom.set_attribute(html, "src", "\u{a0}").unwrap();
+        assert_eq!(dom.script_external_source(html).unwrap(), Some("\u{a0}"));
+        dom.set_attribute(svg, "href", "   ").unwrap();
+        assert_eq!(dom.script_external_source(svg).unwrap(), Some(""));
     }
 
     #[test]

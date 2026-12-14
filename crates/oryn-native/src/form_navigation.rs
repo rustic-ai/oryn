@@ -28,8 +28,57 @@ struct Snapshot {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Sealed {
+    #[serde(with = "sealed_payload_text")]
     payload: Vec<u8>,
     mac: [u8; 32],
+}
+/// The payload of a sealed token is written as base64 text. The derived form
+/// of a `Vec<u8>` is a JSON array with one decimal number per byte, which
+/// made every token three to four times the size of what it authenticates,
+/// and the token is then carried as bytes inside another JSON message. The
+/// MAC is computed over the payload bytes, as before; this changes only how
+/// the envelope spells them. The array form is still read.
+mod sealed_payload_text {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    #[allow(clippy::ptr_arg)]
+    pub(super) fn serialize<S: serde::Serializer>(
+        payload: &Vec<u8>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(payload))
+    }
+
+    struct Payload;
+    impl<'de> serde::de::Visitor<'de> for Payload {
+        type Value = Vec<u8>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("base64 text or an array of bytes")
+        }
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            STANDARD
+                .decode(text)
+                .map_err(|_| E::custom("invalid sealed payload text"))
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Vec<u8>, A::Error> {
+            // No size hint is trusted for the allocation; the caller has
+            // already bounded the token this is read from.
+            let mut payload = Vec::new();
+            while let Some(byte) = sequence.next_element::<u8>()? {
+                payload.push(byte);
+            }
+            Ok(payload)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_any(Payload)
+    }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ScriptSnapshot {
@@ -2623,6 +2672,115 @@ mod document_provenance_tests {
         let inert = context
             .derive_inert_document_source(page, &snapshot, "https://source.test/next")
             .unwrap();
+        assert!(
+            context
+                .live_document_fetch_source(page, &creator, &inert)
+                .is_err()
+        );
+    }
+    #[test]
+    fn document_source_stays_compact_on_the_wire_and_the_array_form_still_opens() {
+        let context = Browser::new().new_context();
+        let page = context.new_page().page_id();
+        context
+            .install_document_security(
+                page,
+                "https://source.test/start".into(),
+                &[
+                    ("content-type".into(), "text/html; charset=utf-8".into()),
+                    ("server".into(), "BaseHTTP/0.6 Python/3.12.4".into()),
+                    ("date".into(), "Sun, 22 Nov 2026 17:13:00 GMT".into()),
+                    ("content-length".into(), "618".into()),
+                ],
+            )
+            .unwrap();
+        context
+            .handle_message_wire(
+                page,
+                MessageRequest::RegisterRootDocument {
+                    document_generation: 1,
+                    stream_epoch: 0,
+                },
+            )
+            .unwrap();
+        let creator = Creator::Window {
+            target: WindowTarget::Root,
+            document_generation: 1,
+            stream_epoch: 0,
+        };
+        let source = context
+            .capture_document_source(page, creator.clone(), "https://source.test/start", "origin")
+            .unwrap();
+        let inert = context
+            .derive_inert_document_source(page, &source, "about:blank")
+            .unwrap();
+        for provenance in [&source, &inert] {
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&provenance.capability).unwrap();
+            assert!(envelope["payload"].is_string());
+            let sealed: Sealed = serde_json::from_slice(&provenance.capability).unwrap();
+            // The token is the payload as base64 plus the MAC; the message
+            // carries the token as hexadecimal text. Both were one decimal
+            // number per byte: about thirteen times the payload.
+            assert!(provenance.capability.len() < sealed.payload.len() * 3 / 2 + 256);
+            let wire = serde_json::to_vec(provenance).unwrap();
+            assert!(
+                wire.len() < sealed.payload.len() * 3 + 1024,
+                "{} bytes for a payload of {}",
+                wire.len(),
+                sealed.payload.len()
+            );
+            // One local socket buffer (8192 bytes on macOS) holds it.
+            assert!(wire.len() < 8192, "{}", wire.len());
+            let received: oryn_dom::DocumentProvenance = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(&received, provenance);
+            // A token whose envelope spells the same payload as an array
+            // carries the same MAC and opens to the same document.
+            let mut array = provenance.clone();
+            array.capability = serde_json::to_vec(&serde_json::json!({
+                "payload": sealed.payload,
+                "mac": sealed.mac,
+            }))
+            .unwrap();
+            assert!(array.capability.len() > provenance.capability.len() * 3 / 2);
+            assert_eq!(
+                context
+                    .document_source_domain_identity(page, &array)
+                    .unwrap()
+                    .security_token_key(),
+                context
+                    .document_source_domain_identity(page, provenance)
+                    .unwrap()
+                    .security_token_key()
+            );
+            // One changed payload byte fails the MAC in either spelling.
+            let mut payload = sealed.payload.clone();
+            payload[0] ^= 1;
+            for forged in [
+                serde_json::json!({"payload": payload, "mac": sealed.mac}),
+                serde_json::json!({
+                    "payload": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &payload,
+                    ),
+                    "mac": sealed.mac,
+                }),
+                serde_json::json!({"payload": "not base64!", "mac": sealed.mac}),
+            ] {
+                let mut forged_source = provenance.clone();
+                forged_source.capability = serde_json::to_vec(&forged).unwrap();
+                assert!(
+                    context
+                        .document_source_domain_identity(page, &forged_source)
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            context
+                .live_document_fetch_source(page, &creator, &source)
+                .is_ok()
+        );
         assert!(
             context
                 .live_document_fetch_source(page, &creator, &inert)

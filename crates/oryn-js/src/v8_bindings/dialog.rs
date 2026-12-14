@@ -20,6 +20,8 @@ pub(super) struct Job {
     event: Option<retained_dom_event::Event>,
     focus: Option<retained_focus::Transition>,
     previous: Option<NodeId>,
+    /// The dialog was modal when this job closed it.
+    modal: bool,
     changed: bool,
 }
 impl Job {
@@ -51,6 +53,7 @@ impl Job {
             event: None,
             focus: None,
             previous: None,
+            modal: false,
             changed: false,
         })
     }
@@ -184,9 +187,12 @@ impl Job {
                         .borrow()
                         .attribute_in_null_namespace(self.node, "open")?
                         .is_some();
+                    // A beforetoggle listener may have opened the dialog, removed
+                    // it or shown it as a popover: showModal() then returns.
                     if open == opening
                         || self.action == Action::ShowModal
                             && (!self.owner.dom.borrow().is_connected(self.node)?
+                                || self.owner.dom.borrow().is_popover_open(self.node)
                                 || self.owner.execution_retired())
                     {
                         self.phase = 9;
@@ -211,8 +217,18 @@ impl Job {
                                 .borrow_mut()
                                 .set_top_layer_source(self.node, self.source);
                         }
+                        // The dialog's previously focused element, modal or not.
+                        if let Ok(mut registry) = self.owner.dialogs.try_borrow_mut() {
+                            registry.remember_previous(self.node, self.previous);
+                        }
                     } else {
+                        if let Ok(mut registry) = self.owner.dialogs.try_borrow_mut()
+                            && let Some(previous) = registry.take_previous(self.node)
+                        {
+                            self.previous = Some(previous);
+                        }
                         let mut dom = self.owner.dom.borrow_mut();
+                        self.modal = dom.is_modal_dialog(self.node);
                         if let Some(value) = self.value.take() {
                             dom.arena_mut().get_mut(self.node)?.rare.dialog_return_value = value;
                         }
@@ -225,6 +241,15 @@ impl Job {
                 }
                 4 => {
                     if self.focus.is_none() {
+                        // The focus delegate is chosen among rendered elements:
+                        // the last layout still has the closed dialog and its
+                        // subtree as not rendered.
+                        if opening
+                            && self.document == self.owner.document_root()
+                            && self.owner.dom.borrow().is_connected(self.node)?
+                        {
+                            refresh_layout_in_scope(scope, &self.owner)?;
+                        }
                         let target = if opening {
                             let dom = self.owner.dom.borrow();
                             let nodes = dom.flat_tree_elements(self.node)?;
@@ -238,8 +263,15 @@ impl Job {
                                         .is_some()
                                 })
                                 .or_else(|| {
+                                    // The delegate is a descendant; the dialog
+                                    // itself is only the last resort below.
                                     nodes.iter().map(|entry| entry.0).find(|node| {
-                                        focus_navigation::eligible_for(&self.owner, *node, false)
+                                        *node != self.node
+                                            && focus_navigation::eligible_for(
+                                                &self.owner,
+                                                *node,
+                                                false,
+                                            )
                                             .unwrap_or(false)
                                     })
                                 })
@@ -255,11 +287,19 @@ impl Job {
                                 }
                                 cursor = dom.flat_tree_parent(node)?;
                             }
-                            self.previous.filter(|_| inside)
+                            // A modal dialog always gives the focus back; any
+                            // other one only while the focus is inside it.
+                            self.previous.filter(|_| inside || self.modal)
                         };
+                        // The remembered element may be gone by now.
                         if let Some(target) = target
-                            && self.owner.dom.borrow().is_connected(target)?
-                            && !self.owner.dom.borrow().is_inert(target)?
+                            && self
+                                .owner
+                                .dom
+                                .borrow()
+                                .is_connected(target)
+                                .unwrap_or(false)
+                            && !self.owner.dom.borrow().is_inert(target).unwrap_or(true)
                         {
                             self.focus =
                                 Some(retained_focus::Transition::new(&self.owner, Some(target))?);
@@ -296,7 +336,7 @@ impl Job {
                     self.phase = 5;
                 }
                 5 => {
-                    top_layer::queue(
+                    top_layer::queue_dialog(
                         scope,
                         &self.owner,
                         self.node,
@@ -351,6 +391,26 @@ pub(super) struct Registry {
     queue: VecDeque<Job>,
     retry: Option<Instant>,
     polling: bool,
+    /// Open dialog and the element that had the focus when it was shown.
+    previous: Vec<(NodeId, NodeId)>,
+}
+impl Registry {
+    fn remember_previous(&mut self, dialog: NodeId, element: Option<NodeId>) {
+        self.previous.retain(|entry| entry.0 != dialog);
+        let Some(element) = element else {
+            return;
+        };
+        if self.previous.len() >= 256 {
+            self.previous.remove(0);
+        }
+        if self.previous.try_reserve(1).is_ok() {
+            self.previous.push((dialog, element));
+        }
+    }
+    fn take_previous(&mut self, dialog: NodeId) -> Option<NodeId> {
+        let index = self.previous.iter().position(|entry| entry.0 == dialog)?;
+        Some(self.previous.remove(index).1)
+    }
 }
 pub(super) fn invoke(
     scope: &mut v8::PinScope,
@@ -432,8 +492,19 @@ pub(super) fn poll(
         }
     }
 }
+/// The dialog was closed outside a [`Job`]: its remembered element is used
+/// by that path or not at all.
+pub(super) fn forget_previous(state: &V8BindingState, node: NodeId) {
+    if let Ok(mut registry) = state.dialogs.try_borrow_mut() {
+        registry.previous.retain(|entry| entry.0 != node);
+    }
+}
 pub(super) fn retire(state: &V8BindingState) {
-    let jobs = std::mem::take(&mut state.dialogs.borrow_mut().queue);
+    let jobs = {
+        let mut registry = state.dialogs.borrow_mut();
+        registry.previous.clear();
+        std::mem::take(&mut registry.queue)
+    };
     drop(jobs);
 }
 
@@ -527,6 +598,103 @@ mod tests {
             "const late=document.createElement('input');late.autofocus=true;document.body.append(late)",
         );
         assert!(!state.dom.borrow().has_autofocus_candidates(document));
+    }
+    #[test]
+    fn showing_focuses_a_descendant_and_closing_gives_the_focus_back() {
+        // Pinned Core focus-after-close.html, dialog-showModal.html and
+        // dialog-focus-previous-outside.html.
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse(
+                "<body><input id=i><input id=o><dialog id=d><button id=b>b</button></dialog><dialog id=e>text</dialog></body>",
+            )
+            .into_runtime()
+            .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _state = install_generated_bindings(scope, context, dom, RealmId(236), 1).unwrap();
+        eval(
+            scope,
+            "for(const id of ['i','o','d','b','e'])globalThis[id]=document.getElementById(id)",
+        );
+        // The first focusable descendant takes the focus, not the dialog;
+        // closing gives it back while it is inside the dialog.
+        assert!(eval(scope, "(()=>{i.focus();d.show();const inside=document.activeElement===b;d.close();return inside&&document.activeElement===i})()").is_true());
+        assert!(eval(scope, "(()=>{i.focus();d.showModal();const inside=document.activeElement===b;d.close();return inside&&document.activeElement===i})()").is_true());
+        // A dialog without one takes the focus itself.
+        assert!(eval(scope, "(()=>{i.focus();e.show();const self=document.activeElement===e;e.close();return self&&document.activeElement===i})()").is_true());
+        // Not modal and the focus moved out of the dialog: it stays there.
+        assert!(
+            eval(
+                scope,
+                "(()=>{i.focus();d.show();o.focus();d.close();return document.activeElement===o})()"
+            )
+            .is_true()
+        );
+        // Nothing is remembered from an earlier showing.
+        assert!(eval(scope, "(()=>{o.blur();d.show();d.close();return document.activeElement!==i&&document.activeElement!==o})()").is_true());
+        // Modal: always, also when nothing inside the dialog has the focus.
+        assert!(eval(scope, "(()=>{i.focus();d.showModal();b.blur();const out=document.activeElement!==b;d.close();return out&&document.activeElement===i})()").is_true());
+        // The previously focused element may be gone when the dialog closes.
+        assert!(
+            eval(
+                scope,
+                "(()=>{i.focus();d.show();i.remove();d.close();return !d.open})()"
+            )
+            .is_true()
+        );
+    }
+    #[test]
+    fn dialog_and_popover_toggle_tasks_of_one_element_are_separate() {
+        // Pinned Core toggle-events.html: beforetoggle calls showPopover().
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body><dialog id=d popover>d</dialog></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(237), 1).unwrap();
+        eval(
+            scope,
+            "globalThis.d=document.getElementById('d');globalThis.seen=[];d.addEventListener('toggle',e=>seen.push(e.oldState+'>'+e.newState));d.addEventListener('beforetoggle',()=>d.showPopover(),{once:true})",
+        );
+        assert!(eval(scope, "d.show();d.open&&seen.length===0").is_true());
+        state.drain_platform_completions(scope, 32).unwrap();
+        assert!(eval(scope, "seen.join()==='closed>open,closed>open'").is_true());
+        eval(scope, "d.close();d.hidePopover()");
+        state.drain_platform_completions(scope, 32).unwrap();
+        // showModal() gives up without an exception when its beforetoggle
+        // listener showed the element as a popover.
+        eval(
+            scope,
+            "seen.length=0;d.addEventListener('beforetoggle',()=>d.showPopover(),{once:true})",
+        );
+        assert!(eval(scope, "d.showModal();!d.open&&!d.matches(':modal')").is_true());
+        state.drain_platform_completions(scope, 32).unwrap();
+        assert!(eval(scope, "seen.join()==='closed>open'").is_true());
+    }
+    #[test]
+    fn close_without_a_result_keeps_the_return_value() {
+        // Pinned Core dialog-return-value.html: undefined is a missing argument.
+        super::super::tests::initialize_v8();
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<dialog id=d open></dialog>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let _state = install_generated_bindings(scope, context, dom, RealmId(238), 1).unwrap();
+        assert!(eval(scope, "(()=>{const d=document.getElementById('d');d.returnValue='kept';d.close(undefined);const closed=!d.open&&d.returnValue==='kept';d.show();d.requestClose(undefined);return closed&&!d.open&&d.returnValue==='kept'})()").is_true());
     }
     #[test]
     fn argument_conversion_can_mutate_dialog_before_shared_close() {

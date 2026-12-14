@@ -279,7 +279,15 @@ impl RustExecutableDocument {
         self.agent.host.activate_realm(previous)?;
         let history = self.agent.host.navigation_history_snapshot();
         self.agent.host.activate_realm(original)?;
-        let history = history?;
+        let history = match history {
+            Ok(history) => history,
+            // An initial document no load has adopted may have no history
+            // entry to describe. Its replacement then proceeds without the
+            // retained departure, as it did before such documents were
+            // admitted here.
+            Err(_) if !self.frame_realms.contains_key(&previous) => return Ok(true),
+            Err(error) => return Err(error),
+        };
         let traverses = context
             .as_ref()
             .and_then(|context| context.destination.as_ref())
@@ -455,6 +463,59 @@ mod tests {
         assert_eq!(page.agent.host.evaluate_string("calls.join()+':'+document.getElementById('f').contentDocument.querySelector('p').textContent").unwrap(),"swap,hide:new");
         assert!(page.frame_departures.is_empty());
         assert!(page.completed_frame_departures.is_empty());
+    }
+    // The insertion-created initial document is not in the frame registry
+    // until a load adopts it. A srcdoc set in the same task replaces it: its
+    // Window's pageswap and pagehide listeners run before the new document.
+    #[test]
+    fn first_navigation_unloads_initial_document_with_departure_listeners() {
+        let mut page = RustExecutableDocument::load("<!doctype html><body></body>").unwrap();
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        page.agent.host.execute("globalThis.calls=[];const f=document.createElement('iframe');document.body.append(f);const w=f.contentWindow;w.onpageswap=()=>calls.push('swap');w.onpagehide=e=>calls.push('hide:'+e.persisted);f.srcdoc='<p>new</p>'").unwrap();
+        for _ in 0..64 {
+            for pending in page.frame_departures.values_mut() {
+                pending.retry = None;
+            }
+            page.drain_tasks().unwrap();
+            if page.frame_departures.is_empty() && !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string(
+                    "calls.join()+':'+f.contentDocument.querySelector('p').textContent"
+                )
+                .unwrap(),
+            "swap,hide:false:new"
+        );
+        assert!(page.frame_departures.is_empty());
+        assert!(page.completed_frame_departures.is_empty());
+    }
+    // Without a departure listener the initial document is replaced directly.
+    #[test]
+    fn first_navigation_without_departure_listeners_admits_no_departure() {
+        let mut page = RustExecutableDocument::load("<!doctype html><body></body>").unwrap();
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        page.agent.host.execute("const f=document.createElement('iframe');document.body.append(f);f.contentWindow.onload=()=>{};f.srcdoc='<p>new</p>'").unwrap();
+        page.drain_dynamic_frames().unwrap();
+        assert!(page.frame_departures.is_empty());
+        for _ in 0..32 {
+            page.drain_tasks().unwrap();
+            if !page.frame_scripts_pending(None) {
+                break;
+            }
+        }
+        page.agent.host.activate_realm(page.top_realm).unwrap();
+        assert_eq!(
+            page.agent
+                .host
+                .evaluate_string("f.contentDocument.querySelector('p').textContent")
+                .unwrap(),
+            "new"
+        );
     }
     #[test]
     fn frame_unload_self_navigation_and_document_write_do_not_abort_accepted_replacement() {

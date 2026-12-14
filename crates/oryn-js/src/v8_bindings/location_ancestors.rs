@@ -62,6 +62,15 @@ impl V8BindingState {
     pub fn set_location_ancestor_origins(&self, origins: Vec<Origin>) {
         *self.location_ancestor_origins.borrow_mut() = origins;
     }
+    /// Whether this Document's origin is opaque because its sandboxing flag
+    /// set has the sandboxed origin browsing context flag. A Document nested
+    /// in it inherits that flag, so it never commits with a tuple origin.
+    pub fn sandboxed_opaque_origin(&self) -> bool {
+        self.sandboxed_opaque_origin.get()
+    }
+    pub fn set_sandboxed_opaque_origin(&self, sandboxed: bool) {
+        self.sandboxed_opaque_origin.set(sandboxed);
+    }
 }
 pub(super) fn get<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -3882,7 +3882,8 @@ pub(super) fn dispatch_htmldialogelement_close<'s>(
     {
         let receiver = wrap_node(scope, state, node)?;
         let receiver = v8::Global::new(scope, receiver);
-        let value = if args.length() > 0 {
+        // `optional DOMString returnValue`: undefined is a missing argument.
+        let value = if args.length() > 0 && !args.get(0).is_undefined() {
             Some(required_string(scope, args, 0)?)
         } else {
             None

@@ -416,6 +416,35 @@ pub(super) fn frame_blurred(
     enter(scope, &owner)
 }
 
+/// A click landed on content of a document that is not focusable. Inside the
+/// focused window nothing changes. In any other document of the page the
+/// focus moves to that document's viewport, as `Window.focus()` moves it.
+pub(super) fn document_clicked(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    target: NodeId,
+) -> Result<(), V8BindingError> {
+    let Some(owner) = document_window(scope, state, target) else {
+        return Ok(());
+    };
+    if owner.execution_retired() || holds_page_focus(scope, &owner) {
+        return Ok(());
+    }
+    let Some(context) = owner
+        .global_object
+        .to_local(scope)
+        .and_then(|global| global.get_creation_context(scope))
+    else {
+        return Ok(());
+    };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    focus_embedding_frame_of_separate_dom(scope, &owner)?;
+    if owner.execution_retired() {
+        return Ok(());
+    }
+    focus_browsing_context(scope, &owner)
+}
+
 /// HTML autofocus for a nested document: the root document of the page when
 /// an element of `state`'s document may still be focused by `autofocus`.
 /// That takes a page whose root document has neither processed autofocus nor
@@ -722,6 +751,20 @@ mod tests {
             assert!(holds_page_focus(scope, &child));
         }
         assert_eq!(dom.borrow().focused(), Some(a));
+        assert_eq!(seen!(child_context), "window:blur,window:focus");
+        assert_eq!(seen!(root_context), "window:focus,window:blur");
+        // A click on content that is not focusable changes nothing inside the
+        // focused window and moves the focus to any other clicked document.
+        {
+            let scope = &mut v8::ContextScope::new(scope, child_context);
+            document_clicked(scope, &child, field).unwrap();
+            assert!(holds_page_focus(scope, &child));
+            document_clicked(scope, &child, own).unwrap();
+            assert!(holds_page_focus(scope, &root));
+            document_clicked(scope, &root, field).unwrap();
+            assert!(holds_page_focus(scope, &child));
+        }
+        assert_eq!(dom.borrow().focused(), Some(child.document_root()));
         assert_eq!(seen!(child_context), "window:blur,window:focus");
         assert_eq!(seen!(root_context), "window:focus,window:blur");
         // Window.focus() of the embedder takes the focus out of the frame.

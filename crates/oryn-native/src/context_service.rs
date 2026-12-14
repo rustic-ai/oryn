@@ -286,15 +286,39 @@ pub(crate) fn decode_worker_script(
     response: &NetworkResponse,
     _module: bool,
 ) -> Result<String, RuntimeError> {
+    decode_worker_script_with(response, true)
+}
+/// The entry script of a classic dedicated or shared worker whose response
+/// URL is not HTTP(S) (a `blob:` or `data:` URL). HTML's "fetch a classic
+/// worker script" requires a JavaScript MIME type only for an HTTP(S)
+/// response URL; other schemes are exempt, so `new Worker(blobURL)` of a Blob
+/// without a type runs. Fetch's script-destination block (audio/*, image/*,
+/// video/*, text/csv) still applies. Module workers and imported scripts are
+/// not exempt and use `decode_worker_script`.
+pub(crate) fn decode_local_classic_worker_script(
+    response: &NetworkResponse,
+) -> Result<String, RuntimeError> {
+    decode_worker_script_with(response, false)
+}
+fn decode_worker_script_with(
+    response: &NetworkResponse,
+    javascript_mime_required: bool,
+) -> Result<String, RuntimeError> {
     if !(200..=299).contains(&response.status) {
         return Err(RuntimeError::Network(format!(
             "worker script returned HTTP {}",
             response.status
         )));
     }
-    if !oryn_net::script_response_mime_allowed(&response.headers, true) {
+    if javascript_mime_required {
+        if !oryn_net::script_response_mime_allowed(&response.headers, true) {
+            return Err(RuntimeError::Network(
+                "worker script response requires a JavaScript MIME type".into(),
+            ));
+        }
+    } else if !oryn_net::script_response_mime_allowed(&response.headers, false) {
         return Err(RuntimeError::Network(
-            "worker script response requires a JavaScript MIME type".into(),
+            "worker script response has a MIME type blocked for scripts".into(),
         ));
     }
     if response.body.len() > MAX_PAGE_SCRIPT_BYTES {
@@ -18279,6 +18303,49 @@ mod tests {
         };
         assert_eq!(decode_worker_script(&response, true).unwrap(), source);
         assert_eq!(decode_worker_script(&response, false).unwrap(), source);
+    }
+    #[test]
+    fn local_classic_worker_entry_accepts_any_mime_not_blocked_for_scripts() {
+        for (mime, allowed) in [
+            (None, true),
+            (Some(""), true),
+            (Some("text/plain"), true),
+            (Some("application/json"), true),
+            (Some("text/javascript"), true),
+            (Some("image/png"), false),
+            (Some("audio/mpeg"), false),
+            (Some("video/mp4"), false),
+            (Some("text/csv"), false),
+        ] {
+            for status in [200, 404] {
+                let response = NetworkResponse {
+                    response_policy: None,
+                    timing: None,
+                    request_id: 1,
+                    status,
+                    headers: mime
+                        .into_iter()
+                        .map(|value| ("content-type".into(), value.into()))
+                        .collect(),
+                    body: b"postMessage('started')".to_vec(),
+                };
+                let decoded = decode_local_classic_worker_script(&response);
+                assert_eq!(
+                    decoded.is_ok(),
+                    allowed && status == 200,
+                    "{status} {mime:?}"
+                );
+                if let Ok(source) = decoded {
+                    assert_eq!(source, "postMessage('started')");
+                }
+                // The strict rule is unchanged for every other worker script.
+                assert_eq!(
+                    decode_worker_script(&response, false).is_ok(),
+                    status == 200 && mime == Some("text/javascript"),
+                    "{status} {mime:?}"
+                );
+            }
+        }
     }
     #[test]
     fn module_script_rejects_missing_invalid_and_non_javascript_mime_types() {

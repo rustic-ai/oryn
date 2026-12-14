@@ -7624,12 +7624,14 @@ globalThis.navigator=Object.freeze(Object.assign(globalThis.navigator||{},{userA
 // queueMicrotask is native (host.rs); this only covers a realm without it.
 if(typeof globalThis.queueMicrotask!=='function')globalThis.queueMicrotask=callback=>Promise.resolve().then(callback);
 globalThis.__oryn_console=[];
-globalThis.console={
-  log:(...values)=>__oryn_console.push({level:'log',message:values.map(String).join(' ')}),
-  info:(...values)=>__oryn_console.push({level:'info',message:values.map(String).join(' ')}),
-  warn:(...values)=>__oryn_console.push({level:'warn',message:values.map(String).join(' ')}),
-  error:(...values)=>__oryn_console.push({level:'error',message:values.map(String).join(' ')})
-};
+// Printing never throws into the caller: a value whose conversion throws (a
+// cross-origin Location or Window, an object with a throwing toString) is
+// recorded as a placeholder, and the methods return undefined.
+globalThis.console=(()=>{
+  const text=value=>{try{return String(value)}catch(_){return '[object]'}};
+  const record=level=>(...values)=>{__oryn_console.push({level,message:values.map(text).join(' ')})};
+  return {log:record('log'),info:record('info'),warn:record('warn'),error:record('error')};
+})();
 globalThis.__oryn_take_console=()=>__oryn_console.splice(0);
 globalThis.__oryn_context_trace=[];
 globalThis.__oryn_take_context_trace=()=>__oryn_context_trace.splice(0);
@@ -9033,6 +9035,7 @@ impl RustExecutableDocument {
                         .any(|token| token.eq_ignore_ascii_case("allow-forms"))
                 });
             host.set_navigation_initial_document(false)?;
+            host.set_sandboxed_opaque_origin(sandboxed_origin)?;
             host.set_forms_allowed(forms_allowed)?;
             host.constrain_modals_allowed(response_modals_allowed)?;
             host.constrain_storage_access_allowed(
@@ -15931,7 +15934,11 @@ impl RustExecutableDocument {
         // window.open(url, "_self")) was never taken and stayed queued. HTML:
         // such a response ends that navigation only; the next one starts
         // normally and, from the initial document, replaces its entry.
-        for (child, parent_realm, frame) in self.agent.host.frame_location_navigation_sources() {
+        for (child, parent_realm, frame) in self
+            .agent
+            .host
+            .frame_location_navigation_sources(self.top_realm)
+        {
             if owners.contains_key(&child)
                 || owners
                     .values()
@@ -16066,6 +16073,39 @@ impl RustExecutableDocument {
                     )
                 })
                 .map_or_else(|| request.url.clone(), str::to_owned);
+            // The traversal was admitted for the error document's own URL, and
+            // the parent binds a script navigation authority to its
+            // destination URL. Ask for the same admission (this document
+            // navigating itself, as the traversal did) for the URL that is
+            // requested instead. A denial keeps the old authority, which the
+            // parent then refuses for this URL as before.
+            #[cfg(unix)]
+            if href != request.url
+                && request.script_authority.is_some()
+                && let Some((client, page_id, _)) = &self.context
+            {
+                let target = self.agent.host.native_creator_for_realm(realm)?;
+                let response = client
+                    .request(
+                        crate::context_service::ContextServiceRequest::IssueScriptNavigationAuthority {
+                            page_id: *page_id,
+                            target_page_id: None,
+                            creator: target.clone(),
+                            target: target.clone(),
+                            url: href.clone(),
+                            source_url: self.agent.host.request_initiator_url()?,
+                            referrer_policy: self.agent.host.document_referrer_policy()?,
+                        },
+                    )
+                    .map_err(|error| HostError::Execution(error.to_string()))?;
+                if let crate::context_service::ContextServiceResponse::ScriptNavigationAuthority {
+                    authority,
+                } = response
+                {
+                    request.script_authority =
+                        Some(oryn_js::navigation::ScriptNavigationAdmission { authority, target });
+                }
+            }
             let archived_source = request
                 .navigation_destination
                 .as_ref()
@@ -17854,6 +17894,27 @@ impl RustExecutableDocument {
                         admission?,
                         oryn_js::navigation_api::NativeNavigationAdmission::Handled
                     ) {
+                        // The container of a cross-origin document must not
+                        // learn from a missing load event that its new src
+                        // differed only by a fragment: fire load at the
+                        // element as a cross-document load of that URL does.
+                        // A same-origin child can be observed directly and
+                        // keeps the plain fragment navigation.
+                        let cross_origin = match (
+                            self.agent.host.realm_descriptor(previous),
+                            self.agent.host.realm_descriptor(parent_realm),
+                        ) {
+                            (Some(child), Some(parent)) => child.origin != parent.origin,
+                            _ => false,
+                        };
+                        if cross_origin
+                            && let Some((_, generation, _, true)) =
+                                self.agent.host.automation_realm_identity(previous)
+                        {
+                            self.agent
+                                .host
+                                .dispatch_frame_load(frame, previous, generation)?;
+                        }
                         continue;
                     }
                 }
@@ -17923,6 +17984,11 @@ impl RustExecutableDocument {
                         .as_ref()
                         .and_then(|policy| policy.csp.sandbox())
                         .is_none_or(|sandbox| sandbox.allow_forms);
+                // The sandboxed origin browsing context flag of the parent
+                // Document is inherited by every Document nested in it: none
+                // of them commits with a tuple origin, whatever its response.
+                let inherited_opaque_sandbox =
+                    self.agent.host.realm_sandboxed_opaque_origin(parent_realm);
                 let mut departure_done = false;
                 let mut departure_timing = None;
                 {
@@ -17978,11 +18044,32 @@ impl RustExecutableDocument {
                         } else {
                             oryn_js::origin::Origin::from_url(&url)
                         };
+                        let origin = if inherited_opaque_sandbox && !origin.is_opaque() {
+                            oryn_js::origin::Origin::opaque()
+                        } else {
+                            origin
+                        };
+                        // A first navigation that does not adopt the
+                        // insertion-created initial document replaces it.
+                        // That document is not in the frame registry; it is
+                        // unloaded here when script registered a departure
+                        // listener on its Window.
+                        let departing = replaced_realms.first().copied().or_else(|| {
+                            if inherited_about_blank {
+                                return None;
+                            }
+                            self.agent
+                                .host
+                                .initial_frame_document_with_departure_listeners(
+                                    parent_realm,
+                                    frame,
+                                )
+                        });
                         if !self.admit_frame_departure(
                             frame_departure::FrameDepartureAdmission {
                                 parent: parent_realm,
                                 frame,
-                                previous: replaced_realms.first().copied(),
+                                previous: departing,
                                 url,
                                 child_origin: origin,
                                 context: &mut navigation_context,
@@ -18444,6 +18531,22 @@ impl RustExecutableDocument {
                 } else {
                     oryn_js::origin::Origin::from_url(&url)
                 };
+                let adopted_initial_document = initial_document.is_some();
+                let inherited_opaque = inherited_opaque_sandbox && !child_origin.is_opaque();
+                let child_origin = if inherited_opaque {
+                    oryn_js::origin::Origin::opaque()
+                } else {
+                    child_origin
+                };
+                // Also true for a response whose own policy made a tuple URL
+                // opaque; an inherited or local opaque origin alone is not.
+                let sandboxed_opaque_origin = child_origin.is_opaque()
+                    && (opaque_sandbox
+                        || inherited_opaque_sandbox
+                        || (!navigation_failed
+                            && !is_srcdoc
+                            && !inherited_about_blank
+                            && !oryn_js::origin::Origin::from_url(&url).is_opaque()));
                 let cross_origin = child_origin != parent_origin;
                 if cross_origin {
                     self.diagnostics
@@ -18918,7 +19021,12 @@ impl RustExecutableDocument {
                 self.agent.host.execute(&format!(
                     "globalThis.__oryn_referrer_policy={child_referrer_policy}"
                 ))?;
-                if opaque_sandbox {
+                if !adopted_initial_document {
+                    self.agent
+                        .host
+                        .set_sandboxed_opaque_origin(sandboxed_opaque_origin)?;
+                }
+                if opaque_sandbox || inherited_opaque {
                     self.agent.host
                         .execute("globalThis.__oryn_security_origin='null';globalThis.__oryn_opaque_origin=true")
                         .map_err(|error| {
@@ -31251,6 +31359,7 @@ mod tests {
                 for(const src of ['dynamic.js',' \t\n']) {
                     const script=document.createElement('script');script.async=false;script.setAttribute('src',src);
                     script.textContent='order.push("unexpected-inline")';
+                    script.addEventListener('error',()=>order.push('whitespace-error'));
                     document.body.appendChild(script);
                 }
             </script>
@@ -31260,9 +31369,13 @@ mod tests {
             Some(Url::parse("https://example.test/page").unwrap()),
         )
         .unwrap();
+        // A src of only ASCII whitespace is the empty source, as in Chromium
+        // and web-platform-tests: an error event and no request for the base
+        // URL. (HTML tests the attribute value before any stripping.) The
+        // error task and the ordered script are not ordered with each other.
         assert_eq!(
-            page.evaluate("order.join(',')").unwrap(),
-            "asset,whitespace-url"
+            page.evaluate("order.sort().join(',')").unwrap(),
+            "asset,whitespace-error"
         );
     }
 
@@ -32730,9 +32843,18 @@ mod tests {
     #[test]
     fn loading_form_targeting_another_document_does_not_force_replacement() {
         let mut page = RustExecutableDocument::load_with_environment(
-            r#"<iframe id=frame name=destination srcdoc='<body></body>'></iframe><form id=f target=destination action=/next></form><script>globalThis.kind='missing';frame.contentWindow.navigation.onnavigate=e=>{kind=e.navigationType;e.preventDefault();};f.submit()</script>"#,
+            // Submitted from the frame's load handler: the target's srcdoc
+            // document has committed (a navigation away from an initial
+            // about:blank document is always "replace"), while this source
+            // document has not completely loaded yet.
+            r#"<script>globalThis.kind='missing';globalThis.submitted=false;</script><form id=f target=destination action=/next></form><iframe id=frame name=destination srcdoc='<body></body>' onload="if(!submitted){submitted=true;document.title=document.readyState;frame.contentWindow.navigation.onnavigate=e=>{kind=e.navigationType;e.preventDefault();};f.submit()}"></iframe>"#,
             &BTreeMap::new(), None, Some(Url::parse("https://forms.test/start").unwrap()),
         ).unwrap();
+        assert_ne!(
+            page.evaluate("document.title").unwrap(),
+            "complete",
+            "the source document had not completely loaded"
+        );
         assert_eq!(page.evaluate("kind").unwrap(), "push");
         assert!(page.take_location_navigation().is_none());
     }
@@ -32911,6 +33033,33 @@ mod tests {
             "false|retained"
         );
         assert!(page.take_location_navigation().is_none());
+    }
+
+    #[test]
+    fn dialog_submission_keeps_return_value_without_submitter_value_attribute() {
+        // Pinned Core dialog-form-submission.html: the submitter's optional value.
+        for control in ["<button id=b>submit</button>", "<input id=b type=submit>"] {
+            let mut page = RustExecutableDocument::load(&format!(
+                "<dialog id=d open><form id=f method=dialog>{control}</form></dialog>"
+            ))
+            .unwrap();
+            page.execute("d.returnValue='retained';f.requestSubmit(b)")
+                .unwrap();
+            assert_eq!(
+                page.evaluate("[d.open,d.returnValue].join('|')").unwrap(),
+                "false|retained"
+            );
+        }
+        let mut page = RustExecutableDocument::load(
+            "<dialog id=d open><form id=f method=dialog><button id=b value>submit</button></form></dialog>",
+        )
+        .unwrap();
+        page.execute("d.returnValue='replaced';f.requestSubmit(b)")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("[d.open,d.returnValue].join('|')").unwrap(),
+            "false|"
+        );
     }
 
     #[test]
@@ -34955,9 +35104,13 @@ mod tests {
             page.agent.host.automation_realm_identity(realm),
             Some(identity)
         );
+        // The document is retained and no frame fetch or frame-src check runs.
+        // The child is cross-origin, so its container still gets a load event
+        // for the fragment-only src change, as for a cross-document load
+        // (WPT navigate-cross-origin-iframe-to-same-url-with-fragment-fire-load-event.html).
         assert_eq!(
             page.evaluate("String(violations)+'|'+loaded").unwrap(),
-            "0|1"
+            "0|2"
         );
         assert_eq!(*seen.lock().unwrap(), vec!["https://child.test/document"]);
         // A real cross-document assignment still observes frame-src.
@@ -37746,6 +37899,71 @@ mod tests {
     }
 
     #[test]
+    fn console_methods_do_not_throw_for_values_whose_conversion_throws() {
+        let mut page = RustExecutableDocument::load(
+            r#"<script>
+            globalThis.result='pending';
+            try {
+              const thrower={toString(){throw new Error('conversion')}};
+              const returned=[console.log(thrower,'after'),console.info(thrower),console.warn(thrower),console.error(thrower)];
+              result=String(returned.every(value=>value===undefined));
+            } catch (error) { result='threw:'+error.message; }
+            </script>"#,
+        )
+        .unwrap();
+        assert_eq!(page.evaluate("result").unwrap(), "true");
+        assert_eq!(
+            page.evaluate(
+                "JSON.stringify(__oryn_take_console().map(entry=>entry.level+':'+entry.message))"
+            )
+            .unwrap(),
+            r#"["log:[object] after","info:[object]","warn:[object]","error:[object]"]"#
+        );
+    }
+
+    #[test]
+    fn fragment_src_navigation_fires_container_load_only_for_a_cross_origin_frame() {
+        for (child, expected) in [
+            ("https://child.example.test/frame", "2|true"),
+            ("https://parent.example.test/frame", "1|true"),
+        ] {
+            let mut resources = BTreeMap::new();
+            resources.insert(child.to_owned(), "<p>child</p>".to_owned());
+            let mut page = RustExecutableDocument::load_with_environment(
+                &format!(
+                    r#"<iframe id=frame src="{child}"></iframe><script>
+                    globalThis.loads=0;
+                    globalThis.retained=document.querySelector('#frame').contentWindow;
+                    document.querySelector('#frame').addEventListener('load',event=>{{
+                      if(++loads===1) event.target.src='{child}#foo';
+                    }});
+                    </script>"#
+                ),
+                &resources,
+                None,
+                Some(Url::parse("https://parent.example.test/root").unwrap()),
+            )
+            .unwrap();
+            // Both cases get the same number of page turns; the same-origin
+            // one must still have a single load after them.
+            for _ in 0..64 {
+                page.evaluate("__oryn_drain(true);String(loads)").unwrap();
+                page.poll_context_events().unwrap();
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                page.evaluate(
+                    "loads+'|'+String(document.querySelector('#frame').contentWindow===retained)"
+                )
+                .unwrap(),
+                expected,
+                "{child}: {:?}",
+                page.diagnostics
+            );
+        }
+    }
+
+    #[test]
     fn srcdoc_window_proxies_preserve_message_source_for_same_and_opaque_origins() {
         let mut page = RustExecutableDocument::load_with_environment(
             r#"<output id=result>pending</output><script>
@@ -37780,6 +37998,50 @@ mod tests {
                 .unwrap(),
             "https://frame.example.test|null"
         );
+    }
+
+    #[test]
+    fn network_frame_under_sandboxed_opaque_document_keeps_an_opaque_origin() {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "https://child.example.test/frame".into(),
+            r#"<script>top.postMessage(origin+'|'+Array.from(location.ancestorOrigins).join(','),'*')</script>"#
+                .into(),
+        );
+        let mut page = RustExecutableDocument::load_with_environment(
+            r#"<output id=result>pending</output><script>
+            addEventListener('message',event=>{
+              document.querySelector('#result').textContent=event.origin+'|'+event.data;
+            });
+            const frame=document.createElement('iframe');
+            frame.sandbox='allow-scripts';
+            frame.srcdoc='<iframe src="https://child.example.test/frame"></iframe>';
+            document.documentElement.appendChild(frame);
+            </script>"#,
+            &resources,
+            None,
+            Some(Url::parse("https://parent.example.test/root").unwrap()),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            let result = page
+                .evaluate("__oryn_drain(true);document.querySelector('#result').textContent")
+                .unwrap();
+            if result != "pending" {
+                break result;
+            }
+            page.poll_context_events().unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nested frame did not report its origin: {:?}",
+                page.diagnostics
+            );
+            std::thread::yield_now();
+        };
+        // The network document is nested in a sandboxed opaque document: its
+        // own origin and the parent entry of its ancestor list are opaque.
+        assert_eq!(result, "null|null|null,https://parent.example.test");
     }
 
     #[test]
@@ -38845,14 +39107,15 @@ mod frame_stylesheet_transfer_tests {
     fn stopping_unclosed_child_releases_parent_without_completing_child() {
         let mut page = RustExecutableDocument::load(
             r#"
-            <iframe id=child srcdoc="<body>initial"></iframe>
-            <script>
+                        <!-- The child calls back after its parser finished and before its load: an HTML parser does not yield at the frame element, so a script placed after it would run before the srcdoc document exists. -->
+            <script>globalThis.openChild=()=>{
                 globalThis.loads=0;globalThis.childLoads=0;
                 addEventListener('load',()=>loads++);
                 const child=document.getElementById('child').contentWindow;
                 child.document.open();child.document.write('<body>unclosed');
                 child.addEventListener('load',()=>childLoads++);
-            </script>
+            };</script>
+            <iframe id=child srcdoc="<body>initial<script>addEventListener('DOMContentLoaded',()=>parent.openChild())</script>"></iframe>
         "#,
         )
         .unwrap();
@@ -38879,12 +39142,13 @@ mod frame_stylesheet_transfer_tests {
     fn removing_unclosed_child_releases_parent_load_barrier() {
         let mut page = RustExecutableDocument::load(
             r#"
-            <iframe id=child srcdoc="<body>initial"></iframe>
-            <script>
+                        <!-- The child calls back after its parser finished and before its load: an HTML parser does not yield at the frame element, so a script placed after it would run before the srcdoc document exists. -->
+            <script>globalThis.openChild=()=>{
                 globalThis.loads=0;addEventListener('load',()=>loads++);
                 const child=document.getElementById('child').contentDocument;
                 child.open();child.write('<body>unclosed');
-            </script>
+            };</script>
+            <iframe id=child srcdoc="<body>initial<script>addEventListener('DOMContentLoaded',()=>parent.openChild())</script>"></iframe>
         "#,
         )
         .unwrap();
@@ -38902,15 +39166,16 @@ mod frame_stylesheet_transfer_tests {
     fn parent_script_replacing_prepared_child_does_not_complete_its_new_stream() {
         let mut page = RustExecutableDocument::load(
             r#"
-            <iframe id=child srcdoc="<body>initial"></iframe>
-            <script>
+                        <!-- The child calls back after its parser finished and before its load: an HTML parser does not yield at the frame element, so a script placed after it would run before the srcdoc document exists. -->
+            <script>globalThis.openChild=()=>{
                 globalThis.childLoads=0;
                 const child=document.getElementById('child').contentWindow;
                 child.document.open();
                 child.document.addEventListener('DOMContentLoaded',()=>childLoads++);
                 child.addEventListener('load',()=>childLoads++);
                 child.document.write('<body>replacement');
-            </script>
+            };</script>
+            <iframe id=child srcdoc="<body>initial<script>addEventListener('DOMContentLoaded',()=>parent.openChild())</script>"></iframe>
         "#,
         )
         .unwrap();

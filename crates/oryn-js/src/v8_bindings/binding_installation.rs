@@ -308,6 +308,7 @@ pub(super) fn create_state(
         image_bitmap_custody: RefCell::new(canvas_encoding::Custody::default()),
         text_encoding_releases: RefCell::new(Vec::new()),
         location_ancestor_origins: RefCell::new(Vec::new()),
+        sandboxed_opaque_origin: Cell::new(false),
         security_origin: RefCell::new(
             context
                 .get_slot::<crate::realm::RealmDescriptor>()

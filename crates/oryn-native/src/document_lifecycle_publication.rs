@@ -388,6 +388,10 @@ impl RustExecutableDocument {
             || self.agent.host.realm_has_pending_images(realm)
             || self.agent.host.realm_has_pending_frame_navigation(realm)
             || self.agent.host.realm_has_pending_stylesheet_events(realm)
+            // An initial frame document opened before its src/srcdoc load
+            // committed (that open stopped the load) waits only for author
+            // input, like a registered child with an unclosed stream.
+            || (include_author_input && self.agent.host.initial_frame_document_stream_open(realm))
         {
             return true;
         }

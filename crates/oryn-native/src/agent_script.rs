@@ -205,6 +205,33 @@ pub(crate) fn decode_imported_source(
         })
     }
 }
+/// Whether HTML exempts this script from the JavaScript MIME type check: the
+/// entry of a classic dedicated or shared worker whose response URL is not
+/// HTTP(S). ("Other fetch schemes are exempted from MIME type checking for
+/// historical web-compatibility reasons.") Module entries, imported scripts,
+/// service workers and worklets are never exempt.
+pub(crate) fn local_classic_worker_entry(
+    kind: ScriptLoadKind,
+    worker_destination: &str,
+    url: &Url,
+) -> bool {
+    matches!(kind, ScriptLoadKind::EntryClassic)
+        && matches!(worker_destination, "worker" | "sharedworker")
+        && !matches!(url.scheme(), "http" | "https")
+}
+/// `decode_imported_source`, with the exemption above when `local_entry`.
+pub(crate) fn decode_entry_source(
+    response: &NetworkResponse,
+    kind: ScriptLoadKind,
+    local_entry: bool,
+) -> Result<String, WorkerError> {
+    if !local_entry {
+        return decode_imported_source(response, kind);
+    }
+    crate::context_service::decode_local_classic_worker_script(response).map_err(|failure| {
+        crate::script_load_failure::ScriptLoadFailure::decoded(failure).into_worker()
+    })
+}
 /// The policy a network-fetched script starts from before its own
 /// Referrer-Policy header is applied. HTML takes a dedicated or shared
 /// worker's policy from its own response, so one without the header uses the
@@ -238,7 +265,17 @@ fn loaded(
     inherited: Option<&AgentPolicy>,
     referrer_policy: &str,
 ) -> Result<LoadedAgentScript, WorkerError> {
-    let source = decode_imported_source(&response, kind)?;
+    loaded_entry(response, url, kind, inherited, referrer_policy, false)
+}
+fn loaded_entry(
+    response: NetworkResponse,
+    url: &Url,
+    kind: ScriptLoadKind,
+    inherited: Option<&AgentPolicy>,
+    referrer_policy: &str,
+    local_entry: bool,
+) -> Result<LoadedAgentScript, WorkerError> {
+    let source = decode_entry_source(&response, kind, local_entry)?;
     let policy = inherited
         .cloned()
         .map(|policy| policy.with_document_url(url.to_string()))
@@ -533,12 +570,13 @@ fn load_with_cache(params: CachedScriptLoad<'_>) -> Result<LoadedAgentScript, Wo
                     )
                 })
                 .unwrap_or_default();
-            let result = loaded(
+            let result = loaded_entry(
                 response,
                 &url,
                 kind,
                 Some(authority.policy),
                 authority.referrer_policy,
+                local_classic_worker_entry(kind, authority.worker_destination, &url),
             );
             if cancel.load(Ordering::Acquire) {
                 return Err(error(
@@ -1072,7 +1110,9 @@ mod tests {
         let policy = AgentPolicy::default();
         for destination in ["worker", "sharedworker"] {
             for kind in [ScriptLoadKind::EntryClassic, ScriptLoadKind::EntryModule] {
-                // An omitted data MIME is text/plain, not executable script.
+                // An omitted data MIME is text/plain. A module entry needs a
+                // JavaScript MIME type; a classic dedicated or shared worker
+                // entry does not when its URL is not HTTP(S).
                 for url in [
                     "data:,postMessage(1)",
                     "data:text/plain,postMessage(1)",
@@ -1080,9 +1120,18 @@ mod tests {
                 ] {
                     let mut options = authority(&origin, &policy);
                     options.worker_destination = destination;
-                    let failure = load(&network, options, url, kind, &AtomicBool::new(false))
+                    let result = load(&network, options, url, kind, &AtomicBool::new(false));
+                    if matches!(kind, ScriptLoadKind::EntryClassic) {
+                        let loaded = result.expect("classic data worker entry of any MIME type");
+                        assert_eq!(
+                            String::from_utf16(&loaded.source).unwrap(),
+                            "postMessage(1)"
+                        );
+                        continue;
+                    }
+                    let failure = result
                         .err()
-                        .expect("non-JavaScript data worker must be rejected");
+                        .expect("non-JavaScript data module worker must be rejected");
                     assert_eq!(failure.name, "NetworkError");
                     assert_eq!(failure.script_failure, Some(ScriptFailureKind::Fetch));
                     assert!(

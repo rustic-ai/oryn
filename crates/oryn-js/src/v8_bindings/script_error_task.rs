@@ -107,7 +107,11 @@ mod tests {
     }
     #[test]
     fn dynamic_pre_fetch_error_retains_event_and_callback_suffix() {
-        for setup in ["s.src=''", "s.type='importmap';s.src='map.json'"] {
+        for setup in [
+            "s.src=''",
+            "s.setAttribute('src',' \\t\\n ')",
+            "s.type='importmap';s.src='map.json'",
+        ] {
             super::super::tests::initialize_v8();
             let dom = Rc::new(RefCell::new(
                 oryn_dom::html::parse("<body></body>")

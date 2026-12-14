@@ -18431,11 +18431,15 @@ impl PageState {
             .history_index
             .and_then(|index| self.history.get(index))
             .and_then(|entry| entry.navigation.clone())
+            // The committed document's activation names its same-origin
+            // predecessor entry, which is in its own entry list, whether or
+            // not a redirect crossed origins on the way. Only the departing
+            // document's pageswap activation is withheld for such a redirect
+            // (root_departure.rs).
             .filter(|_| {
-                !cross_origin_redirect
-                    && self.executable.as_ref().is_some_and(|executable| {
-                        executable.can_disclose_navigation_destination(&url)
-                    })
+                self.executable.as_ref().is_some_and(|executable| {
+                    executable.can_disclose_navigation_destination(&url)
+                })
             });
         #[cfg(feature = "v8-host")]
         if let Some(executable) = self.executable.as_mut() {
@@ -36468,6 +36472,81 @@ mod tests {
                 .unwrap(),
             "swap:true:true,hide:true,show:true,reveal:true"
         );
+    }
+
+    // A cross-origin hop withholds the destination from the departing
+    // document only. The committed same-origin document still names the
+    // entry it replaced or followed; a cross-origin destination does not.
+    #[cfg(feature = "v8-host")]
+    #[test]
+    fn committed_activation_names_same_origin_predecessor_after_cross_origin_redirect() {
+        for (update, kind) in [
+            (HistoryUpdate::Push, "push"),
+            (HistoryUpdate::Replace, "replace"),
+        ] {
+            let mut page = PageState::new(
+                PageId(196),
+                None,
+                BrowserConfig::default(),
+                ContextOptions::default(),
+                None,
+                #[cfg(unix)]
+                None,
+            );
+            page.bind_direct_fixture_terminal_owner();
+            page.load_document(
+                "https://history.test/one".into(),
+                "<title>Original</title>",
+                None,
+                None,
+                HistoryUpdate::Push,
+                &BTreeMap::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            page.load_document_with_redirect_history(
+                "https://history.test/two".into(),
+                "<title>Second</title>",
+                None,
+                None,
+                update,
+                &BTreeMap::new(),
+                Vec::new(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                page.executable
+                    .as_mut()
+                    .unwrap()
+                    .evaluate(
+                        "navigation.activation.navigationType+':'+(navigation.activation.from&&navigation.activation.from.url)"
+                    )
+                    .unwrap(),
+                format!("{kind}:https://history.test/one")
+            );
+            page.load_document_with_redirect_history(
+                "https://other.test/three".into(),
+                "<title>Third</title>",
+                None,
+                None,
+                HistoryUpdate::Push,
+                &BTreeMap::new(),
+                Vec::new(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                page.executable
+                    .as_mut()
+                    .unwrap()
+                    .evaluate("String(navigation.activation.from)")
+                    .unwrap(),
+                "null"
+            );
+        }
     }
 
     #[cfg(feature = "v8-host")]

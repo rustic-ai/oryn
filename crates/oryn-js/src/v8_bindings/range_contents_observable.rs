@@ -354,6 +354,45 @@ mod tests {
   })()"#).is_true());
     }
     #[test]
+    fn surround_contents_leaves_a_new_parent_without_children_as_it_is() {
+        super::super::tests::initialize_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let dom = Rc::new(RefCell::new(
+            oryn_dom::html::parse("<body></body>")
+                .into_runtime()
+                .unwrap(),
+        ));
+        let _state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        assert!(super::super::test_eval::eval(scope,r#"(()=>{
+   const check=(ok,message)=>{if(!ok)throw Error(message)};
+   const host=document.createElement('div');host.innerHTML='<p>abcd</p><p>efgh</p>';document.body.append(host);
+   const text=host.firstChild.firstChild,sibling=host.lastChild.firstChild;
+   // Character data has no children to replace, so its data is kept. It is
+   // inserted into the range and then cannot take the extracted contents.
+   for(const make of [()=>sibling,()=>document.createTextNode('detached'),()=>document.createComment('note')]){
+    const wrapper=make(),data=wrapper.data,r=document.createRange();r.setStart(text,1);r.setEnd(text,1);
+    let name='';try{r.surroundContents(wrapper)}catch(error){name=error.name}
+    check(wrapper.data===data,'character data kept: '+JSON.stringify(wrapper.data));
+    check(name==='HierarchyRequestError','character data takes no children: '+name);
+    check(wrapper.parentNode===host.firstChild,'new parent inserted before the failure');
+   }
+   // The range's own start node is rejected by the insertion, also unchanged.
+   const own=document.createRange();own.setStart(text,0);own.setEnd(text,1);
+   let name='';try{own.surroundContents(text)}catch(error){name=error.name}
+   check(name==='HierarchyRequestError'&&text.data==='','extracted text is the new parent: '+name+' '+JSON.stringify(text.data));
+   // An element without children is not touched before it is inserted; one
+   // with children is still emptied first.
+   const target=host.lastChild.appendChild(document.createTextNode('ijkl')),r=document.createRange();r.setStart(target,1);r.setEnd(target,3);
+   const empty=document.createElement('b');r.surroundContents(empty);
+   check(empty.textContent==='jk'&&host.lastChild.textContent==='ijkl'&&r.toString()==='jk','empty element receives the contents');
+   const full=document.createElement('i');full.textContent='discard';r.selectNodeContents(empty);r.surroundContents(full);
+   check(full.textContent==='jk'&&full.parentNode===empty,'element with children is emptied first');return true;
+  })()"#).is_true());
+    }
+    #[test]
     fn failed_direct_clone_drains_completion_only_and_respects_suspension() {
         super::super::tests::initialize_v8();
         let mut isolate = v8::Isolate::new(Default::default());

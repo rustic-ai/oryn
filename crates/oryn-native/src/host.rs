@@ -3390,6 +3390,11 @@ mod raw_v8 {
             }
             if let Some(child_state) = child.get_slot::<V8BindingState>() {
                 child_state.set_location_ancestor_origins(ancestry);
+                // The initial document of a frame in a sandboxed opaque
+                // document inherits the parent's opaque origin and its flag.
+                child_state.set_sandboxed_opaque_origin(
+                    sandboxed_origin || state.sandboxed_opaque_origin(),
+                );
                 child_state.set_navigation_initial_document(true);
                 let (width, height) = {
                     // Child installation can expire a preceding allocation
@@ -8664,20 +8669,128 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
                 })
         }
 
+        /// The insertion-created initial about:blank document of a frame,
+        /// still that frame's live document, whose Window has a departure
+        /// listener (beforeunload, pageswap, pagehide or unload). The
+        /// page-level frame registry lists such a document only after a load
+        /// adopted it, so the frame's first navigation uses this to unload it
+        /// like any other replaced document. Without a listener its
+        /// departure is not observable and no realm is returned.
+        pub fn initial_frame_document_with_departure_listeners(
+            &self,
+            parent: RealmId,
+            frame: NodeId,
+        ) -> Option<RealmId> {
+            if !self.automation_frame_live(parent, frame) {
+                return None;
+            }
+            let parent_state = self.binding_states.get(&parent)?;
+            let generation = parent_state.dom().borrow().frame_context_generation(frame)?;
+            let registry = self.isolate.get_slot::<FrameLifetimes>()?;
+            registry
+                .live
+                .values()
+                .filter(|entry| {
+                    entry.frame == frame
+                        && !entry.closed.get()
+                        && entry.parent_environment.realm == parent
+                        && entry.connection_generation == generation
+                        && entry
+                            .parent
+                            .upgrade()
+                            .is_some_and(|owner| Rc::ptr_eq(&owner, parent_state))
+                })
+                .find_map(|entry| {
+                    let child = entry.child.borrow().upgrade()?;
+                    (!child.execution_retired()
+                        && !child.execution_suspended()
+                        && child.navigation_initial_document()
+                        && child.has_departure_listeners())
+                    .then(|| entry.environment.get().realm)
+                })
+        }
+
+        /// Whether a live frame of `parent` still shows its insertion-created
+        /// initial about:blank document with an unclosed document.open()
+        /// stream that was not stopped. That open stopped the frame's
+        /// src/srcdoc load, so no load adopts the document into the
+        /// page-level frame registry; HTML still delays the parent's load
+        /// while the content document is loading, until close, stop or
+        /// removal of the frame.
+        pub fn initial_frame_document_stream_open(&self, parent: RealmId) -> bool {
+            let Some(parent_state) = self.binding_states.get(&parent) else {
+                return false;
+            };
+            let Some(registry) = self.isolate.get_slot::<FrameLifetimes>() else {
+                return false;
+            };
+            registry.live.values().any(|entry| {
+                if entry.closed.get()
+                    || entry.parent_environment.realm != parent
+                    || !entry
+                        .parent
+                        .upgrade()
+                        .is_some_and(|owner| Rc::ptr_eq(&owner, parent_state))
+                    || !self.automation_frame_live(parent, entry.frame)
+                    || parent_state
+                        .dom()
+                        .borrow()
+                        .frame_context_generation(entry.frame)
+                        != Some(entry.connection_generation)
+                {
+                    return false;
+                }
+                let Some(child) = entry.child.borrow().upgrade() else {
+                    return false;
+                };
+                if child.execution_retired()
+                    || child.execution_suspended()
+                    || !child.navigation_initial_document()
+                    || child.document_load_stopped()
+                    || child.document_stream_epoch() == 0
+                {
+                    return false;
+                }
+                let shared = child.dom();
+                let dom = shared.borrow();
+                dom.arena()
+                    .get(child.document_root())
+                    .ok()
+                    .and_then(|node| node.document_metadata.as_ref())
+                    .is_some_and(|metadata| {
+                        metadata.ready_state != oryn_dom::DocumentReadyState::Complete
+                    })
+            })
+        }
+
         /// Live child Windows of frame elements whose document has a queued
         /// Location navigation: (child realm, embedding realm, frame element).
         /// This includes the insertion-created initial document of a frame
         /// whose first navigation has not committed a document (in flight, or
         /// ended by a 204/205 response or a download), which the page-level
         /// frame registry does not list.
-        pub fn frame_location_navigation_sources(&self) -> Vec<(RealmId, RealmId, NodeId)> {
+        ///
+        /// Only frames of the page whose root or frame realm is `page` are
+        /// listed. Pages of one agent share this host, and each page keeps
+        /// its own frame registry and navigation contexts: a navigation
+        /// taken by another page's checkpoint would be queued where the
+        /// frame's own page never looks for it.
+        pub fn frame_location_navigation_sources(
+            &self,
+            page: RealmId,
+        ) -> Vec<(RealmId, RealmId, NodeId)> {
             let Some(registry) = self.isolate.get_slot::<FrameLifetimes>() else {
                 return Vec::new();
             };
+            let root = registry
+                .live
+                .values()
+                .find(|entry| entry.environment.get().realm == page)
+                .map_or(page, |entry| entry.root_realm);
             registry
                 .live
                 .values()
-                .filter(|entry| !entry.closed.get())
+                .filter(|entry| entry.root_realm == root && !entry.closed.get())
                 .filter_map(|entry| {
                     let child = entry.environment.get().realm;
                     self.binding_states
@@ -10400,6 +10513,23 @@ return ()=>{if(globalThis.eval===evalGate)put(globalThis,'eval',nativeEval);if(g
             self.binding_states
                 .get(&realm)
                 .is_some_and(|state| state.navigation_initial_document())
+        }
+        /// Whether `realm`'s Document has an opaque origin because of its
+        /// sandboxing flags (container attribute, response policy or a
+        /// sandboxed ancestor). Native commit state, never an author read.
+        pub(crate) fn realm_sandboxed_opaque_origin(&self, realm: RealmId) -> bool {
+            self.binding_states
+                .get(&realm)
+                .is_some_and(|state| state.sandboxed_opaque_origin())
+        }
+        pub(crate) fn set_sandboxed_opaque_origin(&self, sandboxed: bool) -> Result<(), HostError> {
+            self.binding_states
+                .get(&self.active_realm)
+                .ok_or_else(|| {
+                    HostError::Execution("active sandboxed origin owner unavailable".into())
+                })?
+                .set_sandboxed_opaque_origin(sandboxed);
+            Ok(())
         }
         pub fn set_navigation_initial_document(&self, initial: bool) -> Result<(), HostError> {
             self.binding_states

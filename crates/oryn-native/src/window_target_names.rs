@@ -284,7 +284,7 @@ impl BrowserContext {
             ));
         };
         self.window_worker_creator(page, target, *document_generation, *stream_epoch)?;
-        match target {
+        let opener = match target {
             WindowTarget::Root => self
                 .native_window_group(page, page, None)?
                 .1
@@ -292,16 +292,39 @@ impl BrowserContext {
                     self.native_opener_target(page)
                         .map(|target| (opener, target))
                 })
-                .transpose(),
-            WindowTarget::Frame(token) => Ok(self
+                .transpose()?,
+            WindowTarget::Frame(token) => self
                 .inner
                 .worker_policies
                 .lock()
                 .map_err(|_| RuntimeError::ContextService("frame opener registry poisoned".into()))?
                 .frame_openers
                 .get(&(page, token.clone()))
-                .cloned()),
-        }
+                .cloned(),
+        };
+        self.live_browsing_context_opener(opener)
+    }
+
+    /// HTML Window.opener: a browsing context whose opener has been
+    /// discarded reports null. The opener relationship itself is kept (it
+    /// still decides grouping and names); only a closed or crashed opener
+    /// page is no longer handed out as a Window.
+    fn live_browsing_context_opener(
+        &self,
+        opener: Option<(PageId, oryn_js::message_wire::WindowTarget)>,
+    ) -> Result<Option<(PageId, oryn_js::message_wire::WindowTarget)>, RuntimeError> {
+        let Some((opener, target)) = opener else {
+            return Ok(None);
+        };
+        let live = self
+            .inner
+            .group
+            .pages
+            .lock()
+            .map_err(|_| RuntimeError::ContextService("page group lock poisoned".into()))?
+            .get(&opener)
+            .is_some_and(|record| record.is_live());
+        Ok(live.then_some((opener, target)))
     }
 }
 
@@ -338,6 +361,48 @@ mod cleanup_tests {
         assert_eq!(
             policies.frame_openers[&(page, "kept".into())],
             (other, WindowTarget::Root)
+        );
+    }
+
+    #[test]
+    fn closed_opener_page_is_reported_as_no_opener() {
+        use oryn_js::message_wire::WindowTarget;
+        let context = Browser::in_process_with_config(Default::default()).new_context();
+        let opener_page = context.new_page();
+        let opener = opener_page.page_id();
+        assert_eq!(context.live_browsing_context_opener(None).unwrap(), None);
+        for target in [WindowTarget::Root, WindowTarget::Frame("frame".into())] {
+            assert_eq!(
+                context
+                    .live_browsing_context_opener(Some((opener, target.clone())))
+                    .unwrap(),
+                Some((opener, target))
+            );
+        }
+        context
+            .inner
+            .group
+            .pages
+            .lock()
+            .unwrap()
+            .get_mut(&opener)
+            .unwrap()
+            .descriptor
+            .status = oryn_common::v3::PageStatus::Closed;
+        for target in [WindowTarget::Root, WindowTarget::Frame("frame".into())] {
+            assert_eq!(
+                context
+                    .live_browsing_context_opener(Some((opener, target)))
+                    .unwrap(),
+                None
+            );
+        }
+        // A page the registry does not list is not an opener either.
+        assert_eq!(
+            context
+                .live_browsing_context_opener(Some((PageId(u64::MAX), WindowTarget::Root)))
+                .unwrap(),
+            None
         );
     }
 }

@@ -2988,6 +2988,7 @@ pub struct V8BindingState {
     text_encoding_releases: RefCell<Vec<u64>>,
     security_origin: RefCell<Option<String>>,
     location_ancestor_origins: RefCell<Vec<crate::origin::Origin>>,
+    sandboxed_opaque_origin: Cell<bool>,
     location_url: RefCell<Url>,
     location_object: Cell<Option<u64>>,
     idb_factory_object: Cell<Option<u64>>,
@@ -6479,6 +6480,20 @@ impl V8BindingState {
                 .get(&(global_events::GLOBAL_TARGET, "unload".into()))
                 .is_some_and(|listeners| !listeners.is_empty())
     }
+    /// A registered handler or listener on this Window for an event fired at
+    /// a departing Document: beforeunload, pageswap, pagehide or unload.
+    pub fn has_departure_listeners(&self) -> bool {
+        ["beforeunload", "pageswap", "pagehide", "unload"]
+            .into_iter()
+            .any(|event_type| {
+                self.global_handler_sources.borrow().contains_key(event_type)
+                    || self
+                        .platform_listeners
+                        .borrow()
+                        .get(&(global_events::GLOBAL_TARGET, event_type.into()))
+                        .is_some_and(|listeners| !listeners.is_empty())
+            })
+    }
     /// An open MessagePort of this document whose other end is held outside
     /// it (another document, a worker, or a transfer in flight).
     pub fn has_ports_entangled_elsewhere(&self) -> bool {
@@ -7908,6 +7923,49 @@ impl V8BindingState {
             })
             .map(|(_, policy)| policy.clone())
     }
+    /// `document.open()` on the Document this frame hosts stops the frame's
+    /// ongoing navigation: one still queued here, or the src/srcdoc load of
+    /// an initial about:blank Document that has not committed. The frame
+    /// stays prepared, so only a later src/srcdoc change navigates it again;
+    /// a load already handed to the coordinator holds the old navigation
+    /// identity and is dropped when it would commit.
+    pub fn stop_frame_navigation_for_document_open(&self, frame: NodeId, initial_document: bool) {
+        let queued = self.pending_dynamic_frames.borrow().contains(&frame);
+        if !queued {
+            if !initial_document {
+                return;
+            }
+            let dom = self.dom.borrow();
+            let srcdoc = dom.is_element(frame, "http://www.w3.org/1999/xhtml", "iframe")
+                && dom
+                    .attribute_in_null_namespace(frame, "srcdoc")
+                    .is_ok_and(|srcdoc| srcdoc.is_some());
+            let src = dom
+                .attribute_in_null_namespace(frame, "src")
+                .ok()
+                .flatten()
+                .map(|src| src.trim_matches(|c: char| c.is_ascii_whitespace()))
+                .is_some_and(|src| {
+                    !src.is_empty()
+                        && !src
+                            .get(..11)
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("about:blank"))
+                });
+            if !srcdoc && !src {
+                return;
+            }
+        }
+        self.dom
+            .borrow_mut()
+            .invalidate_frame_navigation_identity(frame);
+        self.prepared_frames.borrow_mut().insert(frame);
+        if queued {
+            self.pending_dynamic_frames
+                .borrow_mut()
+                .retain(|pending| *pending != frame);
+        }
+    }
+
     pub fn acknowledge_parser_frame_navigation(&self, frame: NodeId) {
         self.prepared_frames.borrow_mut().insert(frame);
         self.pending_dynamic_frames
@@ -8967,6 +9025,8 @@ fn focus_native_pointer_target(
     };
     if let Some(node) = focus_target {
         focus_html_element(scope, state, node, true)?;
+    } else {
+        focused_window::document_clicked(scope, state, target)?;
     }
     Ok(())
 }
@@ -13365,11 +13425,16 @@ pub fn native_automation_focus(
     }
     {
         let dom = state.dom.borrow();
-        if dom.focused() != Some(node)
-            || !dom.is_connected(node)?
-            || dom.node_document(node)? != Some(lifetime.0)
-        {
+        if !dom.is_connected(node)? || dom.node_document(node)? != Some(lifetime.0) {
             return Ok(false);
+        }
+        if dom.focused() != Some(node) {
+            // WebDriver: the body element and the document element are
+            // keyboard-interactable without being a focusable area, for
+            // instance while a modal dialog makes them inert. The keys then
+            // go to the active element and nothing else changes here.
+            return Ok(dom.first_element_child(lifetime.0)? == Some(node)
+                || dom.document_body(lifetime.0)? == Some(node));
         }
     }
     // WebDriver places a newly focused text control's insertion point at its
@@ -32873,15 +32938,29 @@ fn call_stateful_operation<'s>(
                 )?;
                 let (source, wrapper) = node_identity::argument(scope, args.get(0))?
                     .ok_or(V8BindingError::Allocation("Range surround wrapper"))?;
-                let preparation =
-                    post_connection_scripts::capture_replacement(scope, &source, wrapper, &[])?;
-                let replaced = source
+                // "If newParent has children, then replace all with null
+                // within newParent." A node without children is left as it
+                // is: emptying it through its text content would clear the
+                // data of a Text, Comment or ProcessingInstruction and the
+                // value of an Attr, none of which has children to replace.
+                let has_children = !source
                     .dom
-                    .borrow_mut()
-                    .set_text_content(wrapper, "")
-                    .map_err(V8BindingError::from);
-                let result = replaced.and_then(|_| synchronize_live_ranges(&source));
-                preparation.finish_result(scope, result)?;
+                    .borrow()
+                    .arena()
+                    .get(wrapper)?
+                    .children
+                    .is_empty();
+                if has_children {
+                    let preparation =
+                        post_connection_scripts::capture_replacement(scope, &source, wrapper, &[])?;
+                    let replaced = source
+                        .dom
+                        .borrow_mut()
+                        .set_text_content(wrapper, "")
+                        .map_err(V8BindingError::from);
+                    let result = replaced.and_then(|_| synchronize_live_ranges(&source));
+                    preparation.finish_result(scope, result)?;
+                }
                 let (current, id) = range_boundaries::owner(scope, object)?;
                 range_insertion::insert(scope, &current, id, args.get(0))?;
                 let (owner, wrapper) = node_identity::argument(scope, args.get(0))?.ok_or(
@@ -46988,7 +47067,46 @@ fn open_document_write_stream(
     if document == state.document_root() {
         set_document_readiness(scope, state, oryn_dom::DocumentReadyState::Loading)?;
     }
+    stop_container_navigation_for_open(scope, state, document);
     Ok(())
+}
+
+/// HTML document open steps: "If document's node navigable is non-null and
+/// document's node navigable's ongoing navigation is a navigation ID, then
+/// stop loading document's node navigable." For a frame's Document that
+/// navigation is the container's src/srcdoc load. An HTML parser does not
+/// yield at a frame element, so a script that follows the element can open
+/// the initial about:blank Document before that load commits; the load must
+/// not then replace the stream opened here.
+fn stop_container_navigation_for_open(
+    scope: &mut v8::PinScope,
+    state: &Rc<V8BindingState>,
+    document: NodeId,
+) {
+    let Some(frame) = state.dom.borrow().arena().document_host(document) else {
+        return;
+    };
+    let owners = shared_document_states(scope, state);
+    let initial_document = owners
+        .iter()
+        .map(Rc::as_ref)
+        .chain(std::iter::once(Rc::as_ref(state)))
+        .find(|owner| owner.document_root() == document && !owner.execution_retired())
+        .is_some_and(|owner| owner.navigation_initial_document());
+    for owner in owners {
+        let embeds = owner.document_root() != document
+            && owner
+                .dom
+                .borrow()
+                .arena()
+                .node_document(frame)
+                .ok()
+                .flatten()
+                == Some(owner.document_root());
+        if embeds {
+            owner.stop_frame_navigation_for_document_open(frame, initial_document);
+        }
+    }
 }
 
 fn clear_document_stream_listeners(
@@ -73287,6 +73405,42 @@ opening.onsuccess = () => {
                 .unwrap()
                 .boolean_value(scope)
         );
+    }
+
+    #[test]
+    fn automation_focus_accepts_inert_body_and_document_element() {
+        // WebDriver Element Send Keys to the root or body under a modal dialog.
+        initialize_v8();
+        let parsed = html::parse(
+            "<body><input id='outside'><dialog id='dialog'><button id='inside'>b</button></dialog></body>",
+        );
+        let dom = Rc::new(RefCell::new(parsed.into_runtime().unwrap()));
+        let mut isolate = v8::Isolate::new(Default::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let state = install_generated_bindings(scope, context, dom, RealmId(0), 1).unwrap();
+        let source = v8::String::new(scope, "document.getElementById('dialog').showModal();true")
+            .unwrap();
+        assert!(test_eval::run(scope, source).is_true());
+        let (root, body, outside) = {
+            let dom = state.dom.borrow();
+            let document = state.document_root();
+            (
+                dom.first_element_child(document).unwrap().unwrap(),
+                dom.document_body(document).unwrap().unwrap(),
+                dom.get_element_by_id(document, "outside").unwrap().unwrap(),
+            )
+        };
+        assert!(native_automation_focus(scope, &state, root).unwrap());
+        assert!(native_automation_focus(scope, &state, body).unwrap());
+        assert!(!native_automation_focus(scope, &state, outside).unwrap());
+        let source = v8::String::new(
+            scope,
+            "document.getElementById('dialog').contains(document.activeElement)",
+        )
+        .unwrap();
+        assert!(test_eval::run(scope, source).is_true());
     }
 
     #[test]

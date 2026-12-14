@@ -1724,7 +1724,7 @@ mod remote_window_tests {
         parent.close().await.unwrap();
     }
     #[tokio::test]
-    async fn opener_comes_from_parent_descriptor_and_retains_closed_identity() {
+    async fn opener_comes_from_parent_descriptor_and_is_null_once_discarded() {
         let context = crate::Browser::new().new_context();
         let parent = context.new_page();
         let child = context.new_popup(parent.page_id(), None);
@@ -1747,13 +1747,16 @@ mod remote_window_tests {
         parent.close().await.unwrap();
         host.configure_native_page_opener(Some(parent.page_id()))
             .unwrap();
+        // HTML Window.opener: an auxiliary browsing context whose opener has
+        // been discarded reports null (WPT auxiliary-browsing-contexts/
+        // opener-closed.html). The opener relationship itself is kept.
         assert_eq!(
-            host.evaluate_string("String(opener.closed)").unwrap(),
+            host.evaluate_string("String(opener===null)").unwrap(),
             "true"
         );
         assert_eq!(
-            run(&mut host, "return opener", vec![]).unwrap_err().code,
-            "no such window"
+            run(&mut host, "return opener", vec![]).unwrap(),
+            ScriptValue::Null
         );
         child.close().await.unwrap();
     }

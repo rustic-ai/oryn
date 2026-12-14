@@ -40,6 +40,8 @@ fn mode(state: &V8BindingState, node: NodeId) -> Result<String, V8BindingError> 
 }
 struct ToggleTask {
     details: bool,
+    /// The dialog toggle task of the element; its popover one is separate.
+    dialog: bool,
     target: DeferredDomTarget,
     source: Option<DeferredDomTarget>,
     old: &'static str,
@@ -58,10 +60,32 @@ pub(super) fn queue(
     queue_with_kind(scope, state, node, old, new, source, false)
 }
 
+/// HTML keeps a dialog toggle task tracker next to the popover one: a dialog
+/// that also is a popover is told about both state changes.
+pub(super) fn queue_dialog(
+    scope: &mut v8::PinScope,
+    state: &V8BindingState,
+    node: NodeId,
+    old: &str,
+    new: &str,
+    source: Option<NodeId>,
+) -> Result<(), V8BindingError> {
+    queue_task(scope, state, node, old, new, source, false, true)
+}
+
 fn queue_with_kind(
     scope: &mut v8::PinScope,
     state: &V8BindingState, node: NodeId, old: &str, new: &str,
     source: Option<NodeId>, details: bool,
+) -> Result<(), V8BindingError> {
+    queue_task(scope, state, node, old, new, source, details, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_task(
+    scope: &mut v8::PinScope,
+    state: &V8BindingState, node: NodeId, old: &str, new: &str,
+    source: Option<NodeId>, details: bool, dialog: bool,
 ) -> Result<(), V8BindingError> {
     let canonical = |value: &str| match value {
         "open" => Ok("open"), "closed" => Ok("closed"),
@@ -89,6 +113,7 @@ fn queue_with_kind(
             && pending.target.document == document
             && pending.dispatch.is_none()
             && pending.details == details
+            && pending.dialog == dialog
     }) {
         pending.new = new;
         pending.source = source;
@@ -108,6 +133,7 @@ fn queue_with_kind(
     )?;
     registry.toggles.push_back(ToggleTask {
         details,
+        dialog,
         target,
         source,
         old,
@@ -233,7 +259,8 @@ impl InertDetailsImport {
             { task.new = new; continue }
             reserve_queue_growth(&self.allocation, &mut tasks, &mut task_storage, 1)?;
             tasks.push_back(ToggleTask {
-                details: true, target: DeferredDomTarget::new(&state.dom, node, document)?,
+                details: true, dialog: false,
+                target: DeferredDomTarget::new(&state.dom, node, document)?,
                 source: None, old, new, epoch, dispatch: None,
             });
         }
@@ -529,6 +556,7 @@ pub(super) fn escape(
         .dom
         .borrow_mut()
         .remove_attribute_ns(entry.node, None, "open")?;
+    dialog::forget_previous(state, entry.node);
     state.layout_cache_key.borrow_mut().take();
     if let Some(target) = entry.previous_focus
         && state.dom.borrow().is_connected(target)?

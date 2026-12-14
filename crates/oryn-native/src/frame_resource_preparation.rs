@@ -2349,6 +2349,23 @@ mod tests {
             .execute("w.location.href='https://example.test/next'")
             .unwrap();
         page.agent.host.adopt_created_realms();
+        // The request is offered to the frame's own page only: another page
+        // of the same agent has no registry entry or context for this frame.
+        let sources = page.agent.host.frame_location_navigation_sources(parent);
+        assert_eq!(sources.len(), 1);
+        assert_eq!((sources[0].1, sources[0].2), (parent, frame));
+        assert_eq!(
+            page.agent
+                .host
+                .frame_location_navigation_sources(sources[0].0),
+            sources
+        );
+        assert!(
+            page.agent
+                .host
+                .frame_location_navigation_sources(RealmId(u32::MAX))
+                .is_empty()
+        );
         page.drain_frame_location_navigations().unwrap();
         assert!(page.pending_frame_navigations[&(parent, frame)].replace);
         // The navigation carries its own target; the owner's content

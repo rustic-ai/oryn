@@ -843,7 +843,16 @@ impl Queue {
                             let (x, y) = dom.arena().get(*node)?.image_coordinates;
                             Ok(Some(format!("{x},{y}")))
                         } else if dom.is_submit_button(*node)? {
-                            Ok(Some(dom.submitter_value(*node)?))
+                            // The submitter's optional value: a button or
+                            // input without a `value` attribute has none and
+                            // the dialog keeps its returnValue.
+                            if dom.arena().get(*node)?.submit_behavior.is_none()
+                                && dom.attribute_in_null_namespace(*node, "value")?.is_none()
+                            {
+                                Ok(None)
+                            } else {
+                                Ok(Some(dom.submitter_value(*node)?))
+                            }
                         } else {
                             Ok(None)
                         }

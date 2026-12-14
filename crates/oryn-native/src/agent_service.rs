@@ -906,7 +906,13 @@ fn load_blob_script(
         headers: vec![("content-type".into(), blob.media_type)],
         body: blob.bytes,
     };
-    let source = crate::agent_script::decode_imported_source(&response, kind)?;
+    // A Blob without a JavaScript type is a valid classic worker entry: HTML
+    // checks the MIME type of an HTTP(S) response only.
+    let source = crate::agent_script::decode_entry_source(
+        &response,
+        kind,
+        crate::agent_script::local_classic_worker_entry(kind, request_destination, url),
+    )?;
     if cancel.load(Ordering::Acquire) {
         return Err(crate::script_load_failure::ScriptLoadFailure::Cancelled.into_worker());
     }
