@@ -3,6 +3,6 @@
     "@mlc-ai/web-llm": "0.2.80",
     "@wllama/wllama": "1.6.0",
     "esbuild": "^0.25.12",
-    "puppeteer": "^24.36.1"
+    "puppeteer": "^26.1.0"
   }
 }

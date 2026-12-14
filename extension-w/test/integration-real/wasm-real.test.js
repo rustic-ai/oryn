@@ -6,7 +6,8 @@
  * Unlike the mock-based integration tests, these test the actual Rust→WASM compilation.
  */
 
-const puppeteer = require('puppeteer');
+// puppeteer 26 is ESM-only: jest loads it with import() (run with --experimental-vm-modules).
+const puppeteer = { launch: async (options) => (await import('puppeteer')).launch(options) };
 const path = require('path');
 const fs = require('fs');
 

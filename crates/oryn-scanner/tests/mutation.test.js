@@ -2,7 +2,8 @@
  * Mutation and Persistence Tests for Oryn Scanner
  */
 
-const puppeteer = require('puppeteer');
+// puppeteer 26 is ESM-only: jest loads it with import() (run with --experimental-vm-modules).
+const puppeteer = { launch: async (options) => (await import('puppeteer')).launch(options) };
 const fs = require('fs');
 const path = require('path');
 

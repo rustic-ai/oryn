@@ -3,7 +3,8 @@
  * Tests against SPEC-SCANNER-PROTOCOL.md Version 1.0
  */
 
-const puppeteer = require('puppeteer');
+// puppeteer 26 is ESM-only: jest loads it with import() (run with --experimental-vm-modules).
+const puppeteer = { launch: async (options) => (await import('puppeteer')).launch(options) };
 const fs = require('fs');
 const path = require('path');
 const { jest: jestGlobals } = require('@jest/globals');
